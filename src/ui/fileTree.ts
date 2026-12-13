@@ -111,17 +111,26 @@ async function loadDirEntries(dir: string) {
   return val;
 }
 
+function emptyTip(title: string, hint: string): HTMLLIElement {
+  const item = document.createElement('li');
+  item.className = 'empty-tip';
+  const detail = document.createElement('small');
+  detail.textContent = hint;
+  item.append(title, detail);
+  return item;
+}
+
 export async function refreshFileTree(): Promise<void> {
   const ul = $('file-tree');
-  ul.innerHTML = '';
+  ul.replaceChildren();
   workspaceFilesFlat = [];
   if (!workspaceDir) {
-    ul.innerHTML = '<li class="empty-tip">点击上方「打开」或「目录」载入本地笔记文件夹</li>';
+    ul.append(emptyTip('从本地笔记开始', '点上方「目录」选择文件夹'));
     return;
   }
   await appendTreeNodes(ul, workspaceDir, 0);
   if (!ul.children.length) {
-    ul.innerHTML = '<li class="empty-tip">该目录下暂无 Markdown 文件</li>';
+    ul.append(emptyTip('这里还没有 Markdown 文件', '可以新建一篇笔记'));
   }
   highlightCurrentInTree();
   if (selectedTreePath) setTreeSelection(selectedTreePath, selectedTreeKind);
@@ -137,7 +146,6 @@ async function appendTreeNodes(ul: HTMLElement, dir: string, depth: number): Pro
     li.dataset.kind = 'dir';
     li.dataset.dir = dir;
     li.dataset.depth = String(depth);
-    li.style.setProperty('--tree-depth', String(depth));
     li.style.paddingLeft = `${6 + depth * 14}px`;
     li.title = item.path;
     const tw = document.createElement('span');
@@ -175,7 +183,6 @@ async function appendTreeNodes(ul: HTMLElement, dir: string, depth: number): Pro
     li.dataset.kind = 'file';
     li.dataset.dir = dir;
     li.dataset.depth = String(depth);
-    li.style.setProperty('--tree-depth', String(depth));
     li.style.paddingLeft = `${26 + depth * 14}px`;
     li.title = f.path;
     const ico = document.createElement('span');
@@ -268,7 +275,6 @@ export async function startInlineTreeCreate(kind: 'file' | 'dir', targetDir: str
   const row = document.createElement('li');
   row.className = 'tree-inline-row';
   row.dataset.depth = String(depth);
-  row.style.setProperty('--tree-depth', String(depth));
   row.style.paddingLeft = `${(kind === 'dir' ? 6 : 26) + depth * 14}px`;
 
   if (kind === 'dir') {
@@ -540,7 +546,7 @@ export async function runWorkspaceSearch(): Promise<void> {
   const q = $<HTMLInputElement>('ws-search-input').value.trim();
   const list = $('ws-search-results');
   const meta = $('ws-search-meta');
-  list.innerHTML = '';
+  list.replaceChildren();
   if (!workspaceDir) {
     meta.textContent = '请先在「文件」页打开一个文件夹';
     return;
@@ -555,7 +561,7 @@ export async function runWorkspaceSearch(): Promise<void> {
     const cost = Math.round((performance.now() - t0) * 10) / 10;
     meta.textContent = `命中 ${hits.length} 处 · ${cost} ms`;
     if (!hits.length) {
-      list.innerHTML = '<li class="empty-tip">未找到匹配内容</li>';
+      list.append(emptyTip('没有找到匹配的内容', '试试更短的关键词'));
       return;
     }
     for (const hit of hits) {

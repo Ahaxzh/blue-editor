@@ -80,10 +80,28 @@ export function switchPublishTab(name: PublishTab): void {
   $('pub-pane-export').classList.toggle('hidden', name !== 'export');
 }
 
-function refreshPublishPreview(): void {
+// 发布预览和富文本复制使用同一份内联样式，避免平台过滤伪元素后丢失引号。
+function platformArticle() {
   const platform = $<HTMLSelectElement>('pub-platform').value as PublishPlatform;
   const themeKey = $<HTMLSelectElement>('pub-theme').value as PublishThemeKey;
-  const { html } = buildPlatformHtml(d().getMarkdown(), platform, themeKey);
+  const result = buildPlatformHtml(d().getMarkdown(), platform, themeKey);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = result.html;
+  tpl.content.querySelectorAll<HTMLElement>('h2, blockquote').forEach((el) => {
+    el.style.removeProperty('border-left');
+    el.style.removeProperty('padding-left');
+    if (el.tagName !== 'BLOCKQUOTE') return;
+    el.style.cssText = 'margin:1.4em 1.8em;color:#526071';
+    const mark = document.createElement('span');
+    mark.style.cssText = 'float:left;margin-left:-.72em;color:#a2acb8;font:2em/1 Georgia,serif';
+    mark.textContent = '“';
+    el.prepend(mark);
+  });
+  return { ...result, html: tpl.innerHTML };
+}
+
+function refreshPublishPreview(): void {
+  const { html } = platformArticle();
   $('pub-preview').innerHTML = html;
 }
 
@@ -212,9 +230,7 @@ export function bindPublishDialogEvents(): void {
   $<HTMLSelectElement>('pub-platform').addEventListener('change', refreshPublishPreview);
   $<HTMLSelectElement>('pub-theme').addEventListener('change', refreshPublishPreview);
   $('btn-pub-copy').addEventListener('click', async () => {
-    const platform = $<HTMLSelectElement>('pub-platform').value as PublishPlatform;
-    const themeKey = $<HTMLSelectElement>('pub-theme').value as PublishThemeKey;
-    const res = buildPlatformHtml(d().getMarkdown(), platform, themeKey);
+    const res = platformArticle();
     const ok = await copyRichHtml(res.html, res.plain);
     if (!ok) {
       d().showToast('复制失败，请重试');

@@ -40,7 +40,7 @@ export function renderDiffHtml(container: HTMLElement, oldText: string, newText:
   const { chars1, chars2, lineArray } = dmp.diff_linesToChars_(oldText, newText);
   const diffs = dmp.diff_main(chars1, chars2, false);
   dmp.diff_charsToLines_(diffs, lineArray);
-  container.innerHTML = '';
+  container.replaceChildren();
   let hasRows = false;
   for (const [op, text] of diffs) {
     for (const line of text.split('\n')) {
@@ -53,7 +53,10 @@ export function renderDiffHtml(container: HTMLElement, oldText: string, newText:
     }
   }
   if (!hasRows) {
-    container.innerHTML = '<div class="empty-tip">与当前文档内容完全一致</div>';
+    const tip = document.createElement('div');
+    tip.className = 'empty-tip';
+    tip.textContent = '与当前文档内容完全一致';
+    container.append(tip);
   }
 }
 
@@ -81,18 +84,29 @@ export async function openHistoryDialog(): Promise<void> {
   const dlg = $<HTMLDialogElement>('history-dialog');
   const listEl = $('hist-list');
   const diffEl = $('hist-diff');
-  listEl.innerHTML = '';
-  diffEl.innerHTML = '';
+  listEl.replaceChildren();
+  diffEl.replaceChildren();
   selectedTs = null;
 
   const snaps = await bridge.historyList(tab.path);
   if (!snaps.length) {
-    diffEl.innerHTML = '<div class="empty-tip">暂无历史快照。每次保存时会自动留档。</div>';
+    const tip = document.createElement('div');
+    tip.className = 'empty-tip';
+    tip.textContent = '还没有历史快照';
+    const hint = document.createElement('small');
+    hint.textContent = '每次保存时，这里都会留下一份记录';
+    tip.append(hint);
+    diffEl.append(tip);
   } else {
     snaps.forEach((s, idx) => {
       const div = document.createElement('div');
       div.className = 'hist-item';
-      div.innerHTML = `<div>${new Date(s.ts).toLocaleString()}</div><div class="muted-tip">${(s.size / 1024).toFixed(1)} KB${idx === 0 ? ' · 最新' : ''}</div>`;
+      const date = document.createElement('div');
+      date.textContent = new Date(s.ts).toLocaleString();
+      const size = document.createElement('div');
+      size.className = 'muted-tip';
+      size.textContent = `${(s.size / 1024).toFixed(1)} KB${idx === 0 ? ' · 最新' : ''}`;
+      div.append(date, size);
       div.addEventListener('click', () => void selectHistorySnap(tab.path!, s.ts, div));
       listEl.appendChild(div);
     });

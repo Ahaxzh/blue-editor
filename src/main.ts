@@ -778,6 +778,8 @@ function renderTabBar(): void {
   }
   const active = getActiveTab();
   if (active) {
+    const location = active.path ? dirname(active.path) || '/' : active.title.replace(/\.(?:md|markdown|mdown)$/i, '');
+    $('article-location').textContent = location;
     const pending = active.dirty || active.missingOnDisk;
     document.title = `${active.title}${pending ? ' •' : ''} — Blue Editor`;
   }
@@ -1011,6 +1013,7 @@ function toggleSourceMode(): void {
     srcEl.focus();
   } else {
     const ms = blueEd.setMarkdown(tab.content, tab.scrollTop ?? 0);
+    refreshWordsAndOutline();
     $('stat-perf').textContent = `渲染 ${ms} ms`;
     blueEd.editor.commands.focus(null, { scrollIntoView: false });
   }
@@ -1051,7 +1054,8 @@ function refreshWordsAndOutline(): void {
   const plain = sourceMode ? $<HTMLTextAreaElement>('source-editor').value : blueEd.editor.getText();
   const { chars, minutes } = countDocumentWords(plain);
   $('stat-words').textContent = `${chars.toLocaleString()} 字`;
-  $('stat-read').textContent = `预计阅读 ${minutes} 分钟`;
+  $('article-header').hidden = sourceMode || blueEd.editor.isEmpty || !plain.trim();
+  $('article-reading').textContent = $('stat-read').textContent = `预计阅读 ${minutes} 分钟`;
   if (!$('pane-outline').classList.contains('hidden')) {
     renderOutline();
   }
@@ -1209,7 +1213,10 @@ function bindEvents(): void {
   $<HTMLSelectElement>('split-mode').addEventListener('change', syncSplitPane);
   $<HTMLTextAreaElement>('split-source').addEventListener('input', (e) => {
     const val = (e.target as HTMLTextAreaElement).value;
-    if (!sourceMode) blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
+    if (!sourceMode) {
+      blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
+      scheduleMetaRefresh();
+    }
     const tab = getActiveTab();
     if (tab) {
       tab.dirty = true;

@@ -22,7 +22,7 @@
         <div class="topbar-drag" data-tauri-drag-region aria-hidden="true"></div>
       </div>
       <div class="topbar-right">
-        <button id="btn-cmd" type="button" class="pill-btn" title="万能命令面板 (Ctrl+K)">
+        <button id="btn-cmd" type="button" class="pill-btn" aria-label="命令面板" title="万能命令面板 (Ctrl+K)">
           <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
           <span>命令面板</span>
           <kbd>Ctrl K</kbd>
@@ -33,7 +33,7 @@
         <button id="btn-source" type="button" class="icon-btn" title="切换源码视图 (Ctrl+/)" aria-label="源码视图">
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>
         </button>
-        <button id="btn-publish" type="button" class="secondary-btn ghost-publish-btn" title="一稿多发与导出 (Ctrl+Shift+C)">
+        <button id="btn-publish" type="button" class="pill-btn" aria-label="发布与导出" title="一稿多发与导出 (Ctrl+Shift+C)">
           <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/></svg>
           <span>发布 / 导出</span>
         </button>
@@ -61,6 +61,7 @@
     <div id="workspace">
       <!-- 左侧栏：文件树 / 大纲 / 全文件夹搜索 -->
       <aside id="sidebar">
+        <span id="workspace-dir" title="">未打开文件夹</span>
         <div class="sidebar-tabs" role="tablist">
           <button type="button" class="stab active" data-pane="files" role="tab" aria-selected="true">文件</button>
           <button type="button" class="stab" data-pane="outline" role="tab" aria-selected="false">大纲</button>
@@ -68,16 +69,13 @@
         </div>
 
         <section id="pane-files" class="spane">
-          <div class="pane-head">
-            <span id="workspace-dir" title="">未打开文件夹</span>
-            <div class="pane-actions">
-              <button id="btn-open-file" type="button" class="mini-btn" title="打开文件 (Ctrl+O)">打开</button>
-              <button id="btn-open-folder" type="button" class="mini-btn" title="打开文件夹">目录</button>
-              <button id="btn-new-file" type="button" class="mini-btn" title="在当前目录新建文档">新建</button>
-              <button id="btn-new-folder" type="button" class="mini-btn icon-mini-btn" title="在当前目录新建文件夹" aria-label="新建文件夹">
-                <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 10v6M9 13h6"/><path d="M20 19a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/></svg>
-              </button>
-            </div>
+          <div class="pane-actions">
+            <button id="btn-open-file" type="button" class="mini-btn" title="打开文件 (Ctrl+O)">打开</button>
+            <button id="btn-open-folder" type="button" class="mini-btn" title="打开文件夹">目录</button>
+            <button id="btn-new-file" type="button" class="mini-btn" title="在当前目录新建文档">新建</button>
+            <button id="btn-new-folder" type="button" class="mini-btn icon-mini-btn" title="在当前目录新建文件夹" aria-label="新建文件夹">
+              <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 10v6M9 13h6"/><path d="M20 19a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/></svg>
+            </button>
           </div>
           <ul id="file-tree" class="tree-list"></ul>
         </section>
@@ -126,8 +124,14 @@
         <div id="panes">
           <div id="primary-pane" class="editor-pane">
             <div id="wysiwyg-scroll" class="editor-scroll">
-              <div id="editor-canvas" class="editor-canvas">
-                <div id="editor-mount" class="editor-mount"></div>
+              <div class="editor-sheet">
+                <div id="editor-canvas" class="editor-canvas">
+                  <header id="article-header" hidden>
+                    <span id="article-location"></span>
+                    <span id="article-reading"></span>
+                  </header>
+                  <div id="editor-mount" class="editor-mount"></div>
+                </div>
               </div>
             </div>
             <textarea id="source-editor" class="source-editor hidden" spellcheck="false" aria-label="Markdown 源码编辑区"></textarea>
@@ -302,10 +306,10 @@
   <!-- 原生 <dialog>：Ctrl+K 万能命令面板 -->
   <dialog id="cmd-dialog" closedby="any" aria-label="万能命令面板">
     <div class="cmd-wrap">
-      <input id="cmd-input" type="search" placeholder="输入命令、文件名、标题或皮肤名称…" autocomplete="off" autofocus>
+      <input id="cmd-input" type="search" aria-label="搜索命令、文件、标题或皮肤" placeholder="输入命令、文件名、标题或皮肤名称…" autocomplete="off" autofocus>
       <ul id="cmd-list" class="cmd-list" role="listbox"></ul>
       <div class="cmd-foot">
-        <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+        <span><kbd>↑</kbd> <kbd>↓</kbd> 选择　<kbd>Enter</kbd> 执行　<kbd>Esc</kbd> 关闭</span>
         <button type="button" class="mini-btn" data-close-dialog="cmd-dialog">关闭</button>
       </div>
     </div>
@@ -465,12 +469,16 @@
           <span id="upd-channel" class="upd-channel hidden">自动更新</span>
         </div>
         <div id="upd-reason" class="upd-reason hidden"></div>
-        <div id="upd-notes" class="upd-notes"></div>
+        <div id="upd-status" class="upd-status hidden"></div>
+        <section id="upd-notes-card" class="upd-notes-card hidden">
+          <h2 class="upd-notes-title">本次更新内容</h2>
+          <div id="upd-notes" class="upd-notes"></div>
+        </section>
         <div id="upd-progress" class="upd-progress hidden">
           <div class="prog-track"><div class="prog-fill" id="upd-prog-fill"></div></div>
           <div class="upd-prog-meta"><span id="upd-prog-text">准备中…</span><span id="upd-prog-pct">0%</span></div>
         </div>
-        <label class="upd-auto-row"><input id="upd-auto-check" type="checkbox" checked> 启动时自动检查更新</label>
+        <label class="upd-auto-row" for="upd-auto-check"><input id="upd-auto-check" type="checkbox" checked> 启动时自动检查更新</label>
       </div>
       <div class="modal-foot upd-foot">
         <button id="upd-skip" type="button" class="secondary-btn hidden">跳过此版本</button>
@@ -502,7 +510,7 @@
           <div class="set-group">
             <h2>精选皮肤（6 套原生质感主题）</h2>
             <div class="skin-cards">
-              <button type="button" class="skin-card" data-skin-card="porcelain" style="--thumb-bg:#FBFDFF;--thumb-panel:#F1F5FB;--thumb-card:#FFFFFF;--thumb-text:#131B2E;--thumb-accent:#2553E8;--thumb-border:#DCE4F2">
+              <button type="button" class="skin-card" data-skin-card="porcelain">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -512,10 +520,10 @@
                 </span>
                 <span class="skin-card-info">
                   <span class="skin-card-name">青瓷 <small class="skin-card-en">Porcelain</small></span>
-                  <small>影青瓷釉与钴蓝墨线</small>
+                  <small>青釉衬白，钴蓝点墨</small>
                 </span>
               </button>
-              <button type="button" class="skin-card" data-skin-card="paper" style="--thumb-bg:#FAF7F0;--thumb-panel:#F1ECE0;--thumb-card:#FFFDF8;--thumb-text:#26221E;--thumb-accent:#B33F2C;--thumb-border:#E4DDD0">
+              <button type="button" class="skin-card" data-skin-card="paper">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -524,11 +532,11 @@
                   </span>
                 </span>
                 <span class="skin-card-info">
-                  <span class="skin-card-name">笺纸 <small class="skin-card-en">Paper</small></span>
-                  <small>温润素宣与朱砂闲章</small>
+                  <span class="skin-card-name">笺纸 <small class="skin-card-en">Cinnabar</small></span>
+                  <small>麦色素笺，朱砂题字</small>
                 </span>
               </button>
-              <button type="button" class="skin-card" data-skin-card="editorial" style="--thumb-bg:#FCFBF8;--thumb-panel:#F2F1EC;--thumb-card:#FFFFFF;--thumb-text:#111318;--thumb-accent:#0B4BFF;--thumb-border:#DFDDD4">
+              <button type="button" class="skin-card" data-skin-card="editorial">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -537,11 +545,11 @@
                   </span>
                 </span>
                 <span class="skin-card-info">
-                  <span class="skin-card-name">刊物 <small class="skin-card-en">Editorial</small></span>
-                  <small>独立刊物网格与克莱因蓝</small>
+                  <span class="skin-card-name">刊物 <small class="skin-card-en">Gazette</small></span>
+                  <small>灰绿报纸，松墨刊头</small>
                 </span>
               </button>
-              <button type="button" class="skin-card" data-skin-card="midnight" style="--thumb-bg:#0B101D;--thumb-panel:#101728;--thumb-card:#151E33;--thumb-text:#E7EEFC;--thumb-accent:#5792FF;--thumb-border:#223254">
+              <button type="button" class="skin-card" data-skin-card="midnight">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -551,10 +559,10 @@
                 </span>
                 <span class="skin-card-info">
                   <span class="skin-card-name">深靛 <small class="skin-card-en">Midnight</small></span>
-                  <small>深靛瓷釉与冰蓝微光</small>
+                  <small>深海靛蓝，冰青微光</small>
                 </span>
               </button>
-              <button type="button" class="skin-card" data-skin-card="obsidian" style="--thumb-bg:#151517;--thumb-panel:#1B1B1E;--thumb-card:#222226;--thumb-text:#E7E7EB;--thumb-accent:#709EFF;--thumb-border:#2F2F35">
+              <button type="button" class="skin-card" data-skin-card="obsidian">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -563,11 +571,11 @@
                   </span>
                 </span>
                 <span class="skin-card-info">
-                  <span class="skin-card-name">玄石 <small class="skin-card-en">Obsidian</small></span>
-                  <small>零色偏徕卡哑光炭黑</small>
+                  <span class="skin-card-name">玄石 <small class="skin-card-en">Basalt</small></span>
+                  <small>哑光炭黑，苔绿标记</small>
                 </span>
               </button>
-              <button type="button" class="skin-card" data-skin-card="dusk" style="--thumb-bg:#1A1714;--thumb-panel:#211D19;--thumb-card:#28231E;--thumb-text:#EAE0D2;--thumb-accent:#D6945A;--thumb-border:#383027">
+              <button type="button" class="skin-card" data-skin-card="dusk">
                 <span class="skin-thumb" aria-hidden="true">
                   <span class="st-top"></span>
                   <span class="st-body">
@@ -576,8 +584,8 @@
                   </span>
                 </span>
                 <span class="skin-card-info">
-                  <span class="skin-card-name">松烟 <small class="skin-card-en">Dusk</small></span>
-                  <small>深夜台灯低蓝光松烟墨</small>
+                  <span class="skin-card-name">松烟 <small class="skin-card-en">Rosewood</small></span>
+                  <small>烟紫纸页，玫瑰粉墨</small>
                 </span>
               </button>
             </div>
@@ -596,17 +604,17 @@
               <label class="theme-pick-field">
                 <span>首选浅色皮肤</span>
                 <select id="set-light-skin">
-                  <option value="porcelain">青瓷 · Porcelain Blue</option>
-                  <option value="paper">笺纸 · Warm Paper</option>
-                  <option value="editorial">刊物 · Swiss Editorial</option>
+                  <option value="porcelain">青瓷 · Porcelain</option>
+                  <option value="paper">笺纸 · Cinnabar</option>
+                  <option value="editorial">刊物 · Gazette</option>
                 </select>
               </label>
               <label class="theme-pick-field">
                 <span>首选深色皮肤</span>
                 <select id="set-dark-skin">
-                  <option value="midnight">深靛 · Midnight Cobalt</option>
-                  <option value="obsidian">玄石 · Obsidian Matte</option>
-                  <option value="dusk">松烟 · Warm Dusk</option>
+                  <option value="midnight">深靛 · Midnight</option>
+                  <option value="obsidian">玄石 · Basalt</option>
+                  <option value="dusk">松烟 · Rosewood</option>
                 </select>
               </label>
             </div>

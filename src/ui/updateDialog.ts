@@ -1,6 +1,6 @@
 // 在线更新弹窗：自动更新通道、手动下载兜底与启动静默检查
 
-import { bridge, type AppSettings } from '../services/bridge';
+import { bridge, isTauri, type AppSettings } from '../services/bridge';
 import { markdownToCleanHtml } from '../services/markdown';
 import {
   checkForUpdates,
@@ -9,6 +9,8 @@ import {
   onManualDownloadProgress,
   relaunchApp,
   formatAssetSize,
+  formatUpdateNotesFallback,
+  isPlaceholderReleaseNotes,
   type UpdateInfo,
   type UpdateProgress,
 } from '../services/updater';
@@ -24,6 +26,7 @@ export interface UpdateDialogDeps {
 let deps: UpdateDialogDeps | null = null;
 let pendingUpdate: UpdateInfo | null = null;
 let updBusy = false;
+let notesFetchSeq = 0;
 
 function d(): UpdateDialogDeps {
   if (!deps) throw new Error('更新弹窗尚未初始化');
@@ -51,6 +54,7 @@ function markVersionBadge(hasUpdate: boolean): void {
 
 /** 下载或安装进行中锁定弹窗防误关闭 */
 function setUpdateDialogLocked(locked: boolean): void {
+  if (locked) ++notesFetchSeq;
   const dlg = $<HTMLDialogElement>('update-dialog');
   dlg.setAttribute('closedby', locked ? 'none' : 'any');
   ['upd-primary', 'upd-manual', 'upd-recheck', 'upd-skip', 'upd-later'].forEach((id) => {
@@ -73,8 +77,15 @@ function hideUpdateProgress(): void {
   $<HTMLElement>('upd-prog-fill').style.width = '0%';
 }
 
+function renderUpdateNotes(markdown: string): void {
+  const html = markdownToCleanHtml(markdown).trim();
+  $('upd-notes').innerHTML = html;
+  $('upd-notes-card').classList.toggle('hidden', !html);
+}
+
 /** 渲染更新弹窗内容（两种通道共用） */
 function renderUpdateDialog(info: UpdateInfo, checking = false): void {
+  const seq = ++notesFetchSeq;
   pendingUpdate = info;
   const curText = fmtVer(info.currentVersion);
   const latestText = fmtVer(info.latestVersion);
@@ -90,13 +101,12 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
         ? '当前已是最新版本'
         : '更新检查';
 
-  // 已是最新版本时不展示更旧版本的发布日志，避免误导
-  const notesHtml = checking
-    ? '<p>正在检查自动更新与 GitHub Releases…</p>'
-    : info.hasUpdate || !isUpToDate
-      ? markdownToCleanHtml(info.releaseNotes || '')
-      : '';
-  $('upd-notes').innerHTML = notesHtml;
+  // 检查状态和离线提示不是发布日志；已是最新时也不展示旧版日志。
+  const status = $('upd-status');
+  const statusText = checking ? '正在检查自动更新与 GitHub Releases…' : !info.hasUpdate && !isUpToDate ? info.releaseNotes : '';
+  status.textContent = statusText;
+  status.classList.toggle('hidden', !statusText);
+  renderUpdateNotes(!checking && info.hasUpdate ? formatUpdateNotesFallback(info) : '');
 
   const channel = $('upd-channel');
   channel.classList.toggle('hidden', !info.hasUpdate);
@@ -142,8 +152,13 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
       manual.textContent = '改用手动下载更新';
       manual.onclick = () => {
         if (updBusy) return;
-        // 强制只走方案 2，避免再次回到自动通道；自动安装失败时也能一键切到这里
-        void checkGithubOnly('已按你的选择切换至手动更新通道').then((res) => renderUpdateDialog(res));
+        // 强制只走方案 2；切换开始后不再接收自动通道的补充说明。
+        const manualSeq = ++notesFetchSeq;
+        void checkGithubOnly('已按你的选择切换至手动更新通道').then((res) => {
+          if (manualSeq === notesFetchSeq && !updBusy && $<HTMLDialogElement>('update-dialog').open) {
+            renderUpdateDialog(res);
+          }
+        });
       };
     } else {
       show('upd-primary', Boolean(info.downloadUrl));
@@ -177,6 +192,21 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
     if (!updBusy) $<HTMLDialogElement>('update-dialog').close();
   };
   hideUpdateProgress();
+
+  const dlg = $<HTMLDialogElement>('update-dialog');
+  if (!checking && info.hasUpdate && dlg.open && isTauri()
+    && isPlaceholderReleaseNotes(info.releaseNotes, info.latestVersion)) {
+    void bridge.checkGithubRelease().then((release) => {
+      if (seq !== notesFetchSeq || !dlg.open || updBusy) return;
+      // GitHub 的最新正式版不一定是自动通道检出的版本。
+      if (normalizeVer(release.latestVersion) !== normalizeVer(info.latestVersion)
+        || isPlaceholderReleaseNotes(release.releaseNotes, release.latestVersion)) return;
+      renderUpdateNotes(release.releaseNotes);
+      if (release.htmlUrl) site.onclick = () => void bridge.openExternal(release.htmlUrl);
+    }).catch(() => {
+      // 补充说明失败时保留兜底提示，不影响更新按钮。
+    });
+  }
 }
 
 /** 启动后纯后台静默检查更新：绝不自动弹出模态框打断写作 */
@@ -201,6 +231,7 @@ export async function checkUpdatesSilently(): Promise<void> {
 export async function openUpdateDialog(force = true): Promise<void> {
   const dlg = $<HTMLDialogElement>('update-dialog');
   if (updBusy) return;
+  ++notesFetchSeq;
   updBusy = true;
   const curVer = await bridge.getAppVersion().catch(() => '1.0.1');
   renderUpdateDialog(
@@ -286,8 +317,11 @@ async function runManualDownload(info: UpdateInfo): Promise<void> {
   }
 }
 
-/** 绑定更新弹窗的自动检查开关（main 的 bindEvents 调用一次） */
+/** 绑定更新弹窗事件（main 的 bindEvents 调用一次） */
 export function bindUpdateDialogEvents(): void {
+  $<HTMLDialogElement>('update-dialog').addEventListener('close', () => {
+    if (!$<HTMLDialogElement>('update-dialog').open) ++notesFetchSeq;
+  });
   $<HTMLInputElement>('upd-auto-check').addEventListener('change', (e) => {
     const on = (e.target as HTMLInputElement).checked;
     d().setSettings({ autoCheckUpdate: on });

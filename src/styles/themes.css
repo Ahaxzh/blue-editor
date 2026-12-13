@@ -1,563 +1,371 @@
-/* ==========================================================================
-   Blue Editor v2.0 视觉主题 Token 系统与 6 套精品皮肤
-   全套包裹在 :where() 内保持零特异度（0,0,0），确保用户自定义 themes/*.css 与
-   内联自定义 CSS 的 :root { ... } 在任意皮肤下都能 100% 直接覆盖，绝不使用 !important。
-   ========================================================================== */
+/* 内置主题保持零特异度，用户主题可直接用 :root 覆盖。
+   纸张、桌面、浮层各自取色；缩略图和金句卡片使用相同的实色。 */
 
-/* ========== 1. 青瓷 · Porcelain Blue（默认旗舰亮色 / 兼容旧版 nordic） ========== */
+/* 青瓷 · Porcelain：青釉桌面、白瓷纸页与钴蓝墨水 */
 :where(:root),
 :where(html[data-skin="porcelain"]),
 :where(html[data-skin="nordic"]) {
   color-scheme: light;
+  accent-color: var(--ui-accent);
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 
-  /* 双字体架构：UI 控件保持无衬线锐利，正文可按皮肤独立配置 */
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
   --font-body: var(--font-ui);
   --font-editor: var(--font-body);
   --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, Menlo, monospace;
+  --font-book: Georgia, "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STZhongsong", "PingFang SC", "Microsoft YaHei", serif;
+  --article-title: 2.32em;
+  --title-weight: 700;
+  --title-tracking: -.025em;
+  --paragraph-gap: 1em;
+  --editor-line-height: 1.82;
+  --focus-dim-opacity: .34;
 
-  /* 四级表面阶梯与磨砂浮层 */
-  --ui-bg: #FBFDFF;
-  --ui-panel: #F1F5FB;
+  /* 保留纸张和桌面的独立入口，也兼容只提供 bg 和 panel 的旧主题。 */
+  --ui-bg: #FCFEFF;
+  --ui-panel: #E1EEF2;
+  --ui-sheet: var(--ui-bg);
+  --ui-desk: var(--ui-panel);
+  --ui-topbar-bg: var(--ui-desk);
+  --ui-sheet-edge: var(--ui-border);
+  --ui-sheet-shadow: 0 2px 4px #143C5B08, 0 12px 32px -14px #143C5B2B;
+  --sheet-radius: 13px;
   --ui-card: #FFFFFF;
-  --ui-float: rgba(255, 255, 255, 0.86);
-  --glass-blur: blur(18px) saturate(160%);
-  --ui-topbar-bg: linear-gradient(180deg, color-mix(in srgb, var(--ui-panel) 88%, #ffffff) 0%, var(--ui-panel) 100%);
-  --ui-input-bg: #FFFFFF;
-  --ui-hover: rgba(23, 45, 92, 0.048);
-  --ui-code-bg: #F4F7FC;
-  --ui-code-head: color-mix(in srgb, var(--ui-panel) 75%, var(--ui-code-bg));
-  --ui-quote-bg: rgba(37, 83, 232, 0.032);
-  --ui-quote-border: rgba(37, 83, 232, 0.36);
-  --ui-backdrop: rgba(14, 22, 42, 0.38);
-  --ui-toast-bg: rgba(17, 26, 51, 0.92);
-  --ui-toast-text: #F0F5FF;
-
-  /* 边框、内高光与分层投影 */
-  --ui-border: rgba(25, 48, 94, 0.085);
-  --ui-border2: rgba(25, 48, 94, 0.16);
-  --ui-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --ui-shadow-sm: 0 1px 2px rgba(15, 28, 63, 0.05), 0 1px 3px rgba(15, 28, 63, 0.04);
-  --ui-shadow: 0 0 0 1px rgba(25, 48, 94, 0.07), 0 14px 34px -6px rgba(15, 28, 63, 0.12);
+  --ui-input-bg: var(--ui-card);
+  --ui-float: color-mix(in srgb, var(--ui-card) 94%, transparent);
+  --glass-blur: blur(18px) saturate(125%);
+  --ui-hover: color-mix(in srgb, var(--ui-heading) 5%, transparent);
+  --ui-code-bg: #EDF4F8;
+  --ui-backdrop: #0F243E66;
+  --ui-toast-bg: #172D43F5;
+  --ui-toast-text: #F2F8FF;
+  --ui-border: #C9DBE3;
+  --ui-border2: #9EB9CA;
+  --ui-inner-highlight: inset 0 1px 0 #FFFFFFDB;
+  --ui-shadow-sm: 0 1px 3px #143C5B12;
+  --ui-shadow: 0 14px 34px -6px #143C5B29;
   --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(25, 48, 94, 0.08), 0 24px 60px -12px rgba(12, 22, 52, 0.22);
+  --ui-shadow-lg: 0 24px 60px -12px #102F4D42;
+  --ui-raised: var(--ui-inner-highlight), var(--ui-shadow-sm);
 
-  /* 三级文字与强调色 */
-  --ui-text: #131B2E;
-  --ui-heading: #0E1526;
-  --ui-text2: #4A5670;
-  --ui-muted: #7C879E;
-  --ui-accent: #2553E8;
-  --ui-accent-hover: #1B44CC;
-  --ui-accent-soft: rgba(37, 83, 232, 0.095);
+  --ui-text: #20354A;
+  --ui-heading: #102D4C;
+  --ui-text2: #40576E;
+  --ui-muted: #526880;
+  --ui-accent: #1954BC;
+  --ui-accent-hover: #123F97;
   --ui-accent-text: #FFFFFF;
   --ui-accent-btn-bg: var(--ui-accent);
-  --focus-ring: 0 0 0 3px rgba(37, 83, 232, 0.22);
-
-  /* 圆角阶梯 */
+  --ui-accent-soft: color-mix(in srgb, var(--ui-accent) 9%, transparent);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 28%, transparent);
   --ui-radius-xs: 4px;
   --ui-radius-sm: 6px;
   --ui-radius-md: 8px;
   --ui-radius-lg: 12px;
-  --ui-radius: 8px;
+  --ui-radius: var(--ui-radius-md);
 
-  /* 编辑区排版微调 */
-  --editor-line-height: 1.82;
-  --focus-dim-opacity: 0.34;
-  --typewriter-line-bg: rgba(37, 83, 232, 0.042);
-  --ui-selection-bg: rgba(37, 83, 232, 0.15);
-  --ui-find-bg: rgba(245, 184, 46, 0.28);
-  --ui-find-active-bg: rgba(37, 83, 232, 0.22);
+  --typewriter-line-bg: color-mix(in srgb, var(--ui-accent) 5%, transparent);
+  --ui-selection-bg: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  --ui-find-bg: #F9C33E55;
+  --ui-find-active-bg: color-mix(in srgb, var(--ui-accent) 25%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--ui-text2) 33%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--ui-text2) 58%, transparent);
 
-  /* 滚动条 */
-  --scrollbar-thumb: rgba(25, 48, 94, 0.18);
-  --scrollbar-thumb-hover: rgba(25, 48, 94, 0.34);
+  --ui-success: #146449;
+  --ui-danger: #AC3046;
+  --ui-warn: #895011;
+  --diff-add: var(--ui-success);
+  --diff-del: var(--ui-danger);
+  --diff-add-bg: color-mix(in srgb, var(--diff-add) 8%, var(--ui-sheet));
+  --diff-del-bg: color-mix(in srgb, var(--diff-del) 8%, var(--ui-sheet));
+  --callout-tint: 6%;
+  --callout-note: #215BB4;
+  --callout-tip: #07695E;
+  --callout-warning: var(--ui-warn);
+  --callout-important: #6842A2;
 
-  /* 语义状态与 Diff */
-  --diff-add-bg: #E9F8EF;
-  --diff-add: #166F3D;
-  --diff-del-bg: #FDECEF;
-  --diff-del: #C42B37;
-  --ui-warn: #B06E1E;
-  --ui-danger: #C42B37;
-  --ui-success: #166F3D;
-
-  /* 4 类 Callout 提示框色位 */
-  --callout-note: #3A5F9E;
-  --callout-tip: #26735A;
-  --callout-warning: #B06E1E;
-  --callout-important: #6C4FA3;
-
-  /* 8 组代码语法高亮变量（lowlight / highlight.js） */
-  --hljs-comment: #7D889E;
-  --hljs-keyword: #C42B5B;
-  --hljs-string: #155799;
-  --hljs-title: #2553E8;
-  --hljs-number: #0E6B7B;
-  --hljs-type: #9E5313;
-  --hljs-attr: #6344A8;
-  --hljs-punct: #5C677D;
-
-  accent-color: var(--ui-accent);
-  scrollbar-color: var(--scrollbar-thumb) transparent;
+  --hljs-comment: #586E80;
+  --hljs-keyword: #703DA9;
+  --hljs-string: #006857;
+  --hljs-title: #154FB1;
+  --hljs-number: #9F3B57;
+  --hljs-type: #8B5017;
+  --hljs-attr: #005F80;
+  --hljs-punct: #455D74;
 }
 
-:where(html[data-skin="porcelain"]) .ProseMirror h1,
-:where(html[data-skin="nordic"]) .ProseMirror h1 {
-  font-weight: 700;
-  letter-spacing: -0.025em;
-}
-
-/* ========== 2. 笺纸 · Warm Paper（温润纸感书卷体 / 兼容旧版 zen） ========== */
+/* 笺纸 · Cinnabar：麦色素笺，正文疏排，标题和引号用朱砂 */
 :where(html[data-skin="paper"]),
 :where(html[data-skin="zen"]) {
   color-scheme: light;
+  --font-editor: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", var(--font-book);
+  --article-title: 2.18em;
+  --title-tracking: .055em;
+  --header-rule: 1px solid var(--ui-border2);
+  --table-head: var(--ui-code-bg);
+  --body-tracking: .04em;
+  --paragraph-gap: 1.24em;
+  --editor-line-height: 1.9;
 
-  /* 仅正文画布启用温润书卷体（绝不回退锯齿 SimSun），UI 保持干净无衬线 */
-  --font-editor: "LXGW WenKai", "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STZhongsong", Georgia, "PingFang SC", "Microsoft YaHei", serif;
-  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
-
-  --ui-bg: #FAF7F0;
-  --ui-panel: #F1ECE0;
-  --ui-card: #FFFDF8;
-  --ui-float: rgba(255, 253, 248, 0.90);
-  --ui-topbar-bg: var(--ui-panel);
-  --ui-input-bg: #FFFDF8;
-  --ui-hover: rgba(98, 78, 52, 0.065);
-  --ui-code-bg: #F2EDE1;
-  --ui-code-head: #EAE3D3;
-  --ui-quote-bg: rgba(179, 63, 44, 0.032);
-  --ui-quote-border: #C6A984;
-  --ui-backdrop: rgba(36, 30, 22, 0.40);
-  --ui-toast-bg: rgba(43, 36, 29, 0.92);
-  --ui-toast-text: #FAF7F0;
-
-  --ui-border: rgba(104, 88, 63, 0.12);
-  --ui-border2: rgba(104, 88, 63, 0.22);
-  --ui-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --ui-shadow-sm: 0 1px 2px rgba(62, 46, 25, 0.06), 0 1px 3px rgba(62, 46, 25, 0.04);
-  --ui-shadow: 0 0 0 1px rgba(104, 88, 63, 0.10), 0 14px 30px -6px rgba(62, 46, 25, 0.12);
-  --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(104, 88, 63, 0.12), 0 24px 56px -12px rgba(48, 34, 18, 0.22);
-
-  --ui-text: #26221E;
-  --ui-heading: #1E1A16;
-  --ui-text2: #5E564C;
-  --ui-muted: #8E8477;
-  --ui-accent: #B33F2C;
-  --ui-accent-hover: #963120;
-  --ui-accent-soft: rgba(179, 63, 44, 0.10);
-  --ui-accent-text: #FFFDF8;
-  --ui-accent-btn-bg: var(--ui-accent);
-  --focus-ring: 0 0 0 3px rgba(179, 63, 44, 0.20);
-
+  --ui-bg: #FFF4DB;
+  --ui-panel: #EDDBBA;
+  --ui-card: #FFFAEC;
+  --ui-code-bg: #F5E7CA;
+  --ui-border: #D8C3A1;
+  --ui-border2: #B59975;
+  --ui-sheet-shadow: 0 2px 3px #5D391018, 0 14px 29px -15px #70451B45;
+  --sheet-radius: 6px;
   --ui-radius-xs: 3px;
   --ui-radius-sm: 5px;
   --ui-radius-md: 6px;
   --ui-radius-lg: 10px;
-  --ui-radius: 6px;
+  --ui-backdrop: #34231566;
+  --ui-toast-bg: #442F20F5;
+  --ui-toast-text: #FFF4DB;
+  --ui-shadow-sm: 0 1px 3px #5737151F;
+  --ui-shadow: 0 14px 32px -6px #57371533;
+  --ui-shadow-lg: 0 24px 56px -12px #48290F47;
 
-  --editor-line-height: 1.88;
-  --typewriter-line-bg: rgba(179, 63, 44, 0.042);
-  --ui-selection-bg: rgba(179, 63, 44, 0.15);
-  --ui-find-bg: rgba(218, 165, 62, 0.28);
-  --ui-find-active-bg: rgba(179, 63, 44, 0.22);
+  --ui-text: #443126;
+  --ui-heading: #722D21;
+  --ui-text2: #614632;
+  --ui-muted: #715741;
+  --ui-accent: #9F3021;
+  --ui-accent-hover: #792015;
+  --ui-accent-text: #FFFAEC;
+  --ui-find-bg: #EDAE265C;
+  --ui-success: #385D36;
+  --ui-danger: #98263D;
+  --ui-warn: #824607;
+  --callout-tint: 7%;
+  --callout-note: #445B78;
+  --callout-tip: #48602A;
+  --callout-important: #913029;
 
-  --scrollbar-thumb: rgba(104, 88, 63, 0.22);
-  --scrollbar-thumb-hover: rgba(104, 88, 63, 0.38);
-
-  --diff-add-bg: #EBF4EC;
-  --diff-add: #2A6E47;
-  --diff-del-bg: #F9EAE6;
-  --diff-del: #B33F2C;
-  --ui-warn: #A66824;
-  --ui-danger: #B33F2C;
-  --ui-success: #2A6E47;
-
-  --callout-note: #4B6378;
-  --callout-tip: #3E6E58;
-  --callout-warning: #A66824;
-  --callout-important: #7B5074;
-
-  --hljs-comment: #8E8477;
-  --hljs-keyword: #A83B2A;
-  --hljs-string: #3A6B4C;
-  --hljs-title: #2E5A88;
-  --hljs-number: #9A5B1A;
-  --hljs-type: #6F4B8A;
-  --hljs-attr: #7E4C2C;
-  --hljs-punct: #6E6559;
+  --hljs-comment: #766044;
+  --hljs-keyword: #992F22;
+  --hljs-string: #435D27;
+  --hljs-title: #365172;
+  --hljs-number: #874608;
+  --hljs-type: #763764;
+  --hljs-attr: #2B5E54;
+  --hljs-punct: #634C35;
 }
 
-/* 巴川纸极轻 SVG 纤维噪点，替代旧版廉价点阵波点 */
-:where(html[data-skin="paper"]) #wysiwyg-scroll,
-:where(html[data-skin="zen"]) #wysiwyg-scroll {
-  background-color: var(--ui-bg);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.026'/%3E%3C/svg%3E");
-}
-
-:where(html[data-skin="paper"]) .ProseMirror h1,
-:where(html[data-skin="zen"]) .ProseMirror h1 {
-  border-bottom: 1px solid rgba(104, 88, 63, 0.18);
-  padding-bottom: 0.24em;
-}
-
-/* ========== 3. 刊物 · Swiss Editorial（瑞士印刷网格 + 克莱因蓝 / 兼容旧版 swiss） ========== */
+/* 刊物 · Gazette：灰绿报纸，松绿刊头与等宽数字 */
 :where(html[data-skin="editorial"]),
 :where(html[data-skin="swiss"]) {
   color-scheme: light;
-
   --font-ui: "Helvetica Neue", "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --font-title: var(--font-book);
+  --article-title: 2.52em;
+  --title-weight: 800;
+  --header-rule: 3px double var(--ui-accent);
+  --title-tracking: -.035em;
+  --paragraph-gap: .88em;
+  --editor-line-height: 1.72;
+  font-variant-numeric: tabular-nums;
 
-  --ui-bg: #FCFBF8;
-  --ui-panel: #F2F1EC;
-  --ui-card: #FFFFFF;
-  --ui-float: rgba(255, 255, 255, 0.94);
-  --ui-topbar-bg: var(--ui-panel);
-  --ui-input-bg: #FFFFFF;
-  --ui-hover: rgba(17, 20, 28, 0.05);
-  --ui-code-bg: #F4F3EE;
-  --ui-code-head: #EBEAE3;
-  --ui-quote-bg: #F7F6F1;
-  --ui-quote-border: var(--ui-accent);
-  --ui-backdrop: rgba(17, 19, 24, 0.42);
-  --ui-toast-bg: #111318;
-  --ui-toast-text: #FCFBF8;
-
-  --ui-border: #DFDDD4;
-  --ui-border2: #B8B8B0;
-  --ui-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --ui-shadow-sm: 0 1px 2px rgba(17, 19, 24, 0.06);
-  --ui-shadow: 0 0 0 1px rgba(17, 19, 24, 0.11), 0 10px 28px -4px rgba(17, 19, 24, 0.10);
-  --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(17, 19, 24, 0.13), 0 22px 52px -10px rgba(17, 19, 24, 0.18);
-
-  --ui-text: #111318;
-  --ui-heading: #0A0C10;
-  --ui-text2: #484B52;
-  --ui-muted: #777B84;
-  --ui-accent: #0B4BFF;
-  --ui-accent-hover: #0039D7;
-  --ui-accent-soft: rgba(11, 75, 255, 0.08);
-  --ui-accent-text: #FFFFFF;
-  --ui-accent-btn-bg: var(--ui-accent);
-  --focus-ring: 0 0 0 3px rgba(11, 75, 255, 0.22);
-
-  /* 克制建筑倒角：2 / 3 / 6 / 8px */
+  --ui-bg: #F5F6EC;
+  --ui-panel: #D8E2D6;
+  --ui-card: #FAFCF5;
+  --ui-code-bg: #E6ECDF;
+  --ui-border: #C0CEBD;
+  --ui-border2: #8EA38F;
+  --ui-sheet-shadow: 0 2px 6px #233D2D12;
+  --sheet-radius: 2px;
   --ui-radius-xs: 2px;
   --ui-radius-sm: 3px;
-  --ui-radius-md: 6px;
-  --ui-radius-lg: 8px;
-  --ui-radius: 3px;
+  --ui-radius-md: 4px;
+  --ui-radius-lg: 7px;
+  --ui-backdrop: #122D2166;
+  --ui-toast-bg: #173B2E;
+  --ui-toast-text: #F5F6EC;
+  --ui-shadow-sm: 0 1px 2px #19312014;
+  --ui-shadow: 0 10px 28px -4px #19312026;
+  --ui-shadow-lg: 0 22px 52px -10px #19312040;
 
-  --typewriter-line-bg: rgba(11, 75, 255, 0.045);
-  --ui-selection-bg: rgba(11, 75, 255, 0.15);
-  --ui-find-bg: rgba(255, 204, 0, 0.34);
-  --ui-find-active-bg: rgba(11, 75, 255, 0.18);
+  --ui-text: #242F29;
+  --ui-heading: #103F30;
+  --ui-text2: #394E43;
+  --ui-muted: #4F6256;
+  --ui-accent: #005B40;
+  --ui-accent-hover: #004431;
+  --ui-find-bg: #E6BE385C;
+  --ui-success: #345E22;
+  --ui-danger: #992843;
+  --ui-warn: #854311;
+  --callout-tint: 8%;
+  --callout-note: #275870;
+  --callout-tip: #076044;
+  --callout-important: #87334D;
 
-  --scrollbar-thumb: rgba(17, 19, 24, 0.20);
-  --scrollbar-thumb-hover: rgba(17, 19, 24, 0.38);
-
-  --diff-add-bg: #EAF6EE;
-  --diff-add: #117A42;
-  --diff-del-bg: #FCECEE;
-  --diff-del: #D1242F;
-  --ui-warn: #B86014;
-  --ui-danger: #D1242F;
-  --ui-success: #117A42;
-
-  --callout-note: #0B4BFF;
-  --callout-tip: #1A7554;
-  --callout-warning: #B86014;
-  --callout-important: #5B3CC4;
-
-  --hljs-comment: #7A7F87;
-  --hljs-keyword: #0B4BFF;
-  --hljs-string: #156E48;
-  --hljs-title: #111318;
-  --hljs-number: #C2410C;
-  --hljs-type: #5B3CC4;
-  --hljs-attr: #2D5B8A;
-  --hljs-punct: #666A73;
+  --hljs-comment: #566855;
+  --hljs-keyword: #00563D;
+  --hljs-string: #814029;
+  --hljs-title: #284E7B;
+  --hljs-number: #8A2842;
+  --hljs-type: #505F12;
+  --hljs-attr: #633E73;
+  --hljs-punct: #45584B;
 }
 
-/* 刊物级 H1 左对齐 48px × 3px 克莱因蓝短标尺 + 等宽数字 */
-:where(html[data-skin="editorial"]) .ProseMirror h1,
-:where(html[data-skin="swiss"]) .ProseMirror h1 {
-  position: relative;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  padding-bottom: 0.32em;
+/* 深色下选区略亮，主按钮用深色字，避免浅底白字。 */
+:where([data-skin="midnight"], [data-skin="obsidian"], [data-skin="graphite"], [data-skin="dusk"]) {
+  --ui-accent-text: var(--ui-panel);
+  --ui-accent-soft: color-mix(in srgb, var(--ui-accent) 13%, transparent);
+  --ui-selection-bg: color-mix(in srgb, var(--ui-accent) 23%, transparent);
+  --ui-find-active-bg: color-mix(in srgb, var(--ui-accent) 32%, transparent);
+  --ui-input-bg: var(--ui-panel);
+  --ui-inner-highlight: inset 0 1px 0 #FFFFFF0F;
+  --ui-shadow-sm: 0 1px 3px #0004;
+  --ui-shadow: 0 18px 44px -6px #0008;
+  --ui-shadow-lg: 0 28px 66px -10px #000A;
+  --title-weight: 600;
 }
 
-:where(html[data-skin="editorial"]) .ProseMirror h1::after,
-:where(html[data-skin="swiss"]) .ProseMirror h1::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  width: 48px;
-  height: 3px;
-  border-radius: 1px;
-  background: var(--ui-accent);
-  pointer-events: none;
-}
-
-:where(html[data-skin="editorial"]) .ProseMirror,
-:where(html[data-skin="editorial"]) .outline-list,
-:where(html[data-skin="swiss"]) .ProseMirror,
-:where(html[data-skin="swiss"]) .outline-list {
-  font-variant-numeric: tabular-nums;
-}
-
-/* ========== 4. 深靛 · Midnight Cobalt（图标同款深靛陶瓷暗夜） ========== */
+/* 深靛 · Midnight：深海蓝底与冰青色，代码用淡紫和薄荷区分 */
 :where(html[data-skin="midnight"]) {
   color-scheme: dark;
+  --article-title: 2.26em;
+  --title-tracking: -.015em;
+  --body-tracking: .012em;
+  --paragraph-gap: 1.06em;
+  --ui-bg: #182740;
+  --ui-panel: #0D172C;
+  --ui-card: #203150;
+  --ui-code-bg: #101C32;
+  --ui-border: #304562;
+  --ui-border2: #4D6687;
+  --ui-sheet-shadow: 0 8px 28px -8px #02081880;
+  --sheet-radius: 11px;
+  --ui-backdrop: #040916A3;
+  --ui-toast-bg: #263B5D;
+  --ui-toast-text: #ECF6FF;
+  --ui-text: #D6E3F8;
+  --ui-heading: #E7F5FF;
+  --ui-text2: #B0C5E4;
+  --ui-muted: #93ABCF;
+  --ui-accent: #7DCFFF;
+  --ui-accent-hover: #ACE4FF;
+  --ui-find-bg: #EEB46247;
+  --ui-success: #80DAB5;
+  --ui-danger: #FF96AC;
+  --ui-warn: #F3C581;
+  --callout-tint: 10%;
+  --callout-note: #82BCFF;
+  --callout-tip: #73DDCB;
+  --callout-important: #C6A8FF;
 
-  --ui-bg: #0B101D;
-  --ui-panel: #101728;
-  --ui-card: #151E33;
-  --ui-float: rgba(21, 30, 51, 0.84);
-  --ui-topbar-bg: linear-gradient(180deg, color-mix(in srgb, var(--ui-panel) 90%, #2B4891) 0%, var(--ui-panel) 100%);
-  --ui-input-bg: #0D1424;
-  --ui-hover: rgba(194, 218, 255, 0.065);
-  --ui-code-bg: #0F1627;
-  --ui-code-head: #131C31;
-  --ui-quote-bg: rgba(92, 160, 255, 0.055);
-  --ui-quote-border: rgba(87, 146, 255, 0.45);
-  --ui-backdrop: rgba(4, 7, 16, 0.64);
-  --ui-toast-bg: rgba(24, 35, 61, 0.94);
-  --ui-toast-text: #E8F0FF;
-
-  --ui-border: rgba(143, 184, 255, 0.11);
-  --ui-border2: rgba(160, 198, 255, 0.21);
-  --ui-inner-highlight: inset 0 1px 0 rgba(194, 218, 255, 0.14);
-  --ui-shadow-sm: 0 1px 2px rgba(2, 5, 18, 0.35), inset 0 1px 0 rgba(194, 218, 255, 0.08);
-  --ui-shadow: 0 0 0 1px rgba(143, 184, 255, 0.12), 0 20px 48px -8px rgba(2, 5, 18, 0.68);
-  --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(143, 184, 255, 0.16), 0 28px 68px -12px rgba(1, 3, 12, 0.82);
-
-  --ui-text: #E7EEFC;
-  --ui-heading: #F2F6FF;
-  --ui-text2: #96A6C8;
-  --ui-muted: #5F7094;
-  --ui-accent: #5792FF;
-  --ui-accent-hover: #75A7FF;
-  --ui-accent-soft: rgba(87, 146, 255, 0.16);
-  --ui-accent-text: #FFFFFF;
-  --ui-accent-btn-bg: linear-gradient(180deg, #3B6AF7 0%, #274FE0 100%);
-  --focus-ring: 0 0 0 3px rgba(87, 146, 255, 0.28);
-
-  --typewriter-line-bg: rgba(87, 146, 255, 0.075);
-  --ui-selection-bg: rgba(77, 136, 255, 0.28);
-  --ui-find-bg: rgba(224, 165, 75, 0.28);
-  --ui-find-active-bg: rgba(87, 146, 255, 0.36);
-
-  --scrollbar-thumb: rgba(160, 198, 255, 0.18);
-  --scrollbar-thumb-hover: rgba(160, 198, 255, 0.34);
-
-  --diff-add-bg: rgba(46, 160, 67, 0.16);
-  --diff-add: #58D68D;
-  --diff-del-bg: rgba(248, 81, 73, 0.16);
-  --diff-del: #FF7B85;
-  --ui-warn: #E0A54B;
-  --ui-danger: #FF7B85;
-  --ui-success: #58D68D;
-
-  --callout-note: #6B9EFF;
-  --callout-tip: #4EBA9A;
-  --callout-warning: #E0A54B;
-  --callout-important: #A688E6;
-
-  --hljs-comment: #627399;
-  --hljs-keyword: #F4879B;
-  --hljs-string: #8CE0C5;
-  --hljs-title: #7AB2FF;
-  --hljs-number: #F2B866;
-  --hljs-type: #B99BFF;
-  --hljs-attr: #A6C8FF;
-  --hljs-punct: #7E90B8;
+  --hljs-comment: #849BC0;
+  --hljs-keyword: #C3A6FF;
+  --hljs-string: #78DFC3;
+  --hljs-title: #82B4FF;
+  --hljs-number: #FFB47D;
+  --hljs-type: #80DDF3;
+  --hljs-attr: #F5A6C7;
+  --hljs-punct: #A4B9DC;
 }
 
-/* 顶部极轻皇家蓝空气光晕 + 暗底字重克制防发虚 */
-:where(html[data-skin="midnight"]) #wysiwyg-scroll {
-  background-color: var(--ui-bg);
-  background-image: radial-gradient(60% 240px at 50% 0%, rgba(56, 108, 255, 0.075), transparent);
-  background-repeat: no-repeat;
-}
-
-:where(html[data-skin="midnight"]) .ProseMirror {
-  letter-spacing: 0.012em;
-}
-
-:where(html[data-skin="midnight"]) .ProseMirror h1,
-:where(html[data-skin="midnight"]) .ProseMirror h2,
-:where(html[data-skin="midnight"]) .ProseMirror h3 {
-  font-weight: 600;
-}
-
-/* ========== 5. 玄石 · Obsidian Matte（零色偏徕卡哑光暗灰 / 兼容旧版 graphite） ========== */
+/* 玄石 · Basalt：近黑哑光底、苔绿标记，短段落适合技术笔记 */
 :where(html[data-skin="obsidian"]),
 :where(html[data-skin="graphite"]) {
   color-scheme: dark;
+  --font-mono: "Cascadia Mono", "SF Mono", Consolas, Menlo, monospace;
+  --article-title: 2.08em;
+  --title-weight: 700;
+  --title-tracking: -.03em;
+  --paragraph-gap: .8em;
+  --editor-line-height: 1.7;
+  --ui-bg: #1C1E1B;
+  --ui-panel: #10110F;
+  --ui-card: #262823;
+  --ui-code-bg: #131512;
+  --ui-border: #373B33;
+  --ui-border2: #53594C;
+  --ui-sheet-shadow: none;
+  --sheet-radius: 3px;
+  --ui-radius-xs: 2px;
+  --ui-radius-sm: 3px;
+  --ui-radius-md: 4px;
+  --ui-radius-lg: 6px;
+  --ui-inner-highlight: inset 0 1px 0 transparent;
+  --table-head: var(--ui-card);
+  --ui-backdrop: #040503A8;
+  --ui-toast-bg: #34382F;
+  --ui-toast-text: #F2F5EB;
+  --ui-text: #E0E3D9;
+  --ui-heading: #F4F6ED;
+  --ui-text2: #BDC2B4;
+  --ui-muted: #9EA593;
+  --ui-accent: #B7D77D;
+  --ui-accent-hover: #D2EAA5;
+  --ui-find-bg: #E9A25D50;
+  --ui-success: #A4D997;
+  --ui-danger: #F69B86;
+  --ui-warn: #E9C170;
+  --callout-tint: 9%;
+  --callout-note: #95C5CF;
+  --callout-tip: #B2D384;
+  --callout-important: #E8A599;
 
-  --ui-bg: #151517;
-  --ui-panel: #1B1B1E;
-  --ui-card: #222226;
-  --ui-float: rgba(34, 34, 38, 0.86);
-  --ui-topbar-bg: linear-gradient(180deg, color-mix(in srgb, var(--ui-panel) 94%, #ffffff) 0%, var(--ui-panel) 100%);
-  --ui-input-bg: #17171A;
-  --ui-hover: rgba(255, 255, 255, 0.055);
-  --ui-code-bg: #1A1A1D;
-  --ui-code-head: #1F1F23;
-  --ui-quote-bg: rgba(255, 255, 255, 0.03);
-  --ui-quote-border: rgba(255, 255, 255, 0.22);
-  --ui-backdrop: rgba(0, 0, 0, 0.62);
-  --ui-toast-bg: rgba(38, 38, 43, 0.94);
-  --ui-toast-text: #ECECEF;
-
-  --ui-border: rgba(255, 255, 255, 0.075);
-  --ui-border2: rgba(255, 255, 255, 0.14);
-  --ui-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --ui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --ui-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 18px 44px -6px rgba(0, 0, 0, 0.65);
-  --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.11), 0 28px 66px -10px rgba(0, 0, 0, 0.78);
-
-  --ui-text: #E7E7EB;
-  --ui-heading: #F2F2F5;
-  --ui-text2: #9898A2;
-  --ui-muted: #696973;
-  --ui-accent: #709EFF;
-  --ui-accent-hover: #8BB2FF;
-  --ui-accent-soft: rgba(112, 158, 255, 0.14);
-  --ui-accent-text: #FFFFFF;
-  --ui-accent-btn-bg: #3A6DF0;
-  --focus-ring: 0 0 0 3px rgba(112, 158, 255, 0.28);
-
-  --typewriter-line-bg: rgba(255, 255, 255, 0.036);
-  --ui-selection-bg: rgba(112, 158, 255, 0.24);
-  --ui-find-bg: rgba(212, 161, 90, 0.28);
-  --ui-find-active-bg: rgba(112, 158, 255, 0.30);
-
-  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.30);
-
-  --diff-add-bg: rgba(62, 168, 102, 0.14);
-  --diff-add: #5DD38C;
-  --diff-del-bg: rgba(235, 87, 87, 0.14);
-  --diff-del: #F2797F;
-  --ui-warn: #D4A15A;
-  --ui-danger: #F2797F;
-  --ui-success: #5DD38C;
-
-  --callout-note: #7C9FD6;
-  --callout-tip: #64B89B;
-  --callout-warning: #D4A15A;
-  --callout-important: #AB8ED1;
-
-  --hljs-comment: #6C6C76;
-  --hljs-keyword: #E6837A;
-  --hljs-string: #94CCA6;
-  --hljs-title: #7DAAFF;
-  --hljs-number: #E0AF70;
-  --hljs-type: #C49CE8;
-  --hljs-attr: #8AC4D6;
-  --hljs-punct: #84848F;
+  --hljs-comment: #8B9482;
+  --hljs-keyword: #EFA17D;
+  --hljs-string: #B7D77D;
+  --hljs-title: #E9CE87;
+  --hljs-number: #DDA4BD;
+  --hljs-type: #85C4AC;
+  --hljs-attr: #AAC6D2;
+  --hljs-punct: #AFB5A7;
 }
 
-:where(html[data-skin="obsidian"]) .ProseMirror h1,
-:where(html[data-skin="obsidian"]) .ProseMirror h2,
-:where(html[data-skin="obsidian"]) .ProseMirror h3,
-:where(html[data-skin="graphite"]) .ProseMirror h1,
-:where(html[data-skin="graphite"]) .ProseMirror h2,
-:where(html[data-skin="graphite"]) .ProseMirror h3 {
-  font-weight: 600;
-}
-
-/* ========== 6. 松烟 · Warm Dusk（深夜低蓝光暖暗护眼款） ========== */
+/* 松烟 · Rosewood：烟紫纸、暖白书卷体和干玫瑰色 */
 :where(html[data-skin="dusk"]) {
   color-scheme: dark;
-
-  --ui-bg: #1A1714;
-  --ui-panel: #211D19;
-  --ui-card: #28231E;
-  --ui-float: rgba(40, 35, 30, 0.88);
-  --ui-topbar-bg: linear-gradient(180deg, color-mix(in srgb, var(--ui-panel) 94%, #FFF0DA) 0%, var(--ui-panel) 100%);
-  --ui-input-bg: #1C1815;
-  --ui-hover: rgba(240, 224, 200, 0.06);
-  --ui-code-bg: #201C18;
-  --ui-code-head: #26211C;
-  --ui-quote-bg: rgba(214, 148, 90, 0.055);
-  --ui-quote-border: rgba(214, 148, 90, 0.45);
-  --ui-backdrop: rgba(10, 7, 4, 0.66);
-  --ui-toast-bg: rgba(46, 40, 34, 0.95);
-  --ui-toast-text: #EDE3D4;
-
-  --ui-border: rgba(235, 214, 184, 0.09);
-  --ui-border2: rgba(235, 214, 184, 0.17);
-  --ui-inner-highlight: inset 0 1px 0 rgba(255, 240, 218, 0.08);
-  --ui-shadow-sm: 0 1px 2px rgba(10, 7, 4, 0.40), inset 0 1px 0 rgba(255, 240, 218, 0.05);
-  --ui-shadow: 0 0 0 1px rgba(235, 214, 184, 0.08), 0 20px 46px -8px rgba(10, 7, 4, 0.72);
-  --ui-shadow-md: var(--ui-shadow);
-  --ui-shadow-lg: 0 0 0 1px rgba(235, 214, 184, 0.11), 0 28px 68px -12px rgba(6, 4, 2, 0.84);
-
-  --ui-text: #EAE0D2;
-  --ui-heading: #F2E7D8;
-  --ui-text2: #A59989;
-  --ui-muted: #786D60;
-  --ui-accent: #D6945A;
-  --ui-accent-hover: #E3A976;
-  --ui-accent-soft: rgba(214, 148, 90, 0.15);
-  --ui-accent-text: #FFF8EE;
-  --ui-accent-btn-bg: #B8733B;
-  --focus-ring: 0 0 0 3px rgba(214, 148, 90, 0.28);
-
+  --font-editor: var(--font-book);
+  --article-title: 2.22em;
+  --title-tracking: .018em;
+  --body-tracking: .025em;
+  --paragraph-gap: 1.18em;
   --editor-line-height: 1.86;
-  --focus-dim-opacity: 0.38;
-  --typewriter-line-bg: rgba(214, 148, 90, 0.065);
-  --ui-selection-bg: rgba(214, 148, 90, 0.25);
-  --ui-find-bg: rgba(219, 162, 87, 0.30);
-  --ui-find-active-bg: rgba(214, 148, 90, 0.36);
+  --focus-dim-opacity: .38;
+  --ui-bg: #322733;
+  --ui-panel: #211A25;
+  --ui-card: #3C303D;
+  --ui-code-bg: #261E2A;
+  --ui-border: #503F50;
+  --ui-border2: #74596B;
+  --ui-sheet-shadow: 0 9px 28px -10px #10061099;
+  --sheet-radius: 9px;
+  --ui-backdrop: #160C18A8;
+  --ui-toast-bg: #4B3849;
+  --ui-toast-text: #FFF0E9;
+  --ui-text: #EADBD7;
+  --ui-heading: #FBE7DE;
+  --ui-text2: #CEB6BB;
+  --ui-muted: #B597A6;
+  --ui-accent: #F3A8B4;
+  --ui-accent-hover: #FFCBD1;
+  --ui-find-bg: #F2BD714D;
+  --ui-success: #A3D2B6;
+  --ui-danger: #FF9494;
+  --ui-warn: #F2C489;
+  --callout-tint: 11%;
+  --callout-note: #ACBFE5;
+  --callout-tip: #9BD1C2;
+  --callout-important: #F5A0BA;
 
-  --scrollbar-thumb: rgba(235, 214, 184, 0.16);
-  --scrollbar-thumb-hover: rgba(235, 214, 184, 0.32);
-
-  --diff-add-bg: rgba(116, 178, 120, 0.15);
-  --diff-add: #8AC48E;
-  --diff-del-bg: rgba(224, 126, 119, 0.15);
-  --diff-del: #E07E77;
-  --ui-warn: #DBA257;
-  --ui-danger: #E07E77;
-  --ui-success: #8AC48E;
-
-  --callout-note: #87A8BD;
-  --callout-tip: #82B38E;
-  --callout-warning: #DBA257;
-  --callout-important: #C28EA8;
-
-  --hljs-comment: #786D60;
-  --hljs-keyword: #E07E77;
-  --hljs-string: #A5BD7E;
-  --hljs-title: #E2B578;
-  --hljs-number: #D491B0;
-  --hljs-type: #86B3AD;
-  --hljs-attr: #D6945A;
-  --hljs-punct: #9A8E7E;
+  --hljs-comment: #AD909F;
+  --hljs-keyword: #F3A0B7;
+  --hljs-string: #A1D3CD;
+  --hljs-title: #EEC28E;
+  --hljs-number: #C9A7EF;
+  --hljs-type: #A6C5E4;
+  --hljs-attr: #E5B9AB;
+  --hljs-punct: #C6ACBC;
 }
 
-:where(html[data-skin="dusk"]) .ProseMirror {
-  letter-spacing: 0.015em;
-}
-
-:where(html[data-skin="dusk"]) .ProseMirror h1,
-:where(html[data-skin="dusk"]) .ProseMirror h2,
-:where(html[data-skin="dusk"]) .ProseMirror h3 {
-  font-weight: 600;
-}
-
-/* ========== 全局代码语法高亮映射（全走变量，所有内置与自定义皮肤自动适配） ========== */
+/* 代码语法高亮映射（lowlight / highlight.js） */
 :where(.hljs-comment, .hljs-quote) {
   color: var(--hljs-comment);
   font-style: italic;

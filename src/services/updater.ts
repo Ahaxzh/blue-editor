@@ -47,6 +47,25 @@ export interface UpdateProgress {
 
 const RELEASES_URL = 'https://github.com/betterblueblue/blue-editor/releases';
 
+/** 只把空白或单独的版本号标题视为占位，不误判带正文的更新说明。 */
+export function isPlaceholderReleaseNotes(notes?: string | null, version?: string | null): boolean {
+  const text = notes?.trim();
+  if (!text) return true;
+  const heading = text.replace(/^#{1,6}[ \t]+/, '').replace(/^Blue Editor[ \t]+/i, '');
+  const ver = version?.trim().replace(/^v+/i, '');
+  return Boolean(ver && heading.replace(/^v/i, '') === ver)
+    || /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/i.test(heading);
+}
+
+/** 更新说明暂缺时，不猜测本次版本具体改了什么。 */
+export function formatUpdateNotesFallback(info: Pick<UpdateInfo, 'latestVersion' | 'releaseNotes'>): string {
+  if (!isPlaceholderReleaseNotes(info.releaseNotes, info.latestVersion)) return info.releaseNotes;
+  const ver = info.latestVersion.trim().replace(/^v+/i, '');
+  return ver
+    ? `已发布 v${ver} 新版本。你可以直接更新，或前往 GitHub 查看完整变更。`
+    : '';
+}
+
 /** 把英文异常翻译成用户看得懂的中文提示 */
 function friendlyError(err: unknown): string {
   const s = String(err || '').toLowerCase();
