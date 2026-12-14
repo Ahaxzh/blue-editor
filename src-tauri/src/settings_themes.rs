@@ -11,27 +11,92 @@ use crate::common::{
 
 #[tauri::command]
 pub fn settings_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let f = settings_file(&app)?;
-    match fs::read_to_string(f) {
-        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))),
-        Err(_) => Ok(serde_json::json!({})),
-    }
+    access_settings(&settings_file(&app)?, None)
 }
 
 #[tauri::command]
 pub fn settings_set(app: tauri::AppHandle, patch: serde_json::Value) -> Result<(), String> {
-    let f = settings_file(&app)?;
-    let mut cur = fs::read_to_string(&f)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
+    access_settings(&settings_file(&app)?, Some(patch)).map(|_| ())
+}
+
+fn access_settings(path: &Path, patch: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    // 配置文件会被替换，必须锁住另一个固定文件，直到读改写全部结束。
+    let lock = fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut current = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    let dst = current.as_object_mut().ok_or("settings.json 根节点必须是对象")?;
+    if let Some(patch) = patch {
+        let serde_json::Value::Object(fields) = patch else {
+            return Err("设置补丁必须是对象".into());
+        };
+        dst.extend(fields);
+        let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        // 持锁期间没有其他写入者，可清理上次异常退出留下的临时文件。
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+        let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        // Windows 的标准库重命名支持替换已有文件，失败时不删除原件。
+        if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(tmp);
+            return Err(e.to_string());
         }
     }
-    let json = serde_json::to_string_pretty(&cur).map_err(|e| e.to_string())?;
-    fs::write(f, json).map_err(|e| e.to_string())
+    Ok(current)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blue-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir.join("settings.json")
+    }
+
+    #[test]
+    fn concurrent_patches_preserve_settings() {
+        let path = test_path("merge");
+        access_settings(&path, Some(json!({"skin":"paper"}))).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                scope.spawn(move || access_settings(path, Some(json!({(i.to_string()): i}))).unwrap());
+            }
+        });
+        let result = access_settings(&path, None).unwrap();
+        assert_eq!(result["skin"], "paper");
+        for i in 0..8 {
+            assert_eq!(result[i.to_string()], i);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_settings_are_not_overwritten() {
+        let path = test_path("invalid");
+        for raw in ["{", "[]", "null"] {
+            fs::write(&path, raw).unwrap();
+            assert!(access_settings(&path, Some(json!({"windowWidth":900}))).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }
 
 // ---------- 原生窗口标题栏与皮肤同步 ----------

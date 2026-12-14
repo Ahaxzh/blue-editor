@@ -4,6 +4,7 @@ import { bridge, isTauri, type DirEntryItem } from '../services/bridge';
 import { iconSvg } from '../utils/icons';
 import type { ConfirmDialogOptions } from './dialogs';
 import { $ } from './dom';
+import type { SidebarPane, SidebarOptions } from './sidebarState';
 import { basename, dirname, isPathInside, isSamePath, replacePathPrefix } from './paths';
 import type { DocTab } from './types';
 
@@ -17,8 +18,8 @@ export interface FileTreeDeps {
   renderTabBar: () => void;
   refreshExternalBanner: () => void;
   openFileByPath: (path: string) => Promise<unknown>;
-  toggleSidebar: (force?: boolean) => void;
-  switchSidebarPane: (pane: 'files' | 'outline' | 'search') => void;
+  toggleSidebar: (force?: boolean, persist?: boolean) => void;
+  switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions) => void;
   showToast: (msg: string) => void;
   showConfirmDialog: (opts: ConfirmDialogOptions) => Promise<'primary' | 'secondary' | 'cancel'>;
   retainWatch: (path: string | null) => void;
@@ -252,8 +253,8 @@ export function openTreeContextMenu(
 
 export async function startInlineTreeCreate(kind: 'file' | 'dir', targetDir: string): Promise<void> {
   if (!workspaceDir) return;
-  if ($('sidebar').classList.contains('hidden')) d().toggleSidebar(true);
-  d().switchSidebarPane('files');
+  if ($('sidebar').classList.contains('hidden')) d().toggleSidebar(true, false);
+  d().switchSidebarPane('files', { persist: false, autoFocus: false });
 
   if (!isSamePath(targetDir, workspaceDir)) {
     expandedDirs.add(targetDir);

@@ -12,6 +12,10 @@ import {
   isWindows,
   type AppSettings,
 } from './services/bridge';
+import {
+  DEFAULT_SIDEBAR_WIDTH, clampSidebarPreference, normalizeSidebarPane, sidebarDragPreference,
+  type SidebarPane, type SidebarOptions,
+} from './ui/sidebarState';
 import { editorJsonToMarkdown, markdownToCleanHtml } from './services/markdown';
 import { applyCnTypographyToEditor, countDocumentWords } from './services/typography';
 import { iconSvg } from './utils/icons';
@@ -311,10 +315,11 @@ function bindWindowControls(): void {
     await bridge.windowToggleMaximize();
     void refreshWindowMaximizeBtn();
   });
-  closeBtn?.addEventListener('click', () => {
+  closeBtn?.addEventListener('click', async () => {
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
-    void bridge.windowClose();
+    await bridge.flushSettings();
+    await bridge.windowClose();
   });
 
   // Tauri 自带 drag.js 会在双击 data-tauri-drag-region 时调用 internal_toggle_maximize，
@@ -533,9 +538,6 @@ function resetEditorFontSize(): void {
 }
 
 // ---------- 侧栏宽度与正文版心宽度（拖拽 / 设置中心 / 全宽模式） ----------
-const DEFAULT_SIDEBAR_WIDTH = 248;
-const MIN_SIDEBAR_WIDTH = 180;
-const MAX_SIDEBAR_WIDTH = 520;
 const DEFAULT_EDITOR_WIDTH = 780;
 const MIN_EDITOR_WIDTH = 560;
 const MAX_EDITOR_WIDTH = 1600;
@@ -543,17 +545,8 @@ const MAX_EDITOR_WIDTH = 1600;
 let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let editorWidth = DEFAULT_EDITOR_WIDTH;
 
-function clampSidebarWidth(px: number): number {
-  const safe = Number.isFinite(px) ? px : DEFAULT_SIDEBAR_WIDTH;
-  const viewportMax = Math.max(
-    MIN_SIDEBAR_WIDTH,
-    Math.min(MAX_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.45))
-  );
-  return Math.round(Math.min(viewportMax, Math.max(MIN_SIDEBAR_WIDTH, safe)));
-}
-
 function applySidebarWidth(px: number, persist = true): void {
-  const next = clampSidebarWidth(px);
+  const next = clampSidebarPreference(px);
   sidebarWidth = next;
   settings.sidebarWidth = next;
   document.documentElement.style.setProperty('--sidebar-width', `${next}px`);
@@ -619,6 +612,7 @@ function bindWidthResizers(): void {
     e.preventDefault();
     const startX = e.clientX;
     const startW = $('sidebar').getBoundingClientRect().width;
+    const saved = sidebarWidth;
     let moved = false;
     let settled = false;
     document.body.classList.add('is-resizing-col');
@@ -628,7 +622,7 @@ function bindWidthResizers(): void {
       // 忽略 2px 内微抖动，避免双击重置前误触发拖拽持久化
       if (!moved && Math.abs(ev.clientX - startX) < 2) return;
       moved = true;
-      applySidebarWidth(startW + ev.clientX - startX, false);
+      applySidebarWidth(sidebarDragPreference(saved, startW, ev.clientX - startX, window.innerWidth), false);
     };
     const finish = () => {
       if (settled) return;
@@ -638,7 +632,7 @@ function bindWidthResizers(): void {
       window.removeEventListener('blur', finish);
       document.body.classList.remove('is-resizing-col');
       sidebarHandle.classList.remove('dragging');
-      if (moved) void bridge.settingsSet({ sidebarWidth });
+      if (moved && sidebarWidth !== saved) void bridge.settingsSet({ sidebarWidth });
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', finish);
@@ -698,17 +692,25 @@ function bindWidthPopover(): void {
   });
 }
 
-function toggleSidebar(force?: boolean): void {
+function toggleSidebar(force?: boolean, persist = true): void {
   const sb = $('sidebar');
   const next = force !== undefined ? force : sb.classList.contains('hidden');
   sb.classList.toggle('hidden', !next);
   $('btn-sidebar').classList.toggle('active', next);
   const box = $<HTMLInputElement>('set-sidebar');
   if (box) box.checked = next;
-  void bridge.settingsSet({ sidebar: next });
+  if (persist) {
+    settings.sidebar = next;
+    void bridge.settingsSet({ sidebar: next });
+  }
 }
 
-function switchSidebarPane(pane: 'files' | 'outline' | 'search'): void {
+function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
+  const { persist = false, autoFocus = true } = opts;
+  if (persist === true) {
+    settings.sidebarPane = pane;
+    void bridge.settingsSet({ sidebarPane: pane });
+  }
   document.querySelectorAll('.stab').forEach((btn) => {
     const active = (btn as HTMLElement).dataset.pane === pane;
     btn.classList.toggle('active', active);
@@ -718,7 +720,7 @@ function switchSidebarPane(pane: 'files' | 'outline' | 'search'): void {
   $('pane-outline').classList.toggle('hidden', pane !== 'outline');
   $('pane-search').classList.toggle('hidden', pane !== 'search');
   if (pane === 'outline') renderOutline();
-  if (pane === 'search') $<HTMLInputElement>('ws-search-input').focus();
+  if (pane === 'search' && autoFocus) $<HTMLInputElement>('ws-search-input').focus();
 }
 
 // ---------- 标签页管理 ----------
@@ -1109,8 +1111,8 @@ async function pickAndOpenFolder(): Promise<void> {
   const dir = await bridge.pickFolder();
   if (dir) {
     await setWorkspaceDir(dir);
-    toggleSidebar(true);
-    switchSidebarPane('files');
+    toggleSidebar(true, false);
+    switchSidebarPane('files', { persist: false, autoFocus: false });
   }
 }
 
@@ -1170,7 +1172,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>('.stab').forEach((btn) => {
     btn.addEventListener('click', () =>
-      switchSidebarPane(btn.dataset.pane as 'files' | 'outline' | 'search')
+      switchSidebarPane(normalizeSidebarPane(btn.dataset.pane), { persist: true, autoFocus: true })
     );
   });
 
@@ -1320,8 +1322,8 @@ function bindEvents(): void {
       openFindBar();
     } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
-      toggleSidebar(true);
-      switchSidebarPane('search');
+      toggleSidebar(true, false);
+      switchSidebarPane('search', { persist: false, autoFocus: true });
     } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
       // 编辑区外 Ctrl+B 切换侧栏（编辑区内留给加粗）
       if (!document.activeElement?.closest('.ProseMirror')) {
@@ -1382,7 +1384,8 @@ async function bootstrap(): Promise<void> {
   settings = await bridge.settingsGet();
   await bootstrapAppearance();
 
-  if (settings.sidebar === false) toggleSidebar(false);
+  if (settings.sidebar === false) toggleSidebar(false, false);
+  switchSidebarPane(normalizeSidebarPane(settings.sidebarPane), { persist: false, autoFocus: false });
   if (settings.focusMode) setFocusMode(true);
   if (settings.typewriterMode) setTypewriterMode(true);
   applyEditorFontSize(

@@ -2,6 +2,7 @@
 
 import { iconSvg, type IconName } from '../utils/icons';
 import { $ } from './dom';
+import type { SidebarPane, SidebarOptions } from './sidebarState';
 
 export type HelpGroup = 'write' | 'focus' | 'publish' | 'efficiency';
 
@@ -15,12 +16,12 @@ export interface HelpDialogDeps {
   isTypewriterMode: () => boolean;
   stepEditorFontSize: (delta: number) => void;
   runCnTypography: () => void;
-  toggleSidebar: (force?: boolean) => void;
+  toggleSidebar: (force?: boolean, persist?: boolean) => void;
   toggleEditorFullWidth: () => void;
   openPublishDialog: (tab: 'wechat' | 'card' | 'export') => void;
   openSettingsDialog: (tab?: 'appearance' | 'writing' | 'about') => Promise<void>;
   createTab: () => void;
-  switchSidebarPane: (pane: 'files' | 'outline' | 'search') => void;
+  switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions) => void;
   openCmdPalette: (query?: string) => void;
   openHistoryDialog: () => void;
   openUpdateDialog: (force?: boolean) => Promise<void>;
@@ -82,7 +83,7 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'code', name: '自定义 CSS 主题', desc: '把 .css 放进本机 themes 目录，或直接在设置中心插入代码片段微调外观；写坏了可用命令面板一键重置。', try: () => { closeHelp(); void d().openSettingsDialog('appearance'); }, tryLabel: '去设置' },
     { icon: 'refresh', name: 'CSS 急救重置', desc: '自定义 CSS 写坏导致界面不可用时，按 Windows Ctrl+Alt+Shift+0 或 macOS ⌘⌥⇧0，无需进设置即可清空外部主题与内联 CSS。', kbd: 'Ctrl+Alt+Shift+0' },
     { icon: 'filePlus', name: '多标签页', desc: '顶部可以同时打开多篇文档，点标签切换，标签上的小圆点表示有未保存修改。', kbd: 'Ctrl+N', try: () => { closeHelp(); d().createTab(); }, tryLabel: '新建' },
-    { icon: 'search', name: '全文件夹毫秒搜索', desc: 'Rust 原生遍历整个笔记目录，输入关键词秒出命中位置，点结果直接跳转。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true); d().switchSidebarPane('search'); }, tryLabel: '试一下' },
+    { icon: 'search', name: '全文件夹毫秒搜索', desc: 'Rust 原生遍历整个笔记目录，输入关键词秒出命中位置，点结果直接跳转。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); }, tryLabel: '试一下' },
     { icon: 'command', name: '万能命令面板', desc: '所有功能都在这一个框里：输入命令名、文件名或皮肤名（支持实时预览），回车即可执行。', kbd: 'Ctrl+K', try: () => { closeHelp(); d().openCmdPalette(); }, tryLabel: '打开' },
     { icon: 'history', name: '版本时光机', desc: '每次保存自动留档，随时红绿 Diff 对比并一键恢复，恢复后还能 Ctrl+Z 撤回。', try: () => { closeHelp(); d().openHistoryDialog(); }, tryLabel: '打开' },
     { icon: 'palette', name: '6 套精品皮肤切换', desc: '青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟，支持右下角调色盘悬停预览、一键明暗切换与跟随系统深浅色。', kbd: 'Ctrl+Shift+D', try: () => { closeHelp(); d().openCmdPalette('皮肤'); }, tryLabel: '切皮肤' },

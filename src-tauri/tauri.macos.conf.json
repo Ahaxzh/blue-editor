@@ -4,6 +4,7 @@
     "windows": [
       {
         "title": "Blue Editor",
+        "visible": false,
         "width": 1220,
         "height": 820,
         "minWidth": 680,

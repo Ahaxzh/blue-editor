@@ -83,6 +83,7 @@ export interface AppSettings {
   editorLineHeight?: number;
   /** 左侧目录 / 大纲栏宽度（px，默认 248，范围 180 ~ 520） */
   sidebarWidth?: number;
+  sidebarPane?: 'files' | 'outline' | 'search';
   /** 正文版心宽度（px，默认 780，范围 560 ~ 1600） */
   editorWidth?: number;
   /** 正文是否铺满可用宽度，默认 false */
@@ -92,6 +93,16 @@ export interface AppSettings {
   /** 用户选择跳过的版本号，启动时不再打扰 */
   skipUpdateVersion?: string;
   recentDir?: string;
+}
+
+const pendingSettings = new Set<Promise<void>>();
+
+function readLocalSettings(): AppSettings {
+  try {
+    return JSON.parse(localStorage.getItem('blue-editor-v1-settings') || '{}');
+  } catch {
+    return {};
+  }
 }
 
 export const isTauri = (): boolean =>
@@ -363,23 +374,33 @@ export const bridge = {
   },
 
   async settingsGet(): Promise<AppSettings> {
-    if (!isTauri()) {
-      try {
-        return JSON.parse(localStorage.getItem('blue-editor-v1-settings') || '{}');
-      } catch {
-        return {};
-      }
+    if (!isTauri()) return readLocalSettings();
+    try {
+      return await invoke<AppSettings>('settings_get');
+    } catch (e) {
+      // 配置文件损坏时回退默认设置，确保界面正常启动，同时保留损坏原文件不被覆盖
+      console.error('读取设置失败，已回退默认设置：', e);
+      return {};
     }
-    return invoke<AppSettings>('settings_get');
   },
 
   async settingsSet(patch: Partial<AppSettings>): Promise<void> {
     if (!isTauri()) {
-      const cur = await this.settingsGet();
+      const cur = readLocalSettings();
       localStorage.setItem('blue-editor-v1-settings', JSON.stringify({ ...cur, ...patch }));
       return;
     }
-    await invoke('settings_set', { patch });
+    const write = invoke<void>('settings_set', { patch });
+    pendingSettings.add(write);
+    try {
+      await write;
+    } finally {
+      pendingSettings.delete(write);
+    }
+  },
+
+  async flushSettings(): Promise<void> {
+    await Promise.allSettled(pendingSettings);
   },
 
   /** 把实时采样到的顶栏底色 / 文字色同步到原生窗口；非 Tauri 环境静默跳过 */

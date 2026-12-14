@@ -8,12 +8,11 @@ mod settings_themes;
 mod snapshots;
 mod updater;
 mod watcher;
-
-use std::fs;
+mod window_state;
 
 use tauri::Manager;
 
-use common::{settings_file, OpenedFilesState};
+use common::OpenedFilesState;
 use settings_themes::{apply_window_chrome, resolve_startup_skin, skin_default_chrome};
 use watcher::FileWatcherState;
 
@@ -89,14 +88,16 @@ pub fn run() {
                     .theme()
                     .ok()
                     .map(|t| matches!(t, tauri::Theme::Dark));
-                let settings = settings_file(app.handle())
-                    .ok()
-                    .and_then(|f| fs::read_to_string(f).ok())
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .unwrap_or_else(|| serde_json::json!({}));
+                let settings = settings_themes::settings_get(app.handle().clone())
+                    .unwrap_or_else(|e| {
+                        eprintln!("读取启动设置失败：{e}");
+                        serde_json::Value::Null
+                    });
                 let skin = resolve_startup_skin(&settings, system_is_dark);
                 let (bg, text, is_dark) = skin_default_chrome(&skin);
                 apply_window_chrome(&win, bg, text, is_dark);
+                window_state::restore(&win, &settings);
+                let _ = win.set_focus();
             }
             Ok(())
         })
@@ -139,6 +140,9 @@ pub fn run() {
         .expect("启动 Blue Editor 失败");
 
     app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            window_state::save(app_handle);
+        }
         // macOS Finder 双击 .md：冷启动阶段暂存供前端读取，前端就绪后直接事件推送不再堆积
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = event {
@@ -168,7 +172,6 @@ pub fn run() {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (app_handle, event);
+
     });
 }

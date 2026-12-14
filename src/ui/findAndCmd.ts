@@ -4,6 +4,7 @@ import type { Editor } from '@tiptap/core';
 import type { AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
+import type { SidebarPane, SidebarOptions } from './sidebarState';
 import { closeTreeContextMenu, getWorkspaceFilesFlat } from './fileTree';
 import { openHelpDialog } from './helpDialog';
 import { openHistoryDialog } from './historyDialog';
@@ -38,8 +39,8 @@ export interface FindCmdDeps {
   };
   getSettings: () => AppSettings;
   showToast: (msg: string) => void;
-  toggleSidebar: (force?: boolean) => void;
-  switchSidebarPane: (pane: 'files' | 'outline' | 'search') => void;
+  toggleSidebar: (force?: boolean, persist?: boolean) => void;
+  switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions) => void;
   toggleSplitPane: (force?: boolean) => void;
   toggleSourceMode: () => void;
   setFocusMode: (on: boolean) => void;
@@ -213,7 +214,7 @@ function collectCommands(): CmdEntry[] {
     },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
     { title: '中文排版一键修正', sub: '自动加空格/全角标点，支持 Ctrl+Z 撤回', kbd: 'Ctrl+Shift+T', run: () => d().runCnTypography() },
-    { title: '全文件夹毫秒搜索', sub: 'Rust 原生全文检索整个目录', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true); d().switchSidebarPane('search'); } },
+    { title: '全文件夹毫秒搜索', sub: 'Rust 原生全文检索整个目录', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); } },
     { title: '版本时光机', sub: '查看历史快照与红绿对比', run: () => void openHistoryDialog() },
     { title: '切换左右分屏对照', sub: '实时 Markdown 源码或阅读预览', kbd: 'Ctrl+\\', run: () => d().toggleSplitPane() },
     { title: '切换源码视图', sub: '所见即所得 ↔ 纯净源码', kbd: 'Ctrl+/', run: () => d().toggleSourceMode() },
