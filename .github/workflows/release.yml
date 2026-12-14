@@ -37,7 +37,7 @@ jobs:
             cache_key: windows-x64
             artifact_name: blue-editor-windows-x64
     env:
-      # 未配置 Secret 时为空字符串，构建步骤会自动切换为无签名模式
+      # 缺少更新私钥时只允许非发版构建
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
@@ -71,21 +71,28 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: 生成 CI 构建配置（按 Secret 自动切换签名）
+        id: config
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           node - <<'EOF'
           const fs = require('fs');
           const signed = !!(process.env.TAURI_SIGNING_PRIVATE_KEY || '').trim();
+          if (!signed && process.env.GITHUB_REF.startsWith('refs/tags/v')) {
+            console.error('错误：正式发版必须配置 TAURI_SIGNING_PRIVATE_KEY，不能跳过更新签名。');
+            process.exit(1);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `signed=${signed}\n`);
           const cfg = {
             bundle: {
               createUpdaterArtifacts: signed,
-              targets: process.env.PLATFORM === 'macos' ? ['dmg', 'app'] : ['nsis']
+              targets: process.env.PLATFORM === 'macos' ? (signed ? ['dmg', 'app'] : ['dmg']) : ['nsis']
             }
           };
           fs.writeFileSync('src-tauri/tauri.ci.conf.json', JSON.stringify(cfg, null, 2));
-          console.log(signed ? '已检测到签名密钥，生成更新包与 .sig' : '未配置签名密钥，无签名模式构建');
+          console.log(signed ? '已检测到签名密钥，生成更新包与 .sig' : '未配置更新私钥，仅构建安装包和便携版（如有）');
           EOF
 
       - name: 编译并打包
@@ -103,6 +110,8 @@ jobs:
 
       - name: 整理产物（统一 ASCII 命名）
         shell: bash
+        env:
+          SIGNED: ${{ steps.config.outputs.signed }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -120,15 +129,14 @@ jobs:
                 exit 1
               fi
               cp "${dmgs[0]}" "$OUT/Blue-Editor_${VER}_${TAG}.dmg"
+              if [ "$SIGNED" != true ]; then continue; fi
               tarballs=("$REL/bundle/macos/"*.app.tar.gz)
               if [ "${#tarballs[@]}" -eq 0 ]; then
                 echo "错误：未在 $REL/bundle/macos/ 找到 $TARGET 架构的 .app.tar.gz 产物" >&2
                 exit 1
               fi
               cp "${tarballs[0]}" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz"
-              if [ -e "${tarballs[0]}.sig" ]; then
-                cp "${tarballs[0]}.sig" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz.sig"
-              fi
+              cp "${tarballs[0]}.sig" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz.sig"
             done
           else
             REL="src-tauri/target/x86_64-pc-windows-msvc/release"
@@ -139,12 +147,78 @@ jobs:
             fi
             NSIS="${nsises[0]}"
             cp "$NSIS" "$OUT/Blue-Editor_${VER}_x64-setup.exe"
-            if [ -e "$NSIS.sig" ]; then
+            if [ "$SIGNED" = true ]; then
+              test -s "$NSIS.sig"
               cp "$NSIS.sig" "$OUT/Blue-Editor_${VER}_x64-setup.exe.sig"
             fi
             cp "$REL/blue-editor.exe" "$OUT/Blue-Editor-${VER}-portable.exe"
           fi
           ls -lh "$OUT"
+
+      - name: 验证 macOS 安装包与更新包
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          SIGNED: ${{ steps.config.outputs.signed }}
+        run: |
+          set -euo pipefail
+          VER=$(node -p "require('./package.json').version")
+          WORK=$(mktemp -d)
+          MOUNT=''
+          cleanup() {
+            if [ -n "$MOUNT" ]; then
+              hdiutil detach "$MOUNT" || hdiutil detach -force "$MOUNT" || true
+            fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          verify_app() {
+            local app="$1" arch="$2" info exe version
+            test -d "$app"
+            test -s "$app/Contents/_CodeSignature/CodeResources"
+            codesign --verify --deep --strict --verbose=4 "$app"
+            info=$(codesign -dv --verbose=4 "$app" 2>&1)
+            grep -Eq '^Sealed Resources version=2([[:space:]]|$)' <<< "$info"
+            if [[ "$info" == *linker-signed* ]]; then
+              echo "错误：$app 只有链接器签名" >&2
+              return 1
+            fi
+            exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+            test -f "$app/Contents/MacOS/$exe"
+            test -x "$app/Contents/MacOS/$exe"
+            lipo "$app/Contents/MacOS/$exe" -verify_arch "$arch"
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+            test "$version" = "$VER"
+          }
+
+          for spec in aarch64:arm64 x64:x86_64; do
+            TAG=${spec%%:*}
+            ARCH=${spec##*:}
+            BASE="dist-assets/Blue-Editor_${VER}_${TAG}"
+            test -s "$BASE.dmg"
+            hdiutil verify "$BASE.dmg"
+            MOUNT="$WORK/mount-$TAG"
+            mkdir "$MOUNT"
+            hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$BASE.dmg"
+            verify_app "$MOUNT/Blue Editor.app" "$ARCH"
+            hdiutil detach "$MOUNT"
+            MOUNT=''
+
+            if [ "$SIGNED" = true ]; then
+              TAR="$BASE.app.tar.gz"
+              test -s "$TAR"
+              test -s "$TAR.sig"
+              command -v minisign >/dev/null || brew install minisign
+              node -p "require('./src-tauri/tauri.conf.json').plugins.updater.pubkey" | base64 -D > "$WORK/updater.pub"
+              base64 -D < "$TAR.sig" > "$WORK/update.minisig"
+              minisign -Vm "$TAR" -p "$WORK/updater.pub" -x "$WORK/update.minisig"
+              awk -F '\t' -v ver="$VER" '/^trusted comment: / {for (i=2; i<=NF; i++) if ($i == "version:" ver) ok=1} END {exit !ok}' "$WORK/update.minisig"
+              mkdir "$WORK/$TAG"
+              tar -xzf "$TAR" -C "$WORK/$TAG"
+              verify_app "$WORK/$TAG/Blue Editor.app" "$ARCH"
+            fi
+          done
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
