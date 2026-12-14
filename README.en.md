@@ -72,7 +72,7 @@
 
 ```bash
 brew tap betterblueblue/tap
-brew install --cask --no-quarantine blue-editor
+brew install --cask blue-editor
 ```
 
 **Windows (Scoop)**
@@ -91,7 +91,7 @@ Get the latest build from [GitHub Releases](https://github.com/betterblueblue/bl
 | Windows x64 | NSIS installer · portable `.exe` |
 | macOS | Apple Silicon `.dmg` · Intel `.dmg` |
 
-> If macOS reports that the app is damaged or that the developer cannot be verified when you first open a manually installed build, run `xattr -cr "/Applications/Blue Editor.app"` in Terminal. Installing with `brew --no-quarantine` above skips this step.
+> macOS builds are ad-hoc signed and not yet Apple notarized. If Gatekeeper blocks the first launch, try opening the app once and then click **Open Anyway** in **System Settings → Privacy & Security** (or run `xattr -cr "/Applications/Blue Editor.app"` in Terminal). In-app updates do not require re-signing.
 
 ## Keyboard Shortcuts
 

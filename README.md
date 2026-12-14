@@ -72,7 +72,7 @@
 
 ```bash
 brew tap betterblueblue/tap
-brew install --cask --no-quarantine blue-editor
+brew install --cask blue-editor
 ```
 
 **Windows（Scoop）**
@@ -91,7 +91,7 @@ scoop install betterblueblue/blue-editor
 | Windows x64 | NSIS 安装包 · 免安装绿色版 `.exe` |
 | macOS | Apple Silicon `.dmg` · Intel `.dmg` |
 
-> macOS 手动安装首次打开若提示「已损坏」或「无法验证开发者」，在终端执行 `xattr -cr "/Applications/Blue Editor.app"` 即可；通过上方 `brew --no-quarantine` 安装可直接跳过该步骤。
+> macOS 版本使用本地临时签名，尚未经过 Apple 公证。首次打开若被系统提示「无法验证开发者」，先尝试打开一次，再到「系统设置 → 隐私与安全性」点击「仍要打开」（或在终端执行 `xattr -cr "/Applications/Blue Editor.app"`）即可；应用内自动更新后无需重新签名。
 
 ## 常用快捷键
 
