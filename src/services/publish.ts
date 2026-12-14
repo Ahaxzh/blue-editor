@@ -6,6 +6,7 @@ import {
   Document,
   HeadingLevel,
   Packer,
+  ImageRun,
   Paragraph,
   ShadingType,
   Table,
@@ -14,8 +15,17 @@ import {
   TextRun,
   WidthType,
 } from 'docx';
-import type { JSONContent } from '@tiptap/core';
-import { markdownToCleanHtml } from './markdown';
+import { generateJSON, type JSONContent } from '@tiptap/core';
+import StarterKit from '@tiptap/starter-kit';
+import ImageExtension from '@tiptap/extension-image';
+import TableExtension from '@tiptap/extension-table';
+import RowExtension from '@tiptap/extension-table-row';
+import CellExtension from '@tiptap/extension-table-cell';
+import HeaderExtension from '@tiptap/extension-table-header';
+import TaskList from '@tiptap/extension-task-list';
+import TaskItem from '@tiptap/extension-task-item';
+import { MathInline, MathBlock, Callout } from '../editor/extensions';
+import { markdownToCleanHtml, markdownToEditorHtml } from './markdown';
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 
@@ -27,6 +37,16 @@ interface StyleRule {
   c: string;
 }
 
+const TEXT_LAYOUT = 'box-sizing:border-box;max-width:100%;overflow-wrap:break-word';
+const PUBLISH_LAYOUT: StyleRule[] = [
+  { s: 'p,li,blockquote,a', c: TEXT_LAYOUT },
+  { s: 'table', c: 'border-collapse:collapse;width:100%;margin:0;font-size:14px' },
+  { s: 'th,td', c: 'box-sizing:content-box;min-width:8em;overflow-wrap:anywhere' },
+  { s: 'code', c: 'overflow-wrap:anywhere;word-break:break-word;white-space:normal' },
+  { s: 'pre', c: 'box-sizing:border-box;max-width:100%;overflow-x:auto' },
+  { s: 'pre code', c: 'word-break:normal;overflow-wrap:normal;white-space:pre' },
+];
+
 const PUBLISH_THEMES: Record<PublishThemeKey, { name: string; rules: StyleRule[] }> = {
   blue: {
     name: '极简蓝调',
@@ -36,10 +56,9 @@ const PUBLISH_THEMES: Record<PublishThemeKey, { name: string; rules: StyleRule[]
       { s: 'h3', c: 'font-size:16px;font-weight:700;color:#1f2937;margin:16px 0 8px' },
       { s: 'p', c: 'font-size:15px;line-height:1.85;color:#27272a;margin:12px 0' },
       { s: 'blockquote', c: 'border-left:4px solid #3b82f6;background:#eff6ff;color:#475569;padding:10px 14px;margin:14px 0;border-radius:0 6px 6px 0' },
-      { s: 'pre', c: 'background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13px;line-height:1.6;margin:14px 0' },
+      { s: 'pre', c: 'background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;font-family:Consolas,Menlo,monospace;font-size:13px;line-height:1.6;margin:14px 0' },
       { s: 'code', c: 'background:#eef2ff;color:#1d4ed8;padding:2px 5px;border-radius:4px;font-family:Consolas,Menlo,monospace;font-size:13.5px' },
       { s: 'pre code', c: 'background:transparent;color:#1e293b;padding:0' },
-      { s: 'table', c: 'border-collapse:collapse;width:100%;margin:14px 0;font-size:14px' },
       { s: 'th', c: 'border:1px solid #cbd5e1;background:#eff6ff;padding:8px 10px;text-align:left;font-weight:600' },
       { s: 'td', c: 'border:1px solid #e2e8f0;padding:8px 10px' },
       { s: 'ul,ol', c: 'padding-left:22px;margin:10px 0;line-height:1.8;font-size:15px;color:#27272a' },
@@ -57,7 +76,6 @@ const PUBLISH_THEMES: Record<PublishThemeKey, { name: string; rules: StyleRule[]
       { s: 'pre', c: 'background:#f3f4f6;border-radius:6px;padding:12px 14px;font-family:Consolas,monospace;font-size:13px;line-height:1.6;margin:14px 0' },
       { s: 'code', c: 'background:#f3f4f6;color:#111827;padding:2px 5px;border-radius:3px;font-family:Consolas,monospace;font-size:13.5px' },
       { s: 'pre code', c: 'background:transparent;padding:0' },
-      { s: 'table', c: 'border-collapse:collapse;width:100%;margin:14px 0;font-size:14px' },
       { s: 'th', c: 'border:1px solid #d1d5db;background:#f3f4f6;padding:8px 10px;text-align:left' },
       { s: 'td', c: 'border:1px solid #e5e7eb;padding:8px 10px' },
       { s: 'ul,ol', c: 'padding-left:22px;margin:10px 0;line-height:1.85;font-size:15px' },
@@ -74,7 +92,6 @@ const PUBLISH_THEMES: Record<PublishThemeKey, { name: string; rules: StyleRule[]
       { s: 'pre', c: 'background:#0f172a;color:#e2e8f0;border-radius:8px;padding:14px 16px;font-family:Consolas,monospace;font-size:13px;line-height:1.65;margin:14px 0' },
       { s: 'code', c: 'background:#ccfbf1;color:#0f766e;padding:2px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13.5px' },
       { s: 'pre code', c: 'background:transparent;color:#e2e8f0;padding:0' },
-      { s: 'table', c: 'border-collapse:collapse;width:100%;margin:14px 0;font-size:14px' },
       { s: 'th', c: 'border:1px solid #99f6e4;background:#f0fdfa;padding:8px 10px;text-align:left' },
       { s: 'td', c: 'border:1px solid #cbd5e1;padding:8px 10px' },
       { s: 'ul,ol', c: 'padding-left:22px;margin:10px 0;line-height:1.85;font-size:15px' },
@@ -97,8 +114,23 @@ export function buildPlatformHtml(
       localImgCount++;
       if (platform === 'wechat') {
         img.replaceWith(document.createTextNode('[本地图片，请在后台重新上传]'));
+        return;
       }
     }
+    img.style.maxWidth ||= '100%';
+    img.style.height ||= 'auto';
+  });
+
+  host.querySelectorAll('table').forEach((table) => {
+    const parent = table.parentElement;
+    if (parent?.matches('section,div') && ['auto', 'scroll'].includes(parent.style.overflowX)) return;
+    const wrap = document.createElement('section');
+    // 直接写属性，避免 Chromium 序列化时丢掉 iOS 的滚动样式。
+    wrap.setAttribute('style', 'max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:14px 0');
+    wrap.tabIndex = 0;
+    wrap.setAttribute('aria-label', '表格');
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
   });
 
   // 公众号外链自动转为文末参考资料脚注；知乎/掘金保留原链接
@@ -140,7 +172,7 @@ export function buildPlatformHtml(
   }
 
   const theme = PUBLISH_THEMES[themeKey] || PUBLISH_THEMES.blue;
-  for (const rule of theme.rules) {
+  for (const rule of [...theme.rules, ...PUBLISH_LAYOUT]) {
     host.querySelectorAll(rule.s).forEach((el) => {
       (el as HTMLElement).style.cssText += ';' + rule.c;
     });
@@ -152,7 +184,7 @@ export function buildPlatformHtml(
   });
 
   const html =
-    '<section style="font-family:-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,sans-serif;padding:4px 2px">' +
+    `<section style="font-family:-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,sans-serif;padding:4px 2px;${TEXT_LAYOUT}">` +
     host.innerHTML +
     '</section>';
   return { html, plain: host.textContent || '', localImgCount, refCount: refs.length };
@@ -297,9 +329,19 @@ function traceRoundedRect(
 
 const NO_LINE_START = new Set([...'，。、！？；：）》】”’,.!?;:)']);
 
-function wrapCanvasLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+function ellipsize(ctx: CanvasRenderingContext2D, text: string, width: number): string {
+  let out = '';
+  for (const char of text) {
+    if (ctx.measureText(out + char + '…').width > width) break;
+    out += char;
+  }
+  return out + '…';
+}
+
+function wrapCanvasLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, limit: number): string[] {
   const out: string[] = [];
   for (const para of text.replace(/\r\n/g, '\n').split('\n')) {
+    if (out.length > limit) break;
     if (!para.trim()) {
       out.push('');
       continue;
@@ -308,17 +350,25 @@ function wrapCanvasLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: 
     const tokens = para.match(/[A-Za-z0-9._-]+|\s+|./gu) || [];
     let line = '';
     for (const tk of tokens) {
-      const next = line + tk;
-      if (ctx.measureText(next).width > maxWidth && line) {
-        if (tk.length === 1 && NO_LINE_START.has(tk)) {
-          out.push(next);
+      if (out.length > limit) return out;
+      if (line && ctx.measureText(line + tk).width > maxWidth) {
+        const chars = Array.from(line.trimEnd());
+        const carry = NO_LINE_START.has(tk) && chars.length > 1 ? chars.pop()! : '';
+        if (chars.length) out.push(chars.join(''));
+        line = carry;
+      }
+      const token = line ? tk : tk.trimStart();
+      if (ctx.measureText(line + token).width <= maxWidth) {
+        line += token;
+        continue;
+      }
+      for (const char of token) {
+        if (ctx.measureText(line + char).width > maxWidth) {
+          out.push(line);
+          if (out.length > limit) return out;
           line = '';
-        } else {
-          out.push(line.trimEnd());
-          line = tk.trimStart();
         }
-      } else {
-        line = next;
+        line += char;
       }
     }
     if (line.trim()) out.push(line.trimEnd());
@@ -331,11 +381,11 @@ export function renderQuoteCard(
   quote: string,
   author: string,
   skinKey: string
-): void {
+): { truncated: boolean } {
   const resolvedSkin = migrateSkinId(skinKey);
   const pal = CARD_PALETTES[resolvedSkin];
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return { truncated: false };
 
   const W = 900;
   const H = 1200;
@@ -397,13 +447,25 @@ export function renderQuoteCard(
 
   // 自动适配字号排版正文
   const cleanQuote = quote.trim() || '写作本该轻快而专注。';
-  const fontSize = cleanQuote.length > 160 ? 34 : cleanQuote.length > 90 ? 40 : 48;
-  const lineHeight = Math.round(fontSize * 1.72);
-  ctx.font = `500 ${fontSize}px ${pal.font}`;
-  ctx.fillStyle = pal.text;
-  const lines = wrapCanvasLines(ctx, cleanQuote, cw - 140).slice(0, 14);
-
+  const width = cw - 140;
   let y = cy + 250;
+  const lastBaseline = cy + ch - 172;
+  let lines: string[] = [];
+  let lineHeight = 0;
+  let capacity = 0;
+  for (const size of [48, 44, 40, 36, 32, 28]) {
+    ctx.font = `500 ${size}px ${pal.font}`;
+    lineHeight = Math.round(size * 1.65);
+    capacity = 1 + Math.floor((lastBaseline - y) / lineHeight);
+    lines = wrapCanvasLines(ctx, cleanQuote, width, capacity);
+    if (lines.length <= capacity) break;
+  }
+  const truncated = lines.length > capacity;
+  if (truncated) {
+    lines.length = capacity;
+    lines[capacity - 1] = ellipsize(ctx, lines[capacity - 1], width);
+  }
+  ctx.fillStyle = pal.text;
   for (const l of lines) {
     if (l) ctx.fillText(l, cx + 68, y);
     y += lineHeight;
@@ -417,22 +479,73 @@ export function renderQuoteCard(
   ctx.lineTo(cx + cw - 68, cy + ch - 132);
   ctx.stroke();
 
-  ctx.font = `600 26px ${pal.font}`;
   ctx.fillStyle = pal.muted;
-  ctx.fillText(author.trim() || 'Blue Editor', cx + 68, cy + ch - 82);
 
   const dateStr = new Date().toLocaleDateString('zh-CN');
   ctx.font = `500 22px ${pal.font}`;
   const dw = ctx.measureText(dateStr).width;
   ctx.fillText(dateStr, cx + cw - 68 - dw, cy + ch - 82);
+  ctx.font = `600 26px ${pal.font}`;
+  const name = author.trim() || 'Blue Editor';
+  const available = cw - 136 - dw - 28;
+  const shorten = ctx.measureText(name).width > available;
+  ctx.fillText(shorten ? ellipsize(ctx, name, available) : name, cx + 68, cy + ch - 82);
+  return { truncated: truncated || shorten };
 }
 
 // ---------- 免 Pandoc 纯前端 Word (.docx) 生成器 ----------
 
-function runsFromInline(nodes?: JSONContent[]): TextRun[] {
-  if (!nodes || !nodes.length) return [new TextRun('')];
-  const runs: TextRun[] = [];
-  for (const n of nodes) {
+async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun | TextRun> {
+  const src = String(n.attrs?.src || '');
+  try {
+    const local = resolveLocalFilePath(src, path);
+    let data: Uint8Array<ArrayBuffer>;
+    if (local) {
+      const { base64 } = await bridge.readImageBase64(local);
+      data = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+    } else if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+      const res = await fetch(src, { signal: AbortSignal.timeout(12000) });
+      if (!res.ok) throw new Error();
+      data = new Uint8Array(await res.arrayBuffer());
+    } else throw new Error();
+    const view = new DataView(data.buffer);
+    const sig = view.getUint32(0);
+    const type = sig === 0x89504e47 ? 'png' : sig >>> 8 === 0xffd8ff ? 'jpg'
+      : sig >>> 8 === 0x474946 ? 'gif' : sig >>> 16 === 0x424d ? 'bmp' : null;
+    if (!type) throw new Error();
+    let width: number, height: number;
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(new Blob([data]));
+      width = bitmap.width;
+      height = bitmap.height;
+      bitmap.close();
+    } else if (type === 'png') {
+      width = view.getUint32(16);
+      height = view.getUint32(20);
+    } else {
+      const img = new Image();
+      img.src = URL.createObjectURL(new Blob([data]));
+      try {
+        await img.decode();
+        width = img.naturalWidth;
+        height = img.naturalHeight;
+      } finally { URL.revokeObjectURL(img.src); }
+    }
+    if (!width || !height) throw new Error();
+    const scale = Math.min(1, 560 / width, 800 / height);
+    return new ImageRun({ type, data, transformation: { width: width * scale, height: height * scale } });
+  } catch {
+    return new TextRun(`[图片未找到: ${n.attrs?.alt || src.slice(0, 120) || '未知图片'}]`);
+  }
+}
+
+function runsFromInline(images: Map<JSONContent, ImageRun | TextRun>, nodes?: JSONContent[]) {
+  const runs: (TextRun | ImageRun)[] = [];
+  for (const n of nodes || []) {
+    if (n.type === 'image') {
+      runs.push(images.get(n)!);
+      continue;
+    }
     if (n.type === 'hardBreak') {
       runs.push(new TextRun({ break: 1 }));
       continue;
@@ -470,23 +583,45 @@ const HEADING_LEVELS: Record<number, (typeof HeadingLevel)[keyof typeof HeadingL
   6: HeadingLevel.HEADING_6,
 };
 
-export async function exportDocxBytes(docJson: JSONContent): Promise<Uint8Array> {
-  const children: Array<Paragraph | Table> = [];
+export async function exportDocxBytes(input: JSONContent | string, path: string | null = null): Promise<Uint8Array> {
+  const docJson = typeof input === 'string' ? generateJSON(markdownToEditorHtml(input), [
+    StarterKit, ImageExtension.configure({ inline: true, allowBase64: true }),
+    TableExtension, RowExtension, CellExtension, HeaderExtension,
+    TaskList, TaskItem.configure({ nested: true }), MathInline, MathBlock, Callout,
+  ]) : input;
+  const images = new Map<JSONContent, ImageRun | TextRun>();
+  async function loadImages(node: JSONContent) {
+    if (node.type === 'image') images.set(node, await wordImage(node, path));
+    for (const child of node.content || []) await loadImages(child);
+  }
+  await loadImages(docJson);
+  const children = wordBlocks(docJson, images);
+  const doc = new Document({ sections: [{ children }] });
+  const blob = await Packer.toBlob(doc);
+  return new Uint8Array(await blob.arrayBuffer());
+}
 
-  for (const n of docJson.content || []) {
+function wordBlocks(parent: JSONContent, images: Map<JSONContent, ImageRun | TextRun>, depth = 0, prefix = '') {
+  const children: Array<Paragraph | Table> = [];
+  const indent = depth ? { left: depth * 360 } : undefined;
+  for (const n of parent.content || []) {
+    const marker = prefix ? [new TextRun(prefix)] : [];
+    prefix = '';
     if (n.type === 'heading') {
       const lv = Math.min(6, Math.max(1, Number(n.attrs?.level || 1)));
       children.push(
         new Paragraph({
           heading: HEADING_LEVELS[lv],
-          children: runsFromInline(n.content),
+          indent,
+          children: [...marker, ...runsFromInline(images, n.content)],
           spacing: { before: 240, after: 120 },
         })
       );
-    } else if (n.type === 'paragraph') {
+    } else if (n.type === 'paragraph' || n.type === 'image') {
       children.push(
         new Paragraph({
-          children: runsFromInline(n.content),
+          indent,
+          children: [...marker, ...runsFromInline(images, n.type === 'image' ? [n] : n.content)],
           spacing: { after: 140, line: 340 },
         })
       );
@@ -495,6 +630,7 @@ export async function exportDocxBytes(docJson: JSONContent): Promise<Uint8Array>
       const lines = raw.replace(/\n$/, '').split('\n');
       children.push(
         new Paragraph({
+          indent,
           shading: { type: ShadingType.CLEAR, fill: 'F4F6FA' },
           border: {
             left: { style: BorderStyle.SINGLE, size: 12, color: '3B5BF5' },
@@ -507,51 +643,28 @@ export async function exportDocxBytes(docJson: JSONContent): Promise<Uint8Array>
         })
       );
     } else if (n.type === 'blockquote' || n.type === 'callout') {
-      const text = (n.content || [])
-        .map((c) => (c.content || []).map((t) => t.text || '').join(''))
-        .join('\n');
-      children.push(
-        new Paragraph({
-          indent: { left: 360 },
-          shading: { type: ShadingType.CLEAR, fill: 'F8FAFC' },
-          border: { left: { style: BorderStyle.SINGLE, size: 16, color: '64748B' } },
-          spacing: { before: 100, after: 140 },
-          children: [new TextRun({ text, color: '475569', font: 'Microsoft YaHei' })],
-        })
-      );
+      children.push(...wordBlocks(n, images, depth + 1));
     } else if (n.type === 'bulletList' || n.type === 'orderedList' || n.type === 'taskList') {
       (n.content || []).forEach((li, idx) => {
         const prefix =
           n.type === 'orderedList'
-            ? `${idx + 1}. `
+            ? `${idx + Number(n.attrs?.start ?? 1)}. `
             : n.type === 'taskList'
               ? li.attrs?.checked
                 ? '☑ '
                 : '☐ '
               : '• ';
-        const firstP = (li.content || []).find((c) => c.type === 'paragraph');
-        children.push(
-          new Paragraph({
-            indent: { left: 360 },
-            spacing: { after: 80 },
-            children: [new TextRun({ text: prefix, font: 'Microsoft YaHei' }), ...runsFromInline(firstP?.content)],
-          })
-        );
+        children.push(...wordBlocks(li, images, depth + 1, prefix));
       });
     } else if (n.type === 'table') {
       const rows = (n.content || []).map(
         (row, rIdx) =>
           new TableRow({
             children: (row.content || []).map((cell) => {
-              const p = (cell.content || [])[0];
+              const blocks = wordBlocks(cell, images);
               return new TableCell({
                 shading: rIdx === 0 ? { type: ShadingType.CLEAR, fill: 'EFF6FF' } : undefined,
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.LEFT,
-                    children: runsFromInline(p?.content),
-                  }),
-                ],
+                children: blocks.length ? blocks : [new Paragraph('')],
               });
             }),
           })
@@ -575,11 +688,7 @@ export async function exportDocxBytes(docJson: JSONContent): Promise<Uint8Array>
     }
   }
 
-  const doc = new Document({
-    sections: [{ children }],
-  });
-  const blob = await Packer.toBlob(doc);
-  return new Uint8Array(await blob.arrayBuffer());
+  return children;
 }
 
 // ---------- 单文件自包含 HTML 导出 ----------
@@ -590,7 +699,9 @@ export async function buildStandaloneHtml(
   docPath: string | null
 ): Promise<string> {
   const host = document.createElement('div');
-  host.innerHTML = markdownToCleanHtml(markdown);
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true });
+  const mathStyle = host.querySelector('.katex')
+    ? `${await collectInlineKatexCss()}\n.katex { display: inline-block; max-width: 100%; overflow-x: auto; vertical-align: middle; }` : '';
 
   // 本地图片内嵌为 data URI
   const imgs = [...host.querySelectorAll('img')];
@@ -612,13 +723,16 @@ export async function buildStandaloneHtml(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${safeTitle}</title>
 <style>
-  body { max-width: 780px; margin: 40px auto; padding: 0 24px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; color: #181d27; line-height: 1.85; font-size: 15.5px; }
+  ${mathStyle}
+  .table-scroll { max-width: 100%; overflow-x: auto; }
+  body { box-sizing: border-box; overflow-wrap: break-word; max-width: 780px; margin: 40px auto; padding: 0 24px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; color: #181d27; line-height: 1.85; font-size: 15.5px; }
   h1,h2,h3 { line-height: 1.35; }
   pre { background: #f6f8fb; border: 1px solid #e5e9f0; border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: Consolas, Menlo, monospace; font-size: 13.5px; }
-  code { background: #f3f5fa; padding: 2px 5px; border-radius: 4px; font-family: Consolas, Menlo, monospace; font-size: 0.9em; }
-  pre code { background: transparent; padding: 0; }
+  code { overflow-wrap: anywhere; background: #f3f5fa; padding: 2px 5px; border-radius: 4px; font-family: Consolas, Menlo, monospace; font-size: 0.9em; }
+  pre code { white-space: pre; overflow-wrap: normal; background: transparent; padding: 0; }
   /* 普通引用：书刊式灰线 + 透明底，与编辑器一致 */
   blockquote { border-left: 2.5px solid #d4dbe4; background: transparent; margin: 14px 0; padding: 0.45em 1.05em; color: #535862; }
   /* Callout：与编辑器一致的细框柔底 + 圆点标签 */
@@ -699,11 +813,15 @@ export async function buildPrintHtml(
   if (editorDom) {
     host.innerHTML = editorDom.innerHTML;
     // 移除编辑态 UI 控件（代码语言下拉、复制按钮、图片拖拽缩放手柄）
-    host.querySelectorAll('.code-block-head, .img-resize-handle').forEach((el) => el.remove());
+    host.querySelectorAll('.code-block-head, .img-resize-handle, .raw-html-edit-btn, .raw-html-editor').forEach((el) => el.remove());
     host.querySelectorAll('[contenteditable]').forEach((el) => el.removeAttribute('contenteditable'));
   } else {
-    host.innerHTML = markdownToCleanHtml(markdown);
+    host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true });
   }
+  host.querySelectorAll('table, col, th, td').forEach(el => {
+    el.removeAttribute('width');
+    el.removeAttribute('style');
+  });
 
   // 把图片内嵌成 data URI（兼容原始相对路径与 asset:// URL）
   const imgs = [...host.querySelectorAll('img')];
@@ -762,7 +880,8 @@ export async function buildPrintHtml(
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
-  .doc { width: 100%; }
+  .doc { width: 100%; overflow-wrap: anywhere; }
+  code { overflow-wrap: anywhere; word-break: break-word; }
   .doc > * + * { margin-top: 0.7em; }
   h1 { font-size: 1.9em; line-height: 1.3; margin: 0 0 0.55em; border-bottom: 1.5px solid #e5e9f0; padding-bottom: 0.25em; }
   h2 { font-size: 1.42em; line-height: 1.35; margin: 1.2em 0 0.45em; }
@@ -786,8 +905,8 @@ export async function buildPrintHtml(
   .callout-box[data-kind="important"] { --callout-tone: #74568c; }
   .callout-head { display: flex; align-items: center; gap: 6px; font-size: 0.8em; font-weight: 600; letter-spacing: 0.04em; color: color-mix(in srgb, var(--callout-tone) 78%, #181d27); margin-bottom: 6px; }
   .callout-head::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--callout-tone); opacity: 0.85; flex-shrink: 0; }
-  table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 13.5px; break-inside: avoid; page-break-inside: avoid; }
-  th, td { border: 1px solid #d4dbe4; padding: 7px 10px; text-align: left; vertical-align: top; }
+  table { border-collapse: collapse; width: 100%; table-layout: auto; max-width: 100%; margin: 1em 0; font-size: 13.5px; break-inside: avoid; page-break-inside: avoid; }
+  th, td { overflow-wrap: anywhere; word-break: break-word; border: 1px solid #d4dbe4; padding: 7px 10px; text-align: left; vertical-align: top; }
   th { background: #f3f6fb; font-weight: 600; }
   ul, ol { padding-left: 1.55em; margin: 0.5em 0; }
   li { margin: 0.22em 0; }

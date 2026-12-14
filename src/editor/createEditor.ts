@@ -178,6 +178,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       }),
       Table.configure({
         resizable: false,
+        renderWrapper: true,
       }),
       TableRow,
       TableHeader,
@@ -352,7 +353,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       return out;
     },
     showFindMatch(hit: Range | null): void {
-      scrollSyncToken += 1;
+      if (hit) scrollSyncToken += 1;
       editor.view.dispatch(editor.state.tr.setMeta(findHighlightKey, hit));
       if (hit) editor.view.dom.querySelector('.find-match')?.scrollIntoView({ block: 'center', inline: 'nearest' });
     },

@@ -25,7 +25,7 @@ export interface FileTreeDeps {
   retainWatch: (path: string | null) => void;
   releaseWatch: (path: string | null) => Promise<void>;
   /** 搜索命中后交给页内查找定位 */
-  revealSearchHit: (term: string) => void;
+  revealSearchHit: (term: string, line: number) => void;
 }
 
 let deps: FileTreeDeps | null = null;
@@ -580,8 +580,7 @@ export async function runWorkspaceSearch(): Promise<void> {
       lineText.textContent = hit.snippet;
       li.append(fileRow, lineText);
       li.addEventListener('click', async () => {
-        await d().openFileByPath(hit.path);
-        d().revealSearchHit(q);
+        if (await d().openFileByPath(hit.path)) d().revealSearchHit(q, hit.line);
       });
       list.appendChild(li);
     }

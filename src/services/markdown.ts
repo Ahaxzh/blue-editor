@@ -1,6 +1,7 @@
 // 高保真 Markdown ↔ TipTap/ProseMirror 双向转换层（毫秒级解析与序列化）
 
 import MarkdownIt from 'markdown-it';
+import katex from 'katex';
 import type { JSONContent } from '@tiptap/core';
 import { sanitizeSafeHtml } from './htmlSanitizer';
 
@@ -103,7 +104,7 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean): string {
   const mathBlocks: string[] = [];
   const mathInlines: string[] = [];
   if (mathToNodes) {
-    pre = pre.replace(/(?:^|\n)\$\$\s*\n([\s\S]*?)\n\$\$(?=\n|$)/g, (_m, expr: string) => {
+    pre = pre.replace(/^\$\$([^\n$]+|[ \t]*\n[\s\S]*?\n)\$\$[ \t]*$/gm, (_m, expr: string) => {
       mathBlocks.push(expr.trim());
       return `\n\n@@BLUE_MATH_BLOCK_${mathBlocks.length - 1}@@\n\n`;
     });
@@ -118,19 +119,40 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean): string {
   const env: RenderEnv = { rawHtmlBlocks };
   let html = mdHtmlParser.render(pre, env);
 
-  // 5. 替换数学公式占位符为自定义节点 HTML
-  html = html.replace(/<p>@@BLUE_MATH_BLOCK_(\d+)@@<\/p>/g, (_m, idx) => {
-    const latex = mathBlocks[Number(idx)] || '';
-    return `<div data-type="math-block" data-latex="${escapeAttr(latex)}"></div>`;
-  });
-  html = html.replace(/@@BLUE_MATH_BLOCK_(\d+)@@/g, (_m, idx) => {
-    const latex = mathBlocks[Number(idx)] || '';
-    return `<div data-type="math-block" data-latex="${escapeAttr(latex)}"></div>`;
-  });
-  html = html.replace(/@@BLUE_MATH_INLINE_(\d+)@@/g, (_m, idx) => {
-    const latex = mathInlines[Number(idx)] || '';
-    return `<span data-type="math-inline" data-latex="${escapeAttr(latex)}"></span>`;
-  });
+  // 5. 只替换文本节点，避免在链接、图片属性或代码里插入标签。
+  if (mathBlocks.length || mathInlines.length) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT);
+    const texts: Text[] = [];
+    while (walker.nextNode()) texts.push(walker.currentNode as Text);
+    for (const text of texts) {
+      const frag = document.createDocumentFragment();
+      let cursor = 0;
+      for (const match of text.data.matchAll(/@@BLUE_MATH_(BLOCK|INLINE)_(\d+)@@/g)) {
+        const block = match[1] === 'BLOCK';
+        const latex = (block ? mathBlocks : mathInlines)[Number(match[2])];
+        if (latex === undefined) continue;
+        frag.append(text.data.slice(cursor, match.index));
+        if (text.parentElement?.closest('code, pre')) {
+          frag.append(block ? `$$${latex}$$` : `$${latex}$`);
+        } else {
+          const el = document.createElement(block ? 'div' : 'span');
+          el.dataset.type = block ? 'math-block' : 'math-inline';
+          el.dataset.latex = latex;
+          frag.append(el);
+        }
+        cursor = match.index + match[0].length;
+      }
+      if (!cursor) continue;
+      frag.append(text.data.slice(cursor));
+      const parent = text.parentElement;
+      if (parent?.tagName === 'P' && parent.childNodes.length === 1 && frag.firstElementChild?.tagName === 'DIV') {
+        parent.replaceWith(frag);
+      } else text.replaceWith(frag);
+    }
+    html = tpl.innerHTML;
+  }
 
   // 6. 步骤 C：还原 details / 空锚点占位符
   html = html.replace(/<p>\s*@@BLUE_HTML_BLOCK_(\d+)@@\s*<\/p>/g, (_m, idx) => {
@@ -410,9 +432,9 @@ export function renderRawHtmlPreview(
 /** 渲染纯净语义 HTML（供多平台发布/分屏预览/导出 HTML 共用） */
 export function markdownToCleanHtml(
   markdown: string,
-  opts: { resolveImgSrc?: (src: string) => string } = {}
+  opts: { resolveImgSrc?: (src: string) => string; renderMath?: boolean } = {}
 ): string {
-  const html = renderMarkdownCore(markdown, false);
+  const html = renderMarkdownCore(markdown, !!opts.renderMath);
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   tpl.content.querySelectorAll('div[data-type="raw-html-block"]').forEach((el) => {
@@ -422,5 +444,22 @@ export function markdownToCleanHtml(
     frag.innerHTML = renderRawHtmlPreview(raw, opts.resolveImgSrc);
     el.replaceWith(frag.content);
   });
+  if (opts.renderMath) {
+    tpl.content.querySelectorAll<HTMLElement>('[data-latex]').forEach((el) => {
+      const displayMode = el.dataset.type === 'math-block';
+      el.innerHTML = katex.renderToString(el.dataset.latex || '', {
+        displayMode, throwOnError: false, trust: false, maxSize: 100,
+      });
+    });
+    tpl.content.querySelectorAll('table').forEach((table) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'table-scroll';
+      wrap.tabIndex = 0;
+      wrap.setAttribute('role', 'region');
+      wrap.setAttribute('aria-label', '表格');
+      table.replaceWith(wrap);
+      wrap.append(table);
+    });
+  }
   return tpl.innerHTML;
 }

@@ -45,10 +45,11 @@ import {
 import {
   bindFindAndCmdEvents,
   initFindAndCmd,
-  jumpFind,
+  revealSearchHit,
   openCmdPalette,
   openFindBar,
-  rebuildFindHits,
+  resetFindHits,
+  selectSourceRange,
   type FindCmdDeps,
 } from './ui/findAndCmd';
 import {
@@ -95,6 +96,7 @@ import {
 } from './ui/updateDialog';
 import { basename, dirname, normPath } from './ui/paths';
 import type { DocTab } from './ui/types';
+import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
 
 // ---------- 全局状态 ----------
@@ -117,8 +119,8 @@ function showToast(msg: string): void {
   toastTimer = window.setTimeout(() => el.classList.add('hidden'), 2400);
 }
 
-function getActiveTab(): DocTab {
-  return tabs.find((t) => t.id === activeTabId) || tabs[0];
+function getActiveTab(): DocTab | null {
+  return activeTabId ? tabs.find((t) => t.id === activeTabId) ?? null : null;
 }
 
 // ---------- 初始化编辑器 ----------
@@ -152,12 +154,13 @@ const blueEd = createBlueEditor({
 // 弹窗模块只拿到 getter / 动作，不反向依赖本文件
 initPublishDialog({
   getMarkdown: () => getCurrentMarkdown(),
-  getActiveTab: () => getActiveTab(),
+  getActiveTab: () => getActiveTab() ?? { title: '未命名.md', path: null },
   getSelectionText: () => {
+    if (sourceMode) return sourceSelectionText();
     const { from, to, empty } = blueEd.editor.state.selection;
     return empty ? '' : blueEd.editor.state.doc.textBetween(from, to, '\n');
   },
-  getEditorText: () => blueEd.editor.getText(),
+  getEditorText: () => sourceMode ? sourcePlainText(getCurrentMarkdown()) : blueEd.editor.getText(),
   getEditorJson: () => blueEd.editor.getJSON(),
   getEditorDom: () => blueEd.editor.view.dom as HTMLElement,
   isSourceMode: () => sourceMode,
@@ -168,13 +171,18 @@ initPublishDialog({
 initHistoryDialog({
   getActiveTab: () => getActiveTab(),
   getMarkdown: () => getCurrentMarkdown(),
-  setEditorMarkdown: (md) => blueEd.setMarkdown(md),
   onRestored: (content) => {
     const tab = getActiveTab();
     if (!tab) return;
+    if (sourceMode) $<HTMLTextAreaElement>('source-editor').value = content;
+    else blueEd.setMarkdown(content);
     tab.content = content;
     tab.dirty = true;
     renderTabBar();
+    syncSplitPane();
+    refreshWordsAndOutline();
+    scheduleDraftSave(tab);
+    resetFindHits();
   },
   showToast,
   showConfirmDialog,
@@ -229,7 +237,7 @@ initFileTree({
   getActiveTabId: () => activeTabId,
   activateTabFresh: (id) => {
     activeTabId = '';
-    activateTab(id);
+    activateTab(id, { skipSync: true });
   },
   createTab: () => createTab({ title: '未命名.md', content: '' }),
   renderTabBar,
@@ -241,14 +249,11 @@ initFileTree({
   showConfirmDialog,
   retainWatch,
   releaseWatch,
-  revealSearchHit: (term) => {
-    $<HTMLInputElement>('find-input').value = term;
-    rebuildFindHits(term);
-    jumpFind(1);
-  },
+  revealSearchHit: (term, line) => revealSearchHit(term, line, sourceMode ? getCurrentMarkdown() : getActiveTab()?.content ?? ''),
 } satisfies FileTreeDeps);
 
 initFindAndCmd({
+  isSourceMode: () => sourceMode,
   getEditorHost: () => blueEd,
   getSettings: () => settings,
   showToast,
@@ -730,12 +735,10 @@ function getCurrentMarkdown(): string {
 }
 
 function syncActiveTabContent(): void {
-  const tab = getActiveTab();
-  if (!tab) return;
-  tab.content = getCurrentMarkdown();
-  tab.scrollTop = sourceMode
-    ? $<HTMLTextAreaElement>('source-editor').scrollTop
-    : $('wysiwyg-scroll').scrollTop;
+  syncTabSnapshot(tabs, activeTabId, () => ({
+    content: getCurrentMarkdown(),
+    scrollTop: $(sourceMode ? 'source-editor' : 'wysiwyg-scroll').scrollTop,
+  }));
 }
 
 function renderTabBar(): void {
@@ -778,6 +781,15 @@ function renderTabBar(): void {
     });
     bar.appendChild(item);
   }
+  if (bar.dataset.activeId !== activeTabId) {
+    bar.dataset.activeId = activeTabId;
+    const item = bar.querySelector<HTMLElement>('.tab-item.active');
+    const bounds = bar.getBoundingClientRect();
+    const rect = item?.getBoundingClientRect();
+    if (rect && (rect.left < bounds.left || rect.right > bounds.right)) {
+      item?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    }
+  }
   const active = getActiveTab();
   if (active) {
     const location = active.path ? dirname(active.path) || '/' : active.title.replace(/\.(?:md|markdown|mdown)$/i, '');
@@ -787,12 +799,12 @@ function renderTabBar(): void {
   }
 }
 
-function activateTab(id: string): void {
+function activateTab(id: string, opts?: { skipSync?: boolean }): void {
   if (activeTabId === id) return;
-  syncActiveTabContent();
-  activeTabId = id;
-  const tab = getActiveTab();
+  const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
+  if (!opts?.skipSync) syncActiveTabContent();
+  activeTabId = id;
   const targetScroll = tab.scrollTop ?? 0;
 
   if (sourceMode) {
@@ -808,6 +820,7 @@ function activateTab(id: string): void {
   refreshWordsAndOutline();
   syncSplitPane();
   refreshExternalBanner();
+  resetFindHits();
   if (tab.path) {
     const dir = dirname(tab.path);
     if (!hasWorkspaceDir()) void setWorkspaceDir(dir);
@@ -854,6 +867,7 @@ function createTab(opts: {
   refreshWordsAndOutline();
   syncSplitPane();
   refreshExternalBanner();
+  resetFindHits();
   return tab;
 }
 
@@ -893,8 +907,7 @@ async function closeTab(id: string): Promise<void> {
   }
   if (activeTabId === id) {
     const next = tabs[Math.max(0, curIdx - 1)];
-    activeTabId = '';
-    activateTab(next.id);
+    activateTab(next.id, { skipSync: true });
   } else {
     renderTabBar();
   }
@@ -936,6 +949,18 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
     if (!picked) return false;
     targetPath = picked;
   }
+  const duplicate = tabs.find(
+    (t) => t !== tab && t.path && normPath(t.path) === normPath(targetPath)
+  );
+  if (duplicate?.dirty) {
+    const choice = await showConfirmDialog({
+      title: `覆盖「${duplicate.title}」？`,
+      message: '目标文件已在另一标签页打开且有未保存修改，覆盖将丢失这些修改。',
+      primaryText: '确认覆盖', cancelText: '取消',
+    });
+    if (choice !== 'primary') return false;
+  }
+  if (getActiveTab() !== tab) return false;
   const oldPath = tab.path;
   try {
     await bridge.writeTextFile(targetPath, tab.content, tab.eol);
@@ -949,10 +974,8 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
     tab.externalChange = null;
     tab.missingOnDisk = false;
     // 另存为覆盖了另一个已打开标签的文件：释放旧标签并清理其草稿，避免两个标签绑定同一路径
-    const duplicate = tabs.find(
-      (t) => t.id !== tab.id && t.path && normPath(t.path) === normPath(targetPath)
-    );
-    if (duplicate) {
+    if (duplicate && tabs.includes(duplicate)) {
+      if (getActiveTab() === duplicate) activateTab(tab.id);
       window.clearTimeout(draftTimers.get(duplicate.id));
       draftTimers.delete(duplicate.id);
       void bridge.draftClear(duplicate.id);
@@ -1015,10 +1038,12 @@ function toggleSourceMode(): void {
     srcEl.focus();
   } else {
     const ms = blueEd.setMarkdown(tab.content, tab.scrollTop ?? 0);
-    refreshWordsAndOutline();
     $('stat-perf').textContent = `渲染 ${ms} ms`;
     blueEd.editor.commands.focus(null, { scrollIntoView: false });
   }
+  refreshWordsAndOutline();
+  syncSplitPane();
+  resetFindHits();
 }
 
 function toggleSplitPane(force?: boolean): void {
@@ -1037,11 +1062,11 @@ function syncSplitPane(): void {
   if (mode === 'source') {
     src.classList.remove('hidden');
     prev.classList.add('hidden');
-    if (document.activeElement !== src) src.value = md;
+    if (src.value !== md) src.value = md;
   } else {
     src.classList.add('hidden');
     prev.classList.remove('hidden');
-    prev.innerHTML = markdownToCleanHtml(md);
+    prev.innerHTML = markdownToCleanHtml(md, { renderMath: true });
   }
 }
 
@@ -1066,7 +1091,9 @@ function refreshWordsAndOutline(): void {
 function renderOutline(): void {
   const ul = $('outline-list');
   ul.innerHTML = '';
-  const heads = blueEd.getHeadings();
+  const heads = sourceMode
+    ? Array.from(getCurrentMarkdown().matchAll(/^ {0,3}(#{1,6})[ \t]+(.+)$/gm), (m) => ({ level: m[1].length, text: m[2], pos: m.index! }))
+    : blueEd.getHeadings();
   if (!heads.length) {
     ul.innerHTML = '<li class="empty-tip">当前文档暂无标题</li>';
     return;
@@ -1076,7 +1103,7 @@ function renderOutline(): void {
     li.className = `lv${Math.min(4, h.level)}`;
     li.textContent = h.text;
     li.title = h.text;
-    li.addEventListener('click', () => blueEd.scrollToPos(h.pos));
+    li.addEventListener('click', () => sourceMode ? selectSourceRange(h.pos, h.pos) : blueEd.scrollToPos(h.pos));
     ul.appendChild(li);
   }
 }
@@ -1092,6 +1119,13 @@ function runCnTypography(): void {
 }
 
 async function copySelectionAsMarkdown(): Promise<void> {
+  if (sourceMode) {
+    const selected = sourceSelectionText();
+    if (!selected) return;
+    await navigator.clipboard.writeText(selected);
+    showToast('已复制选区为 Markdown 源码');
+    return;
+  }
   const { from, to, empty } = blueEd.editor.state.selection;
   if (empty) return;
   const slice = blueEd.editor.state.doc.slice(from, to);
@@ -1176,7 +1210,7 @@ function bindEvents(): void {
     );
   });
 
-  $<HTMLTextAreaElement>('source-editor').addEventListener('input', () => {
+  function onSourceInput(): void {
     const tab = getActiveTab();
     if (!tab) return;
     tab.dirty = true;
@@ -1184,8 +1218,9 @@ function bindEvents(): void {
     renderTabBar();
     scheduleMetaRefresh();
     scheduleDraftSave(tab);
-    syncSplitPane();
-  });
+    if (sourceMode) syncSplitPane();
+  }
+  $<HTMLTextAreaElement>('source-editor').addEventListener('input', onSourceInput);
 
   // 专注模式打字退隐：编辑器按键即触发淡出，移动鼠标超过阈值或移入顶底栏复原
   $('editor-mount').addEventListener('keydown', (e) => {
@@ -1215,16 +1250,9 @@ function bindEvents(): void {
   $<HTMLSelectElement>('split-mode').addEventListener('change', syncSplitPane);
   $<HTMLTextAreaElement>('split-source').addEventListener('input', (e) => {
     const val = (e.target as HTMLTextAreaElement).value;
-    if (!sourceMode) {
-      blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
-      scheduleMetaRefresh();
-    }
-    const tab = getActiveTab();
-    if (tab) {
-      tab.dirty = true;
-      markTypingActivity();
-      renderTabBar();
-    }
+    if (sourceMode) $<HTMLTextAreaElement>('source-editor').value = val;
+    else blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
+    onSourceInput();
   });
 
   // 状态栏按钮
@@ -1279,9 +1307,10 @@ function bindEvents(): void {
 
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
+    if (deferToDialog(e)) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.altKey && e.shiftKey && (e.key === '0' || e.code === 'Digit0')) {
-      // 盲操急救：无视弹窗与样式状态，直接清空外部主题和内联 CSS
+      // 盲操急救：无视样式状态，直接清空外部主题和内联 CSS
       e.preventDefault();
       resetCustomAppearance();
     } else if (e.key === 'F1') {

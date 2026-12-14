@@ -1005,7 +1005,33 @@ body.is-resizing-col {
   line-height: var(--editor-line-height, 1.82);
 }
 
+.split-preview img {
+  max-width: 100%;
+  height: auto;
+}
+
+:is(.ProseMirror, .split-preview) :not(pre) > code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+@media screen {
+  .ProseMirror .tableWrapper,
+  .split-preview .table-scroll,
+  :is(.ProseMirror, .split-preview) :is(.math-inline, .katex, .katex-display) {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  :is(.ProseMirror, .split-preview) .katex {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .ProseMirror .math-inline .katex { overflow: visible; }
+}
+
 .split-preview pre {
+  max-width: 100%;
+  overflow-x: auto;
   font-family: var(--font-mono);
   font-size: calc(var(--editor-font-size, 15.5px) * 0.87);
   line-height: 1.65;
@@ -2958,6 +2984,9 @@ dialog::backdrop {
 }
 
 .pub-preview {
+  box-sizing: border-box;
+  min-width: 0;
+  overflow-x: hidden;
   width: 100%;
   max-width: 100%;
   min-height: 100%;
@@ -4078,6 +4107,19 @@ dialog::backdrop {
     --ui-text2: #464646;
     --ui-code-bg: #f6f6f6;
   }
+  .ProseMirror pre {
+    --hljs-comment: #6a737d;
+    --hljs-keyword: #cf222e;
+    --hljs-string: #0a3069;
+    --hljs-title: #8250df;
+    --hljs-number: #0550ae;
+    --hljs-type: #953800;
+    --hljs-attr: #0550ae;
+    --hljs-punct: #334155;
+    background: #f8fafc;
+    color: #1e293b;
+  }
+  .ProseMirror pre code { color: inherit; }
   body.focus-mode .ProseMirror > * { opacity: 1; }
   pre, blockquote, table, img, .code-block-wrap, .math-block, .callout-box {
     break-inside: avoid;

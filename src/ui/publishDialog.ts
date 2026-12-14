@@ -106,12 +106,21 @@ function refreshPublishPreview(): void {
 }
 
 function refreshCardCanvas(): void {
-  renderQuoteCard(
+  const { truncated } = renderQuoteCard(
     $<HTMLCanvasElement>('card-canvas'),
     $<HTMLTextAreaElement>('card-text').value,
     $<HTMLInputElement>('card-author').value,
     $<HTMLInputElement>('card-skin').value
   );
+  let hint = document.getElementById('card-length-hint');
+  if (!hint) {
+    hint = document.createElement('small');
+    hint.id = 'card-length-hint';
+    hint.setAttribute('role', 'status');
+    $('card-text').after(hint);
+  }
+  hint.hidden = !truncated;
+  hint.textContent = truncated ? '文字较长，卡片已自动精简显示。' : '';
 }
 
 export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: string): void {
@@ -123,7 +132,7 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
   const cardAuthorEl = $<HTMLInputElement>('card-author');
   const selected = seedText || d().getSelectionText();
   const fallback = d().getEditorText().split('\n').find((l) => l.trim().length > 8) || '';
-  cardTextEl.value = (selected || fallback).trim().slice(0, 300);
+  cardTextEl.value = (selected || fallback).trim();
   cardAuthorEl.value = `《${d().getActiveTab().title.replace(/\.[^.]+$/, '')}》`;
   renderCardSkinPicker(migrateSkinId(document.documentElement.dataset.skin || d().getFallbackSkin()));
   refreshCardCanvas();
@@ -137,7 +146,7 @@ export async function handleExportDocx(): Promise<void> {
   const picked = await bridge.pickSaveFile(defName, 'Word 文档', ['docx']);
   if (!picked && isTauri()) return;
   try {
-    const bytes = await exportDocxBytes(d().getEditorJson());
+    const bytes = await exportDocxBytes(d().getMarkdown(), tab.path);
     await bridge.writeBinaryFile(picked || defName, bytes);
     d().showToast('Word (.docx) 导出完成，无需 Pandoc！');
   } catch (err) {

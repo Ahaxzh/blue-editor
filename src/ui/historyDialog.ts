@@ -15,7 +15,6 @@ export interface HistoryConfirmOptions {
 export interface HistoryDialogDeps {
   getActiveTab: () => { title: string; path: string | null } | null;
   getMarkdown: () => string;
-  setEditorMarkdown: (md: string) => void;
   /** 恢复后由 main 同步标签内容、未保存状态与标签栏 */
   onRestored: (content: string) => void;
   showToast: (msg: string) => void;
@@ -125,7 +124,6 @@ export function bindHistoryDialogEvents(): void {
     try {
       await bridge.historySnap(tab.path, d().getMarkdown());
       const content = await bridge.historyRead(tab.path, ts);
-      d().setEditorMarkdown(content);
       d().onRestored(content);
       $<HTMLDialogElement>('history-dialog').close();
       d().showToast('已恢复到所选历史版本');

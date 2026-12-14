@@ -4,6 +4,7 @@ import type { Editor } from '@tiptap/core';
 import type { AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
+import { hitIndexForLine, matchesTerm } from './tabSafety';
 import type { SidebarPane, SidebarOptions } from './sidebarState';
 import { closeTreeContextMenu, getWorkspaceFilesFlat } from './fileTree';
 import { openHelpDialog } from './helpDialog';
@@ -31,6 +32,7 @@ import {
 import { openUpdateDialog } from './updateDialog';
 
 export interface FindCmdDeps {
+  isSourceMode: () => boolean;
   getEditorHost: () => {
     editor: Editor;
     getHeadings: () => Array<{ level: number; text: string; pos: number }>;
@@ -89,8 +91,32 @@ export function closeFindBar(): void {
   showFindMatch(null);
 }
 
+export function resetFindHits(): void {
+  const visible = !$('findbar').classList.contains('hidden');
+  const term = visible ? $<HTMLInputElement>('find-input').value : '';
+  rebuildFindHits(term);
+  if (term) jumpFind(1);
+}
+
+export function revealSearchHit(term: string, line: number, markdown: string): void {
+  $<HTMLInputElement>('find-input').value = term;
+  rebuildFindHits(term);
+  if (!findHits.length) return;
+  jumpFind(1 + Math.min(findHits.length - 1, hitIndexForLine(markdown, term, line)));
+}
+
+export function selectSourceRange(from: number, to: number): void {
+  const src = $<HTMLTextAreaElement>('source-editor');
+  const input = $('find-input');
+  if (document.activeElement !== input) src.focus({ preventScroll: true });
+  src.setSelectionRange(from, to);
+  const height = parseFloat(getComputedStyle(src).lineHeight) || 20;
+  src.scrollTop = Math.max(0, (src.value.slice(0, from).split('\n').length - 1) * height - src.clientHeight / 2);
+}
+
 function showFindMatch(range: { from: number; to: number } | null): void {
-  d().getEditorHost().showFindMatch(range);
+  if (range && d().isSourceMode()) selectSourceRange(range.from, range.to);
+  else d().getEditorHost().showFindMatch(range);
 }
 
 export function rebuildFindHits(term: string): void {
@@ -102,13 +128,15 @@ export function rebuildFindHits(term: string): void {
     showFindMatch(null);
     return;
   }
-  d().getEditorHost().editor.state.doc.descendants((node, pos) => {
-    if (!node.isText || !node.text) return true;
-    const low = node.text.toLowerCase();
-    for (let i = low.indexOf(q); i !== -1; i = low.indexOf(q, i + 1)) {
+  const collect = (text: string, pos: number) => {
+    const low = text.toLowerCase();
+    for (let i = low.indexOf(q); i !== -1; i = low.indexOf(q, i + q.length)) {
       findHits.push({ from: pos + i, to: pos + i + q.length });
     }
-    return true;
+  };
+  if (d().isSourceMode()) collect($<HTMLTextAreaElement>('source-editor').value, 0);
+  else d().getEditorHost().editor.state.doc.descendants((node, pos) => {
+    if (node.isText && node.text) collect(node.text, pos);
   });
   $('find-count').textContent = findHits.length ? `0/${findHits.length}` : '0/0';
   if (!findHits.length) showFindMatch(null);
@@ -128,8 +156,20 @@ function replaceCurrentHit(): void {
   if (findIdx < 0 || findIdx >= findHits.length) return;
   const rep = $<HTMLInputElement>('replace-input').value;
   const hit = findHits[findIdx];
-  d().getEditorHost().editor.chain().focus().insertContentAt(hit, rep).run();
-  rebuildFindHits($<HTMLInputElement>('find-input').value);
+  const term = $<HTMLInputElement>('find-input').value;
+  const src = d().isSourceMode() ? $<HTMLTextAreaElement>('source-editor') : null;
+  const { state, view } = d().getEditorHost().editor;
+  const text = src ? src.value.slice(hit.from, hit.to)
+    : hit.to <= state.doc.content.size ? state.doc.textBetween(hit.from, hit.to, '\n') : '';
+  if (!matchesTerm(text, term)) {
+    resetFindHits();
+    return;
+  }
+  if (src) {
+    src.setRangeText(rep, hit.from, hit.to);
+    src.dispatchEvent(new Event('input', { bubbles: true }));
+  } else view.dispatch(state.tr.insertText(rep, hit.from, hit.to));
+  rebuildFindHits(term);
   jumpFind(1);
 }
 
@@ -143,12 +183,16 @@ function replaceAllHits(): void {
     return;
   }
   const { state, view } = d().getEditorHost().editor;
+  const src = d().isSourceMode() ? $<HTMLTextAreaElement>('source-editor') : null;
   const tr = state.tr;
   for (let i = findHits.length - 1; i >= 0; i--) {
-    tr.insertText(rep, findHits[i].from, findHits[i].to);
+    const { from, to } = findHits[i];
+    if (src) src.setRangeText(rep, from, to);
+    else tr.insertText(rep, from, to);
   }
-  view.dispatch(tr);
-  d().showToast(`已替换 ${findHits.length} 处（可按 Ctrl+Z 撤销）`);
+  if (src) src.dispatchEvent(new Event('input', { bubbles: true }));
+  else view.dispatch(tr);
+  d().showToast(`已替换 ${findHits.length} 处${src ? '' : '（可按 Ctrl+Z 撤销）'}`);
   rebuildFindHits(term);
 }
 

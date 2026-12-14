@@ -219,6 +219,15 @@ describe('editorJsonToMarkdown', () => {
 });
 
 describe('markdownToCleanHtml 与原始 HTML 预览', () => {
+  it('仅按需渲染行内与块级公式，保留代码里的美元符号', () => {
+    const md = '行内 $x$ 和 `$y$`\n\n$$a^2$$\n\n$$\nb^2\n$$\n\n```\n$z$\n```';
+    expect(markdownToCleanHtml(md)).not.toContain('katex');
+    const root = parseFragment(markdownToCleanHtml(md, { renderMath: true }));
+    expect(root.querySelectorAll('.katex')).toHaveLength(3);
+    expect(root.querySelectorAll('.katex-display')).toHaveLength(2);
+    expect(root.querySelector('code')?.textContent).toBe('$y$');
+    expect(root.querySelector('pre')?.textContent).toContain('$z$');
+  });
   it('details 内的 Markdown 正文会渲染且整体经过消毒', () => {
     const root = parseFragment(
       markdownToCleanHtml('<details open><summary>标题</summary>\n\n**加粗正文**\n</details>')
