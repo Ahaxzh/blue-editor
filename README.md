@@ -26,34 +26,40 @@
   <a href="#界面预览">界面预览</a> ·
   <a href="#下载与安装">下载安装</a> ·
   <a href="#常用快捷键">快捷键</a> ·
-  <a href="#开发构建">开发构建</a>
+  <a href="#开发构建">开发构建</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-![Blue Editor 实机演示：无边框单层顶栏、调色盘换肤、排版浮层与所见即所得写作](docs/screenshots/demo.gif)
+![Blue Editor v1.3.0 实机演示：「开卷」书页感界面、六套重绘皮肤切换、排版浮层与所见即所得写作](docs/screenshots/demo.gif)
 
 ## 核心特性
 
 - **极致轻量，秒开**：不到 3 MB 安装包，Rust + ProseMirror，完全离线、零遥测，不重复打包浏览器内核。
-- **现代所见即所得**：`/` 斜杠块、表格与选区浮条、原位实时预览数学公式浮层、选区气泡内联插链、`Ctrl+K` 命令面板、`F1` 速查；`Ctrl+滚轮` 独立缩放字号（不破坏已选版心）。
-- **自由宽幅与全宽阅读**：侧栏（`180~520px`）支持拖拽调宽与双击复位，文件树支持右键原地新建 / 重命名 / 删除；底栏合并版心（标准 / 宽幅 / 铺满全宽与滑动微调）、字号及三档行距（紧凑 / 标准 / 宽松）调节浮层，正文两侧零遮挡、划选文字不误触。
-- **书刊级中文排版**：专注 / 打字机模式；一键中文排版且可 `Ctrl+Z` 整批撤回；莫兰迪细框提示块，**青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟六套皮肤**，支持底栏调色盘悬停实时预览、`Ctrl+Shift+D` 一键切换明暗、跟随系统深浅色自动切换，以及 Windows 无边框一体化单层顶栏（macOS 原生 Overlay 融合）。
-- **轻量设置中心与自定义 CSS 主题**：`Ctrl+,` 一键开关顶栏按钮、导入外部 `.css` 主题、实时编写内联 CSS，写坏了按 `Ctrl+Alt+Shift+0` 急救还原。
-- **一稿多发与金句卡片**：微信公众号（外链转脚注）/ 知乎 / 掘金一键复制，支持公众号 / 知乎 **375px 手机屏宽实时预览**；2× 高清、**6 种风格**（与 6 套皮肤同步）的金句分享卡片。
+- **「开卷」书页感写作台（Open-Book Workspace）**：工具区退到桌面边上，中间托起一张独立的圆角纸页，去掉全站多余的横竖分隔线，还原在纸上安静写作的感觉。打开正文后自动带出非侵入式文章题头，显示标题、所在文件夹、字数与预计阅读时间——只出现在界面上，不写进 Markdown 原文。
+- **重绘正文元素，去掉所有左侧装饰竖条**：引用块改用衬线体，首行悬停时浮出引号；表格改成三线学术表；独立公式块去边框、居中渲染；代码块柔和融入纸张底色；提示块换成轻边框配淡底色。一键中文排版（可 `Ctrl+Z` 整批撤回）、专注 / 打字机模式、`Ctrl+滚轮` 独立缩放字号都保留。
+- **现代所见即所得**：`/` 斜杠块、表格与选区浮条、原位实时预览数学公式浮层、选区气泡内联插链、`Ctrl+K` 命令面板、`F1` 速查。
+- **自由宽幅与全宽阅读**：底栏合并版心（标准 / 宽幅 / 铺满全宽与滑动微调）、字号及三档行距（紧凑 / 标准 / 宽松）调节浮层，正文两侧零遮挡、划选文字不误触。
+- **自适应左侧栏与更轻的开关**：左侧边栏随深浅皮肤自动联动配色，拖拽调宽（`180~520px`），双击复位；文件树支持右键原地新建 / 重命名 / 删除。设置中心（`Ctrl+,`）统一使用圆润胶囊开关，支持开关顶栏按钮、导入外部 `.css` 主题、实时编写内联 CSS，写坏了按 `Ctrl+Alt+Shift+0` 急救还原。
+- **六套重绘书刊风皮肤**：**青瓷（Porcelain）/ 笺纸（Cinnabar）/ 刊物（Gazette）/ 深靛（Midnight）/ 玄石（Basalt）/ 松烟（Rosewood）**，三浅三深，每一套都重新画过。底栏调色盘悬停实时预览，`Ctrl+Shift+D` 一键切换明暗，也可以跟随系统深浅色。Windows 无边框单层顶栏，macOS 原生 Overlay 融合。
+- **一稿多发与 2× 金句卡片**：微信公众号（外链转脚注）/ 知乎 / 掘金一键复制，带手机框质感的 `375px` 屏宽实时预览；2× 高清金句分享卡片同步换上 6 套新皮肤。
 - **零依赖专业导出**：无需 Pandoc / Office，直出 Word `.docx`、单文件 HTML 与无页眉页脚静默 PDF。
-- **本地安全与版本时光机**：Rust 毫秒级全文搜索、自动草稿、最多 100 份历史快照红绿 Diff 恢复、应用内在线更新、外部文件变更自动监听与无感同步（冲突时支持红绿 Diff 对比）。
+- **本地安全、版本时光机与更新日志**：Rust 毫秒级全文搜索、自动草稿、最多 100 份历史快照红绿 Diff 恢复、外部文件变更监听与无感同步都保留；新增应用内检查更新时直接展示中文更新亮点摘要，看完再决定升不升级。
 
 ## 界面预览
 
 <table>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="青瓷浅色 · 无边框单层顶栏与所见即所得"><br><sub>青瓷浅色 · 无边框单层顶栏与所见即所得</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="青瓷 Porcelain · 「开卷」书页感纸页、文章题头与无边框单层顶栏"><br><sub>青瓷 Porcelain · 「开卷」书页感纸页、文章题头与无边框单层顶栏</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="深靛暗色 · 左右实时对照分屏"><br><sub>深靛暗色 · 左右实时对照分屏</sub></td>
-    <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="一稿多发 · 手机 375px 预览与导出"><br><sub>一稿多发 · 手机 375px 预览与导出</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="六套重绘皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟与胶囊开关设置"><br><sub>六套重绘皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟与胶囊开关设置</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="2× 高清 · 6 种风格金句分享卡片"><br><sub>2× 高清 · 6 种风格金句分享卡片</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="深靛 Midnight · 左右实时对照分屏"><br><sub>深靛 Midnight · 左右实时对照分屏</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="一稿多发 · 手机框 375px 实时预览与导出"><br><sub>一稿多发 · 手机框 375px 实时预览与导出</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="松烟 Rosewood · 2× 高清 6 种风格金句卡片"><br><sub>松烟 Rosewood · 2× 高清 6 种风格金句卡片</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 · 交互式功能速查"><br><sub><code>F1</code> · 交互式功能速查</sub></td>
   </tr>
 </table>

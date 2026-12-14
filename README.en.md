@@ -26,34 +26,40 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#download-and-installation">Install</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
-  <a href="#development-and-build">Development</a>
+  <a href="#development-and-build">Development</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-![Blue Editor demo: frameless single-layer titlebar, palette themes, typography overlays, and WYSIWYG writing](docs/screenshots/demo.gif)
+![Blue Editor v1.3.0 demo: the Open-Book page layout, switching between six redrawn themes, typography overlays, and WYSIWYG writing](docs/screenshots/demo.gif)
 
 ## Features
 
 - **Lightweight and instant**: an installer under 3 MB built with Rust and ProseMirror. **100% local and offline-first**, with **zero telemetry** and no bundled browser engine.
-- **Modern WYSIWYG editing**: `/` slash blocks, tables and a selection toolbar, in-place math popovers with live preview, a selection bubble for inline links, a `Ctrl+K` command palette, and `F1` quick reference. `Ctrl+scroll` zooms text independently without changing the chosen page width.
-- **Flexible widths and full-width reading**: drag the sidebar between `180–520px` or double-click to reset. Right-click the file tree to create, rename, or delete files in place. The bottom bar gathers page width (Standard / Wide / Full with fine-tuning slider), font size, and three line-spacing presets (Compact / Standard / Relaxed) in one popover, keeping text edges clear and selection free from accidental UI triggers.
-- **Book-quality Chinese typography**: focus and typewriter modes, one-click Chinese typography fixes with batch `Ctrl+Z` undo, and Morandi-style thin-border callouts. Six built-in themes—Celadon (青瓷) / Notepaper (笺纸) / Journal (刊物) / Deep Indigo (深靛) / Dark Stone (玄石) / Pine Soot (松烟)—support hover previews from the bottom palette, `Ctrl+Shift+D` light/dark switching, and automatic system-theme following. Windows gets a frameless, single-layer integrated titlebar; macOS uses native overlay integration.
-- **Lightweight settings and custom CSS themes**: `Ctrl+,` opens a compact settings center for toggling titlebar buttons, importing external `.css` themes, and editing inline CSS live. If a theme breaks, `Ctrl+Alt+Shift+0` restores a working state.
-- **Multi-platform Publishing (WeChat / Zhihu / Juejin) & 2x Quote Cards**: one-click copy for WeChat Official Accounts (external links become footnotes), Zhihu, and Juejin, with a `375px` mobile live preview for WeChat and Zhihu. Quote cards render at 2× resolution in six styles synchronized with the six built-in themes.
+- **Open-Book Workspace (开卷)**: the toolbars sit back at the edges of the desktop while a single rounded page floats in the middle, with the extra divider lines removed across the app, so writing feels like writing on paper again. Opening a document brings up a quiet article header with the title, folder, word count, and estimated reading time — it exists only on screen and never touches the Markdown source.
+- **Redrawn document elements, no more left-hand accent bars**: blockquotes use a serif face with a quote mark that appears on the first line on hover, tables are set as three-line academic tables, display equations drop their boxes and center on the page, code blocks blend softly into the paper, and callouts switch to a light border over a pale fill. One-click Chinese typography (with batch `Ctrl+Z` undo), focus and typewriter modes, and independent `Ctrl+scroll` font zoom are all still here.
+- **Modern WYSIWYG editing**: `/` slash blocks, tables and a selection toolbar, in-place math popovers with live preview, a selection bubble for inline links, a `Ctrl+K` command palette, and `F1` quick reference.
+- **Flexible widths and full-width reading**: the bottom bar gathers page width (Standard / Wide / Full with fine-tuning slider), font size, and three line-spacing presets (Compact / Standard / Relaxed) in one popover, keeping text edges clear and selection free from accidental UI triggers.
+- **Adaptive sidebar and lighter switches**: the sidebar follows the light or dark theme on its own, drags between `180–520px`, and resets on double-click; right-click the file tree to create, rename, or delete files in place. Settings (`Ctrl+,`) now uses rounded capsule switches for titlebar buttons, importing external `.css` themes, and editing inline CSS live — and `Ctrl+Alt+Shift+0` restores a working state if a theme breaks.
+- **Six redrawn book-and-print themes**: Porcelain (青瓷) / Cinnabar (笺纸) / Gazette (刊物) / Midnight (深靛) / Basalt (玄石) / Rosewood (松烟), three light and three dark, each redrawn from scratch. Hover the bottom palette for a live preview, switch light/dark with `Ctrl+Shift+D`, or follow the system theme. Windows gets a frameless single-layer titlebar; macOS uses native overlay integration.
+- **Multi-platform publishing and 2× quote cards**: one-click copy for WeChat Official Accounts (external links become footnotes), Zhihu, and Juejin, with a phone-frame `375px` live preview. Quote cards render at 2× resolution and now match the six new themes.
 - **Professional exports with no dependencies**: no Pandoc or Office required. Export directly to Word `.docx`, single-file HTML, or clean headless PDF without headers or footers.
-- **Local security and version history**: millisecond full-text search powered by Rust, automatic draft saving, up to 100 history snapshots with red/green diff restoration, in-app updates, and external file-change watching with silent reload and red/green conflict diff.
+- **Local security, version history, and changelog**: millisecond full-text search powered by Rust, automatic draft saving, up to 100 history snapshots with red/green diff restoration, and external file-change watching with silent reload all stay. In-app update checks now show a summary of what's new in plain Chinese before you decide whether to upgrade.
 
 ## Screenshots
 
 <table>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="Celadon light theme with a frameless single-layer titlebar and WYSIWYG editing"><br><sub>Celadon light · frameless single-layer titlebar and WYSIWYG editing</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="Porcelain · Open-Book page with an article header and a frameless single-layer titlebar"><br><sub>Porcelain · Open-Book page with an article header and a frameless single-layer titlebar</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="Deep Indigo dark theme with a live side-by-side split view"><br><sub>Deep Indigo dark · live side-by-side split view</sub></td>
-    <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="Multi-platform publishing with a 375px mobile preview and export"><br><sub>Multi-platform publishing · 375px mobile preview and export</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Rosewood with capsule switches in Settings"><br><sub>Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Rosewood with capsule switches in Settings</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="2× quote cards in six styles"><br><sub>2× resolution · six quote-card styles</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="Midnight · live side-by-side split view"><br><sub>Midnight · live side-by-side split view</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="Multi-platform publishing · 375px phone-frame live preview and export"><br><sub>Multi-platform publishing · 375px phone-frame live preview and export</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="Rosewood · 2× resolution quote cards in six styles"><br><sub>Rosewood · 2× resolution quote cards in six styles</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 interactive feature guide"><br><sub><code>F1</code> · interactive feature guide</sub></td>
   </tr>
 </table>
