@@ -17,70 +17,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: 发版前测试 ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-          - name: macOS
-            os: macos-latest
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 Node.js 并启用 npm 缓存
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: 缓存 Rust 构建
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-
-      - name: 安装前端依赖
-        run: npm ci
-
-      - name: 运行前端回归测试
-        run: npm test
-
-      - name: 检查类型并构建前端
-        run: npm run build
-
-      - name: 运行 Rust 单元测试
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
   build:
     name: 构建 ${{ matrix.name }}
-    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS Apple Silicon
+          - name: macOS (Apple Silicon + Intel)
             os: macos-latest
-            target: aarch64-apple-darwin
             platform: macos
-            asset_tag: aarch64
-          - name: macOS Intel
-            os: macos-latest
-            target: x86_64-apple-darwin
-            platform: macos
-            asset_tag: x64
+            targets: "aarch64-apple-darwin, x86_64-apple-darwin"
+            cache_key: macos-dual
+            artifact_name: blue-editor-macos
           - name: Windows x64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
             platform: windows
-            asset_tag: x64
+            targets: "x86_64-pc-windows-msvc"
+            cache_key: windows-x64
+            artifact_name: blue-editor-windows-x64
     env:
       # 未配置 Secret 时为空字符串，构建步骤会自动切换为无签名模式
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -98,16 +53,22 @@ jobs:
       - name: 安装 Rust 工具链与目标平台
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: 缓存 Rust 构建
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
 
       - name: 安装前端依赖
         run: npm ci
+
+      - name: 运行前端回归测试
+        run: npm test
+
+      - name: 运行 Rust 单元测试
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: 生成 CI 构建配置（按 Secret 自动切换签名）
         shell: bash
@@ -129,7 +90,16 @@ jobs:
 
       - name: 编译并打包
         shell: bash
-        run: npm run tauri -- build --target ${{ matrix.target }} --config src-tauri/tauri.ci.conf.json --ci
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$PLATFORM" = "macos" ]; then
+            npm run tauri -- build --target aarch64-apple-darwin --config src-tauri/tauri.ci.conf.json --ci
+            npm run tauri -- build --target x86_64-apple-darwin --config src-tauri/tauri.ci.conf.json --ci
+          else
+            npm run tauri -- build --target x86_64-pc-windows-msvc --config src-tauri/tauri.ci.conf.json --ci
+          fi
 
       - name: 整理产物（统一 ASCII 命名）
         shell: bash
@@ -137,24 +107,31 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           VER=$(node -p "require('./package.json').version")
-          TAG="${{ matrix.asset_tag }}"
-          REL="src-tauri/target/${{ matrix.target }}/release"
           OUT="dist-assets"
           mkdir -p "$OUT"
           if [ "${{ matrix.platform }}" = "macos" ]; then
-            dmgs=("$REL/bundle/dmg/"*.dmg)
-            if [ "${#dmgs[@]}" -eq 0 ]; then
-              echo "错误：未在 $REL/bundle/dmg/ 找到 .dmg 产物" >&2
-              exit 1
-            fi
-            cp "${dmgs[0]}" "$OUT/Blue-Editor_${VER}_${TAG}.dmg"
-            for f in "$REL/bundle/macos/"*.app.tar.gz "$REL/bundle/macos/"*.app.tar.gz.sig; do
-              case "$f" in
-                *.sig) cp "$f" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz.sig" ;;
-                *) cp "$f" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz" ;;
-              esac
+            for spec in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x64"; do
+              TARGET="${spec%%:*}"
+              TAG="${spec##*:}"
+              REL="src-tauri/target/${TARGET}/release"
+              dmgs=("$REL/bundle/dmg/"*.dmg)
+              if [ "${#dmgs[@]}" -eq 0 ]; then
+                echo "错误：未在 $REL/bundle/dmg/ 找到 $TARGET 架构的 .dmg 产物" >&2
+                exit 1
+              fi
+              cp "${dmgs[0]}" "$OUT/Blue-Editor_${VER}_${TAG}.dmg"
+              tarballs=("$REL/bundle/macos/"*.app.tar.gz)
+              if [ "${#tarballs[@]}" -eq 0 ]; then
+                echo "错误：未在 $REL/bundle/macos/ 找到 $TARGET 架构的 .app.tar.gz 产物" >&2
+                exit 1
+              fi
+              cp "${tarballs[0]}" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz"
+              if [ -e "${tarballs[0]}.sig" ]; then
+                cp "${tarballs[0]}.sig" "$OUT/Blue-Editor_${VER}_${TAG}.app.tar.gz.sig"
+              fi
             done
           else
+            REL="src-tauri/target/x86_64-pc-windows-msvc/release"
             nsises=("$REL/bundle/nsis/"*setup.exe)
             if [ "${#nsises[@]}" -eq 0 ]; then
               echo "错误：未在 $REL/bundle/nsis/ 找到 NSIS 安装包" >&2
@@ -172,7 +149,7 @@ jobs:
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: blue-editor-${{ matrix.platform }}-${{ matrix.asset_tag }}
+          name: ${{ matrix.artifact_name }}
           path: dist-assets/*
           if-no-files-found: error
           retention-days: 14
@@ -212,7 +189,7 @@ jobs:
             const lines = fs.readFileSync('CHANGELOG.md', 'utf8').split(/\r?\n/);
             const start = lines.findIndex((line) => {
               const heading = line.trimEnd();
-              return heading === `## v${ver}` || heading === `## ${ver}`;
+              return heading === `## v${ver}` || heading.startsWith(`## v${ver} `) || heading === `## ${ver}` || heading.startsWith(`## ${ver} `);
             });
             if (start !== -1) {
               const end = lines.findIndex((line, i) => i > start && /^##[ \t]+/.test(line));
