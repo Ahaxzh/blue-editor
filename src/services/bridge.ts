@@ -6,6 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
 import type { SkinId, ThemeMode } from '../styles/skins';
+import { fileUrlToLocalPath, resolveLocalPath } from '../ui/paths';
 
 export interface ReadFileResp {
   path: string;
@@ -191,37 +192,16 @@ export function toAssetUrl(localPath: string): string {
   }
 }
 
-/**
- * 解析 file:// URL：
- * - file:///C:/a/b.png  → C:/a/b.png（Windows 盘符）
- * - file:///Users/a/b.png → /Users/a/b.png（POSIX 必须保留前导斜杠）
- */
-function fileUrlToPath(src: string): string {
-  const raw = decodeURIComponent(src.replace(/^file:\/\//i, ''));
-  return /^\/[A-Za-z]:[\\/]/.test(raw) ? raw.slice(1) : raw;
-}
+export const fileUrlToPath = fileUrlToLocalPath;
 
 export function resolveImageDisplaySrc(src: string, docPath: string | null): string {
-  if (!src) return '';
-  if (/^(https?:|data:|blob:|asset:)/i.test(src)) return src;
-  if (/^file:\/\//i.test(src)) {
-    return toAssetUrl(fileUrlToPath(src));
-  }
-  if (!docPath || !isTauri()) return src;
-  const dir = docPath.replace(/[\\/][^\\/]+$/, '');
-  const joined = `${dir}/${src}`.replace(/\\/g, '/');
-  return toAssetUrl(joined);
+  const path = resolveLocalPath(docPath, src);
+  if (path) return toAssetUrl(path);
+  return /^file:\/\//i.test(src) ? '' : src;
 }
 
 export function resolveLocalFilePath(src: string, docPath: string | null): string | null {
-  if (!src || /^(https?:|data:|blob:)/i.test(src)) return null;
-  if (/^file:\/\//i.test(src)) {
-    return fileUrlToPath(src);
-  }
-  if (!docPath) return null;
-  const dir = docPath.replace(/[\\/][^\\/]+$/, '');
-  // POSIX 文档路径用 / 拼接，Windows 盘符路径用 \ 拼接
-  return docPath.startsWith('/') ? `${dir}/${src}` : `${dir}\\${src.replace(/\//g, '\\')}`;
+  return resolveLocalPath(docPath, src) || null;
 }
 
 export const bridge = {

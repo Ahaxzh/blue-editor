@@ -94,7 +94,7 @@ import {
   initUpdateDialog,
   openUpdateDialog,
 } from './ui/updateDialog';
-import { basename, dirname, normPath } from './ui/paths';
+import { basename, dirname, isSamePath, resolveLocalPath } from './ui/paths';
 import type { DocTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
@@ -836,7 +836,7 @@ function createTab(opts: {
   eol?: 'LF' | 'CRLF';
 }): DocTab {
   if (opts.path) {
-    const existing = tabs.find((t) => t.path && t.path.toLowerCase() === opts.path!.toLowerCase());
+    const existing = tabs.find((t) => isSamePath(t.path, opts.path));
     if (existing) {
       activateTab(existing.id);
       return existing;
@@ -950,7 +950,7 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
     targetPath = picked;
   }
   const duplicate = tabs.find(
-    (t) => t !== tab && t.path && normPath(t.path) === normPath(targetPath)
+    (t) => t !== tab && isSamePath(t.path, targetPath)
   );
   if (duplicate?.dirty) {
     const choice = await showConfirmDialog({
@@ -1016,7 +1016,7 @@ async function handleOpenLink(href: string): Promise<void> {
   }
   const tab = getActiveTab();
   if (!tab?.path) return;
-  const target = `${dirname(tab.path)}/${href.split('#')[0]}`.replace(/\//g, '\\');
+  const target = resolveLocalPath(tab.path, href);
   if (/\.(md|markdown|mdown|txt)$/i.test(target)) {
     await openFileByPath(target);
   }

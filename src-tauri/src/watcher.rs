@@ -32,7 +32,7 @@ type Sink = Arc<dyn Fn(ExternalFileChangedEvent) + Send + Sync>;
 #[derive(Clone)]
 struct WatchedFile {
     /// 注册时前端传入的原始路径
-    display: String,
+    displays: Vec<String>,
     /// 用于判断文件当前是否存在的真实路径
     fs_path: PathBuf,
 }
@@ -46,23 +46,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn locate(&self, file_key: &str) -> Option<(String, String)> {
-        for (dir_key, (_, files)) in self.dirs.iter() {
-            let prefix = format!("{dir_key}/");
-            if let Some(name) = file_key.strip_prefix(&prefix) {
-                if files.contains_key(name) {
-                    return Some((dir_key.clone(), name.to_string()));
-                }
-            }
-        }
-        None
+    fn file(&self, key: &str) -> Option<&WatchedFile> {
+        let (dir, name) = key.rsplit_once('/')?;
+        self.dirs.get(dir)?.1.get(name)
     }
 
     fn locate_by_display(&self, path: &str) -> Option<(String, String)> {
-        let target = normalize_path_text(Path::new(path));
         for (dir_key, (_, files)) in self.dirs.iter() {
             for (name, file) in files {
-                if normalize_path_text(Path::new(&file.display)) == target {
+                if file.displays.iter().any(|display| display == path) {
                     return Some((dir_key.clone(), name.clone()));
                 }
             }
@@ -92,11 +84,18 @@ impl Default for FileWatcherState {
     }
 }
 
-/// 统一路径文本：去掉 Windows 扩展前缀、统一分隔符，Windows 下忽略大小写
+/// 只用于比较，不改动前端显示或实际访问的路径。
 fn normalize_path_text(p: &Path) -> String {
-    let raw = p.to_string_lossy();
-    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
-    let unified = trimmed.replace('\\', "/");
+    let mut unified = p.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = unified.strip_prefix("//?/") {
+        if rest.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("UNC/")) {
+            unified.replace_range(..8, "//");
+        } else if matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+            unified.drain(..4);
+        }
+    }
+    // 文件键会另加一个分隔符，根目录也不例外。
+    unified.truncate(unified.trim_end_matches('/').len());
     if cfg!(windows) {
         unified.to_lowercase()
     } else {
@@ -104,10 +103,20 @@ fn normalize_path_text(p: &Path) -> String {
     }
 }
 
+fn resolve_dir(parent: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(real) = fs::canonicalize(parent) {
+        return Ok(real);
+    }
+    #[cfg(windows)]
+    return std::path::absolute(parent);
+    #[cfg(not(windows))]
+    Ok(parent.to_path_buf())
+}
+
 /// 文件键：父目录规范化 + 文件名（Windows 忽略大小写）
 fn file_key_of(p: &Path) -> String {
     let parent = p.parent().unwrap_or_else(|| Path::new(""));
-    let dir_key = match fs::canonicalize(parent) {
+    let dir_key = match resolve_dir(parent) {
         Ok(c) => normalize_path_text(&c),
         Err(_) => normalize_path_text(parent),
     };
@@ -158,7 +167,7 @@ impl FileWatcherState {
         if !parent_raw.is_dir() {
             return Err("文件所在目录不存在".to_string());
         }
-        let parent = fs::canonicalize(parent_raw).map_err(|e| format!("解析文件目录失败: {e}"))?;
+        let parent = resolve_dir(parent_raw).map_err(|e| format!("解析文件目录失败: {e}"))?;
         let dir_key = normalize_path_text(&parent);
         let file_name = p
             .file_name()
@@ -194,24 +203,21 @@ impl FileWatcherState {
             .dirs
             .entry(dir_key)
             .or_insert_with(|| (parent.clone(), HashMap::new()));
-        entry.1.insert(
-            name_key,
-            WatchedFile {
-                display: path.to_string(),
-                fs_path: parent.join(&file_name),
-            },
-        );
+        let file = entry.1.entry(name_key).or_insert_with(|| WatchedFile {
+            displays: Vec::new(),
+            fs_path: parent.join(&file_name),
+        });
+        if !file.displays.iter().any(|display| display == path) {
+            file.displays.push(path.to_string());
+        }
         Ok(())
     }
 
     fn unwatch_impl(&self, path: &str) -> Result<(), String> {
-        let key = file_key_of(Path::new(path));
         let mut guard = self.lock_inner();
         let located = {
             let shared = guard.shared.lock().unwrap_or_else(|e| e.into_inner());
-            shared
-                .locate(&key)
-                .or_else(|| shared.locate_by_display(path))
+            shared.locate_by_display(path)
         };
         let Some((dir_key, name_key)) = located else {
             return Ok(());
@@ -220,7 +226,12 @@ impl FileWatcherState {
         let removed_dir = {
             let mut shared = guard.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((dir_path, files)) = shared.dirs.get_mut(&dir_key) {
-                files.remove(&name_key);
+                if let Some(file) = files.get_mut(&name_key) {
+                    file.displays.retain(|display| display != path);
+                    if file.displays.is_empty() {
+                        files.remove(&name_key);
+                    }
+                }
                 if files.is_empty() {
                     let dir_path = dir_path.clone();
                     shared.dirs.remove(&dir_key);
@@ -315,37 +326,21 @@ fn dispatcher_loop(sink: Sink, shared: Arc<Mutex<Shared>>, rx: Receiver<notify::
 
 /// 把一条文件系统事件映射到已注册的文件键（同时兼容事件落在父目录本身的情况）
 fn matching_file_keys(shared: &Arc<Mutex<Shared>>, paths: &[PathBuf]) -> Vec<String> {
-    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for path in paths {
         // 事件路径就是被监听的父目录：该目录下所有已注册文件都视为可能变化
         let self_key = normalize_path_text(path);
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, files)) = guard.dirs.get(&self_key) {
             out.extend(files.keys().map(|name| format!("{self_key}/{name}")));
             continue;
         }
 
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let dir_key = match fs::canonicalize(parent) {
-            Ok(c) => normalize_path_text(&c),
-            Err(_) => normalize_path_text(parent),
-        };
-        let Some((_, files)) = guard.dirs.get(&dir_key) else {
-            continue;
-        };
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        let name = name.to_string_lossy().to_string();
-        let name_key = if cfg!(windows) {
-            name.to_lowercase()
-        } else {
-            name
-        };
-        if files.contains_key(&name_key) {
-            out.push(format!("{dir_key}/{name_key}"));
+        drop(guard);
+        let key = file_key_of(path);
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.file(&key).is_some() {
+            out.push(key);
         }
     }
     out.sort();
@@ -353,41 +348,45 @@ fn matching_file_keys(shared: &Arc<Mutex<Shared>>, paths: &[PathBuf]) -> Vec<Str
     out
 }
 
+fn change_kind(result: std::io::Result<fs::Metadata>) -> Option<&'static str> {
+    match result {
+        Ok(_) => Some("modified"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("removed"),
+        Err(_) => None,
+    }
+}
+
 fn emit_for_key(sink: &Sink, shared: &Arc<Mutex<Shared>>, key: &str) {
-    let (display, fs_path, suppressed) = {
+    let fs_path = {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         guard.suppress.retain(|_, until| *until > now);
-        let suppressed = guard.suppress.contains_key(key);
-        let mut found = None;
-        for (dir_key, (_, files)) in guard.dirs.iter() {
-            let prefix = format!("{dir_key}/");
-            if let Some(name) = key.strip_prefix(&prefix) {
-                if let Some(file) = files.get(name) {
-                    found = Some((file.display.clone(), file.fs_path.clone()));
-                    break;
-                }
-            }
+        if guard.suppress.contains_key(key) {
+            return;
         }
-        match found {
-            Some((display, fs_path)) => (display, fs_path, suppressed),
-            None => return,
-        }
+        let Some(file) = guard.file(key) else { return };
+        file.fs_path.clone()
     };
-
-    if suppressed {
+    let Some(kind) = change_kind(fs::metadata(&fs_path)) else {
         return;
-    }
-    let kind = if fs::metadata(&fs_path).is_ok() {
-        "modified"
-    } else {
-        "removed"
     };
-    sink(ExternalFileChangedEvent {
-        path: display,
-        kind: kind.to_string(),
-        timestamp: now_ms(),
-    });
+    // 网络查询期间可能有人关闭标签页或保存文件，发送前再检查一次。
+    let displays = {
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = guard.file(key) else { return };
+        if guard.suppress.get(key).is_some_and(|until| *until > Instant::now()) {
+            return;
+        }
+        file.displays.clone()
+    };
+    let timestamp = now_ms();
+    for path in displays {
+        sink(ExternalFileChangedEvent {
+            path,
+            kind: kind.to_string(),
+            timestamp,
+        });
+    }
 }
 
 #[tauri::command]
@@ -442,6 +441,57 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn windows_comparison_keys() {
+        let key = |s: &str| normalize_path_text(Path::new(s));
+        let unc = key(r"\\server\share\dir");
+        assert_eq!(unc, "//server/share/dir");
+        assert_eq!(key(r"\\?\UNC\server\share\dir"), unc);
+        assert_eq!(key(r"\\?\unc\server\share\dir\"), unc);
+        assert_eq!(key(r"\\?\Z:\"), key(r"Z:\"));
+        assert!(key(r"\\?\Volume{1234}\dir").starts_with("//?/"));
+        #[cfg(windows)]
+        assert_eq!(format!("{}/foo.md", key(r"Z:\")), "z:/foo.md");
+    }
+
+    #[test]
+    fn only_not_found_means_removed() {
+        use std::io::ErrorKind;
+        assert_eq!(change_kind(Err(ErrorKind::NotFound.into())), Some("removed"));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::TimedOut, ErrorKind::NotConnected] {
+            assert_eq!(change_kind(Err(kind.into())), None);
+        }
+    }
+
+    #[test]
+    fn aliases_share_events_until_individually_removed() {
+        let dir = TempDir::new();
+        let file = dir.path().join("a.md");
+        fs::write(&file, "a").unwrap();
+        let a = file.to_str().unwrap();
+        let alias = dir.path().join(".").join("a.md");
+        let b = alias.to_str().unwrap();
+        assert_ne!(a, b);
+        let state = FileWatcherState::default();
+        let (tx, rx) = channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event.path).unwrap());
+        for path in [a, b, a] {
+            state.watch_impl(path, Arc::new(|_| {})).unwrap();
+        }
+        let shared = state.shared_arc();
+        let keys = matching_file_keys(&shared, &[file.clone(), alias.clone()]);
+        assert_eq!(keys.len(), 1);
+        emit_for_key(&sink, &shared, &keys[0]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [a, b]);
+        state.unwatch_impl(a).unwrap();
+        state.unwatch_impl(a).unwrap();
+        emit_for_key(&sink, &shared, &keys[0]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [b]);
+        state.unwatch_impl(b).unwrap();
+        assert!(shared.lock().unwrap().dirs.is_empty());
+        assert!(state.lock_inner().watcher.is_none());
     }
 
     #[test]

@@ -5,7 +5,7 @@ import { iconSvg } from '../utils/icons';
 import type { ConfirmDialogOptions } from './dialogs';
 import { $ } from './dom';
 import type { SidebarPane, SidebarOptions } from './sidebarState';
-import { basename, dirname, isPathInside, isSamePath, replacePathPrefix } from './paths';
+import { basename, dirname, isPathInside, isSamePath, normalizeLegacyDriveRoot, replacePathPrefix } from './paths';
 import type { DocTab } from './types';
 
 export interface FileTreeDeps {
@@ -94,13 +94,16 @@ function findTreeLiByPath(targetPath: string): HTMLElement | null {
 }
 
 export async function setWorkspaceDir(dir: string): Promise<void> {
+  dir = normalizeLegacyDriveRoot(dir);
   workspaceDir = dir;
   selectedTreePath = null;
   selectedTreeKind = null;
   dirCache.clear();
   $('workspace-dir').textContent = basename(dir) || dir;
   $('workspace-dir').title = dir;
-  void bridge.settingsSet({ recentDir: dir });
+  void bridge.settingsSet({ recentDir: dir }).catch(() => {
+    deps?.showToast('没能记住这个文件夹，下次打开时请重新选择');
+  });
   await refreshFileTree();
 }
 
@@ -138,7 +141,14 @@ export async function refreshFileTree(): Promise<void> {
 }
 
 async function appendTreeNodes(ul: HTMLElement, dir: string, depth: number): Promise<void> {
-  const { dirs, files } = await loadDirEntries(dir);
+  const entries = await loadDirEntries(dir).catch(() => null);
+  if (!entries) {
+    const tip = emptyTip('暂时打不开这个文件夹', '请检查连接，或重新选择文件夹');
+    tip.style.paddingLeft = `${6 + depth * 14}px`;
+    ul.append(tip);
+    return;
+  }
+  const { dirs, files } = entries;
   for (const item of dirs) {
     const expanded = expandedDirs.has(item.path);
     const li = document.createElement('li');

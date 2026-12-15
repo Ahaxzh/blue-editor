@@ -1,30 +1,97 @@
-// 路径字符串工具：统一分隔符、大小写与父子关系判断
+const slash = (p: string): string => p.replace(/\\/g, '/');
 
-export const basename = (p: string | null): string =>
-  p ? p.replace(/\\/g, '/').split('/').pop() || '未命名.md' : '未命名.md';
+// 共享名也是根的一部分，不能被上一级目录移除。
+function rootOf(p: string): string {
+  return p.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+|\/)/i)?.[0] ?? '';
+}
 
-export const dirname = (p: string): string => p.replace(/[\\/][^\\/]+$/, '');
+function trimEndSlash(p: string): string {
+  const root = rootOf(slash(p));
+  const trimmed = p.replace(/[\\/]+$/, '');
+  return trimmed.length < root.length ? p.slice(0, root.length) : trimmed;
+}
 
-export const normPath = (p: string): string =>
-  p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+export function basename(p: string | null): string {
+  if (!p) return '未命名.md';
+  const path = trimEndSlash(p);
+  return slash(path).split('/').pop() || path;
+}
+
+export function dirname(p: string): string {
+  const path = trimEndSlash(p);
+  const normalized = slash(path);
+  const last = normalized.lastIndexOf('/');
+  return last < 0 ? path : path.slice(0, Math.max(last, rootOf(normalized).length));
+}
+
+export function normalizeLegacyDriveRoot(dir: string): string {
+  return /^[a-z]:$/i.test(dir) ? `${dir}\\` : dir;
+}
+
+export const normPath = (p: string): string => slash(trimEndSlash(p)).toLowerCase();
 
 export function isSamePath(a?: string | null, b?: string | null): boolean {
   return Boolean(a && b && normPath(a) === normPath(b));
 }
 
+function withSlash(dir: string): string {
+  return dir.endsWith('/') ? dir : `${dir}/`;
+}
+
 export function isPathInside(childPath: string, parentDir: string): boolean {
   const c = normPath(childPath);
   const p = normPath(parentDir);
-  return c === p || c.startsWith(`${p}/`);
+  if (!p || rootOf(c) !== rootOf(p)) return false;
+  return c === p || c.startsWith(withSlash(p));
 }
 
 export function replacePathPrefix(fullPath: string, oldDir: string, newDir: string): string {
-  const normFull = fullPath.replace(/\\/g, '/');
-  const normOld = oldDir.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normNew = newDir.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normFull.toLowerCase().startsWith(normOld.toLowerCase())) return fullPath;
-  const rest = normFull.slice(normOld.length);
-  const sep = newDir.includes('\\') ? '\\' : '/';
-  return `${normNew}${rest}`.replace(/[\\/]/g, sep);
+  if (!isPathInside(fullPath, oldDir)) return fullPath;
+  const rest = slash(fullPath).slice(trimEndSlash(oldDir).length).replace(/^\/+/, '');
+  const base = slash(trimEndSlash(newDir));
+  const path = rest ? withSlash(base) + rest : base;
+  return newDir.includes('\\') ? path.replace(/\//g, '\\') : path;
 }
 
+function localPath(path: string): string {
+  const normalized = slash(path);
+  const root = rootOf(normalized);
+  const parts: string[] = [];
+  for (const part of normalized.slice(root.length).split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  const prefix = root && parts.length ? withSlash(root) : root;
+  const result = prefix + parts.join('/');
+  return root && root !== '/' ? result.replace(/\//g, '\\') : result;
+}
+
+export function fileUrlToLocalPath(src: string): string {
+  try {
+    const url = new URL(src);
+    if (url.protocol !== 'file:') return '';
+    const path = decodeURIComponent(url.pathname);
+    if (url.hostname) return localPath(`//${url.hostname}${path}`);
+    return localPath(/^\/[a-z]:[\\/]/i.test(path) ? path.slice(1) : path);
+  } catch {
+    return '';
+  }
+}
+
+// 外部链接和缺少基准目录的相对引用没有可供本地读取的路径。
+export function resolveLocalPath(docPath: string | null, rawRef: string): string {
+  if (/^file:\/\//i.test(rawRef)) return fileUrlToLocalPath(rawRef);
+  const [ref] = rawRef.split(/[?#]/, 1);
+  if (!ref) return '';
+  if (rootOf(slash(ref))) return localPath(ref);
+  if (!docPath || /^[a-z][a-z\d+.-]*:/i.test(ref)) return '';
+  let relative = ref;
+  try {
+    relative = decodeURIComponent(ref);
+  } catch {
+    // 文件名里可能本来就有百分号，按原名查找。
+  }
+  const dir = /[\\/]/.test(docPath) ? dirname(docPath) : '.';
+  return localPath(withSlash(slash(dir)) + relative);
+}

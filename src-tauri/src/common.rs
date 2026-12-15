@@ -177,20 +177,22 @@ pub struct OpenedFilesState(pub std::sync::Mutex<OpenedFilesInner>);
 
 // ---------- 启动文件 ----------
 
+fn startup_path(p: &Path) -> PathBuf {
+    // Windows 只补全路径，避免把映射盘解析成网络共享路径。
+    #[cfg(windows)]
+    {
+        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
 /// 把命令行 / Finder 事件传入的参数规整为真实存在的 Markdown 文件路径
 fn canonical_md_file(arg: &str) -> Option<String> {
-    let p = PathBuf::from(arg);
-    if p.is_file() && has_ext(&p, MD_EXTS) {
-        fs::canonicalize(&p)
-            .ok()
-            .map(|c| {
-                let s = c.to_string_lossy().to_string();
-                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-            })
-            .or_else(|| Some(arg.to_string()))
-    } else {
-        None
-    }
+    let p = Path::new(arg);
+    (has_ext(p, MD_EXTS) && p.is_file()).then(|| startup_path(p).to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -208,4 +210,46 @@ pub fn get_startup_files(state: tauri::State<'_, OpenedFilesState>) -> Vec<Strin
     let mut seen = std::collections::HashSet::new();
     files.retain(|f| seen.insert(f.clone()));
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_preserves_windows_prefixes() {
+        for path in [
+            r"Z:\foo.md",
+            r"Z:\dir\foo.md",
+            r"\\server\share\foo.md",
+            r"\\?\UNC\server\share\foo.md",
+            r"\\?\C:\dir\foo.md",
+            r"\\?\Volume{1234}\dir\foo.md",
+        ] {
+            assert_eq!(startup_path(Path::new(path)).to_str(), Some(path));
+        }
+        assert_eq!(startup_path(Path::new(r"Z:\dir\..\foo.md")), Path::new(r"Z:\foo.md"));
+    }
+
+    #[test]
+    fn startup_opens_relative_absolute_and_long_paths() {
+        // 在当前目录下临时建目录，不改变其他测试的工作目录。
+        let dir = Path::new(".").join(format!("startup-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let relative = dir.join("a.md");
+        fs::write(&relative, "a").unwrap();
+        #[cfg(windows)]
+        let absolute = std::env::current_dir().unwrap().join(dir.file_name().unwrap()).join("a.md");
+        #[cfg(not(windows))]
+        let absolute = fs::canonicalize(&relative).unwrap();
+        let long = absolute.parent().unwrap().join("a".repeat(130)).join("b".repeat(130)).join("a.md");
+        fs::create_dir_all(long.parent().unwrap()).unwrap();
+        fs::write(&long, "b").unwrap();
+        let results = [&relative, &absolute, &long].map(|p| canonical_md_file(p.to_str().unwrap()));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(results[0].as_deref(), absolute.to_str());
+        assert_eq!(results[1].as_deref(), absolute.to_str());
+        assert_eq!(results[2].as_deref(), long.to_str());
+    }
 }
