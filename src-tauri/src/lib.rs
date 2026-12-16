@@ -29,6 +29,10 @@ pub fn run() {
         .manage(OpenedFilesState::default())
         .manage(FileWatcherState::default())
         .setup(|app| {
+            let session = common::settings_file(app.handle())
+                .map(|path| settings_themes::SessionOwnershipState::acquire(&path))
+                .unwrap_or_default();
+            app.manage(session);
             // macOS 原生菜单栏：让输入框的 Cmd+C/V/X/A/Z 与窗口操作走系统标准菜单
             #[cfg(target_os = "macos")]
             {
@@ -124,6 +128,8 @@ pub fn run() {
             snapshots::draft_list,
             settings_themes::settings_get,
             settings_themes::settings_set,
+            settings_themes::session_is_owner,
+            settings_themes::session_save,
             settings_themes::sync_window_chrome,
             settings_themes::themes_list,
             settings_themes::themes_read,
@@ -143,6 +149,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             window_state::save(app_handle);
+            settings_themes::flush_cached_session_on_exit(app_handle);
         }
         // macOS Finder 双击 .md：冷启动阶段暂存供前端读取，前端就绪后直接事件推送不再堆积
         #[cfg(target_os = "macos")]

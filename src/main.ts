@@ -34,7 +34,9 @@ import {
   bindFileTreeEvents,
   deleteTreeItem,
   getSelectedTree,
+  getWorkspaceDir,
   hasWorkspaceDir,
+  restoreWorkspaceDir,
   highlightCurrentInTree,
   initFileTree,
   refreshFileTree,
@@ -100,9 +102,52 @@ import { basename, dirname, isSamePath, resolveLocalPath } from './ui/paths';
 import type { DocTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
+import {
+  chooseActiveTab, createSessionSaver, normalizeSession, readSessionFiles, readWithTimeout,
+  restoreSetting, shouldSaveAfterRestore, type ReadResult,
+} from './ui/session';
 
 // ---------- 全局状态 ----------
 let settings: AppSettings = {};
+let bootReady = false;
+let isSessionOwner = false;
+const pendingExternalFiles: string[] = [];
+let settingWrite = Promise.resolve();
+let settingRevision = 0;
+const sessionSaver = createSessionSaver(async session => {
+  if (!bootReady || !isSessionOwner || settings.restoreSession !== true) return false;
+  const revision = settingRevision;
+  const saved = await bridge.sessionSave(session);
+  if (saved && revision === settingRevision) settings.lastSession = session;
+  return saved;
+});
+
+function onSessionChange(): void {
+  if (!bootReady || !isSessionOwner || settings.restoreSession !== true) return;
+  sessionSaver.schedule(normalizeSession({
+    workspaceDir: getWorkspaceDir(), files: tabs.map(tab => tab.path), activePath: getActiveTab()?.path,
+  }));
+}
+
+function onRestoreSessionChange(on: boolean): void {
+  const revision = ++settingRevision;
+  const patch = restoreSetting(on);
+  Object.assign(settings, patch);
+  sessionSaver.cancel();
+  settingWrite = settingWrite.then(async () => {
+    await bridge.settingsSet(patch);
+    if (on && revision === settingRevision && bootReady && isSessionOwner) {
+      onSessionChange();
+      await sessionSaver.flush();
+    }
+  }).catch(() => showToast('没能保存会话设置，请重试'));
+}
+
+async function flushSessionSave(): Promise<void> {
+  await settingWrite;
+  await sessionSaver.flush();
+}
+
 let tabs: DocTab[] = [];
 let activeTabId = '';
 let sourceMode = false;
@@ -229,6 +274,7 @@ initExternalSync({
 } satisfies ExternalSyncDeps);
 
 initFileTree({
+  onSessionChange,
   getTabs: () => tabs,
   getActiveTab,
   getActiveTabId: () => activeTabId,
@@ -272,6 +318,7 @@ initFindAndCmd({
 } satisfies FindCmdDeps);
 
 initSettingsDialog({
+  onRestoreSessionChange,
   getSettings: () => settings,
   showToast,
   getEditorFontSize: () => editorFontSize,
@@ -320,6 +367,7 @@ function bindWindowControls(): void {
   closeBtn?.addEventListener('click', async () => {
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
+    await flushSessionSave();
     await bridge.flushSettings();
     await bridge.windowClose();
   });
@@ -823,9 +871,10 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
     if (!hasWorkspaceDir()) void setWorkspaceDir(dir);
     else highlightCurrentInTree();
   }
+  onSessionChange();
 }
 
-function createTab(opts: {
+function appendTab(opts: {
   title?: string;
   path?: string | null;
   content?: string;
@@ -834,12 +883,8 @@ function createTab(opts: {
 }): DocTab {
   if (opts.path) {
     const existing = tabs.find((t) => isSamePath(t.path, opts.path));
-    if (existing) {
-      activateTab(existing.id);
-      return existing;
-    }
+    if (existing) return existing;
   }
-  syncActiveTabContent();
   const tab: DocTab = {
     id: `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     title: opts.title || basename(opts.path || null),
@@ -851,20 +896,12 @@ function createTab(opts: {
   };
   tabs.push(tab);
   retainWatch(tab.path);
-  activeTabId = tab.id;
-  if (sourceMode) {
-    const srcEl = $<HTMLTextAreaElement>('source-editor');
-    srcEl.value = tab.content;
-    srcEl.scrollTop = 0;
-  } else {
-    const ms = blueEd.setMarkdown(tab.content, 0);
-    $('stat-perf').textContent = `渲染 ${ms} ms`;
-  }
-  renderTabBar();
-  refreshWordsAndOutline();
-  syncSplitPane();
-  refreshExternalBanner();
-  resetFindHits();
+  return tab;
+}
+
+function createTab(opts: Parameters<typeof appendTab>[0]): DocTab {
+  const tab = appendTab(opts);
+  activateTab(tab.id);
   return tab;
 }
 
@@ -907,6 +944,7 @@ async function closeTab(id: string): Promise<void> {
     activateTab(next.id, { skipSync: true });
   } else {
     renderTabBar();
+    onSessionChange();
   }
 }
 
@@ -927,11 +965,6 @@ async function openFileByPath(filePath: string, canOpen?: () => boolean): Promis
       dirty: false,
       eol: res.eol,
     });
-    if (!hasWorkspaceDir()) {
-      void setWorkspaceDir(dirname(res.path));
-    } else {
-      highlightCurrentInTree();
-    }
     if (res.encoding !== 'utf8') {
       showToast(`已按 ${res.encoding.toUpperCase()} 解码打开，保存将转为 UTF-8`);
     }
@@ -993,6 +1026,7 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
     showToast(`已保存 ${tab.title}`);
     if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
     else void refreshFileTree();
+    if (saveAs || oldPath !== targetPath) onSessionChange();
     return true;
   } catch (err) {
     showToast(`保存失败: ${err}`);
@@ -1402,7 +1436,58 @@ function bindEvents(): void {
   });
 }
 
+async function restoreStartup(startupFiles: string[]): Promise<void> {
+  const previous = isSessionOwner && settings.restoreSession === true && settings.lastSession
+    ? normalizeSession(settings.lastSession) : null;
+  const results: ReadResult<unknown>[] = [];
+  if (previous?.workspaceDir) results.push(await restoreWorkspaceDir(previous.workspaceDir));
+  if (previous && settings.restoreSession === true) {
+    const files = await readSessionFiles(previous.files, bridge.readTextFile);
+    results.push(...files);
+    for (const result of files) {
+      if (result.status === 'ok') appendTab({ ...result.value, title: result.value.name });
+    }
+  }
+
+  // 每次等待期间 Finder 都可能继续送来文件，直到队列清空再激活编辑器。
+  pendingExternalFiles.unshift(...startupFiles);
+  let external: DocTab | null = null;
+  let failedExternal = 0;
+  while (pendingExternalFiles.length) {
+    const path = pendingExternalFiles.shift()!;
+    const existing = tabs.find(tab => isSamePath(tab.path, path));
+    if (existing) {
+      external = existing;
+      continue;
+    }
+    const result = await readWithTimeout(() => bridge.readTextFile(path));
+    if (result.status === 'ok') external = appendTab({ ...result.value, title: result.value.name });
+    else failedExternal++;
+  }
+  const target = chooseActiveTab(tabs, external, previous?.activePath);
+  if (target) activateTab(target.id);
+  else createTab({ title: '欢迎体验.md', content: WELCOME_MD });
+  if (!hasWorkspaceDir()) void refreshFileTree();
+  const skipped = results.filter(result => result.status !== 'ok').length + failedExternal;
+  if (skipped) showToast(`有 ${skipped} 个文件或文件夹已移动或无法访问，已自动跳过`);
+
+  sessionSaver.resume(settingRevision ? null : previous);
+  bootReady = true;
+  if (settingRevision || shouldSaveAfterRestore(results, !!external)) onSessionChange();
+}
+
 async function bootstrap(): Promise<void> {
+  sessionSaver.pause();
+  let externalQueue = Promise.resolve();
+  await bridge.onOpenFiles(paths => {
+    if (!bootReady) {
+      pendingExternalFiles.push(...paths);
+      return;
+    }
+    externalQueue = externalQueue.then(async () => {
+      for (const path of paths) await openFileByPath(path);
+    });
+  });
   applyPlatformClasses();
   bindEvents();
 
@@ -1416,6 +1501,8 @@ async function bootstrap(): Promise<void> {
   }
 
   settings = await bridge.settingsGet();
+  isSessionOwner = await bridge.sessionIsOwner().catch(() => false);
+  const startupFiles = await bridge.consumeStartupFiles();
   await bootstrapAppearance();
 
   if (settings.sidebar === false) toggleSidebar(false, false);
@@ -1439,28 +1526,8 @@ async function bootstrap(): Promise<void> {
     { persist: false, fullWidth: settings.editorFullWidth === true }
   );
 
-  // 先注册 Finder 热打开监听，再拉取冷启动队列，彻底消除冷热切换竞态窗口
-  await bridge.onOpenFiles(async (paths) => {
-    for (const p of paths) {
-      await openFileByPath(p);
-    }
-  });
-
   await bridge.onExternalFileChanged((ev) => void handleExternalFileChange(ev));
-
-  const startupFiles = await bridge.getStartupFiles();
-  if (startupFiles.length) {
-    for (const f of startupFiles) {
-      await openFileByPath(f);
-    }
-  } else {
-    createTab({ title: '欢迎体验.md', content: WELCOME_MD, dirty: false });
-    if (settings.recentDir) {
-      await setWorkspaceDir(settings.recentDir);
-    } else {
-      await refreshFileTree();
-    }
-  }
+  await restoreStartup(startupFiles);
 
   if (isTauri()) {
     void initNativeFileDrop({

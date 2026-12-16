@@ -9,6 +9,8 @@ import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
 import type { SkinId, ThemeMode } from '../styles/skins';
 import { fileUrlToLocalPath, resolveLocalPath } from '../ui/paths';
 
+import type { LastSession } from '../ui/session';
+
 export interface ReadFileResp {
   path: string;
   name: string;
@@ -95,6 +97,8 @@ export interface AppSettings {
   /** 用户选择跳过的版本号，启动时不再打扰 */
   skipUpdateVersion?: string;
   recentDir?: string;
+  restoreSession?: boolean;
+  lastSession?: LastSession | null;
 }
 
 const pendingSettings = new Set<Promise<void>>();
@@ -223,7 +227,18 @@ export const bridge = {
     return getCurrentWebview().onDragDropEvent(({ payload }) => handler(payload));
   },
 
-  async getStartupFiles(): Promise<string[]> {
+  async sessionIsOwner(): Promise<boolean> {
+    return !isTauri() || invoke<boolean>('session_is_owner');
+  },
+
+  async sessionSave(session: LastSession): Promise<boolean> {
+    if (isTauri()) return invoke<boolean>('session_save', { session });
+    if (readLocalSettings().restoreSession !== true) return false;
+    await bridge.settingsSet({ lastSession: session });
+    return true;
+  },
+
+  async consumeStartupFiles(): Promise<string[]> {
     if (!isTauri()) return [];
     return invoke<string[]>('get_startup_files');
   },

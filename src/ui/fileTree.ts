@@ -6,9 +6,11 @@ import type { ConfirmDialogOptions } from './dialogs';
 import { $ } from './dom';
 import type { SidebarPane, SidebarOptions } from './sidebarState';
 import { basename, dirname, isPathInside, isSamePath, normalizeLegacyDriveRoot, replacePathPrefix } from './paths';
+import { readWithTimeout } from './session';
 import type { DocTab } from './types';
 
 export interface FileTreeDeps {
+  onSessionChange: () => void;
   getTabs: () => DocTab[];
   getActiveTab: () => DocTab | null;
   getActiveTabId: () => string;
@@ -49,6 +51,10 @@ let selectedTreeKind: 'file' | 'dir' | null = null;
 let treeMenuTargetDir = '';
 let treeMenuItemPath: string | null = null;
 let treeMenuItemKind: 'file' | 'dir' | null = null;
+
+export function getWorkspaceDir(): string | null {
+  return workspaceDir;
+}
 
 export function hasWorkspaceDir(): boolean {
   return Boolean(workspaceDir);
@@ -93,17 +99,30 @@ function findTreeLiByPath(targetPath: string): HTMLElement | null {
   return null;
 }
 
-export async function setWorkspaceDir(dir: string): Promise<void> {
+export async function restoreWorkspaceDir(dir: string) {
   dir = normalizeLegacyDriveRoot(dir);
+  // 只给读取操作计时，迟到的结果不能再改动界面。
+  const result = await readWithTimeout(() => bridge.listDir(dir));
+  if (result.status === 'ok' && !workspaceDir) {
+    selectWorkspace(dir);
+    dirCache.set(dir, result.value);
+    await refreshFileTree();
+  }
+  return result;
+}
+
+function selectWorkspace(dir: string) {
   workspaceDir = dir;
   selectedTreePath = null;
   selectedTreeKind = null;
   dirCache.clear();
   $('workspace-dir').textContent = basename(dir) || dir;
   $('workspace-dir').title = dir;
-  void bridge.settingsSet({ recentDir: dir }).catch(() => {
-    deps?.showToast('没能记住这个文件夹，下次打开时请重新选择');
-  });
+}
+
+export async function setWorkspaceDir(dir: string): Promise<void> {
+  selectWorkspace(normalizeLegacyDriveRoot(dir));
+  d().onSessionChange();
   await refreshFileTree();
 }
 
@@ -441,6 +460,7 @@ export function startInlineTreeRename(itemPath: string, kind: 'file' | 'dir'): v
       }
       for (const tab of affected) d().retainWatch(tab.path);
       watchesRestored = true;
+      d().onSessionChange();
       dirCache.clear();
       setTreeSelection(newPath, kind);
       d().renderTabBar();
@@ -541,6 +561,7 @@ export async function deleteTreeItem(itemPath: string, kind: 'file' | 'dir'): Pr
       d().refreshExternalBanner();
     }
 
+    d().onSessionChange();
     if (selectedTreePath && isPathInside(selectedTreePath, itemPath)) {
       selectedTreePath = null;
       selectedTreeKind = null;

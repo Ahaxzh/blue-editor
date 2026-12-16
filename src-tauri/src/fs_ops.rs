@@ -37,7 +37,13 @@ pub fn decode_bytes(buf: &[u8]) -> (String, &'static str) {
 }
 
 #[tauri::command]
-pub fn read_text_file(path: String) -> Result<ReadFileResp, String> {
+pub async fn read_text_file(path: String) -> Result<ReadFileResp, String> {
+    tauri::async_runtime::spawn_blocking(move || read_text_file_sync(path))
+        .await
+        .map_err(|e| format!("读取文件失败: {e}"))?
+}
+
+fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
     let p = PathBuf::from(&path);
     if !has_ext(&p, MD_EXTS) {
         return Err("仅支持打开 Markdown / 文本文件".to_string());
@@ -105,7 +111,13 @@ pub fn write_binary_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn list_dir(dir: String) -> Result<ListDirResp, String> {
+pub async fn list_dir(dir: String) -> Result<ListDirResp, String> {
+    tauri::async_runtime::spawn_blocking(move || list_dir_sync(dir))
+        .await
+        .map_err(|e| format!("读取目录失败: {e}"))?
+}
+
+fn list_dir_sync(dir: String) -> Result<ListDirResp, String> {
     let p = PathBuf::from(&dir);
     let mut dirs = Vec::new();
     let mut files = Vec::new();

@@ -3,11 +3,88 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::sync::Mutex;
+use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::common::{
     has_ext, settings_file, themes_dir, CustomThemeMeta, THEME_CSS_MAX_BYTES,
 };
+
+#[derive(Default)]
+pub struct SessionOwnershipState {
+    // 持有文件直到应用退出，其他进程无法同时取得独占锁。
+    owner_lock: Option<fs::File>,
+    cached: Mutex<Option<serde_json::Value>>,
+}
+
+impl SessionOwnershipState {
+    pub fn acquire(path: &Path) -> Self {
+        let owner_lock = fs::File::options()
+            .create(true).truncate(false).read(true).write(true)
+            .open(path.with_file_name("session.lock"))
+            .ok()
+            .filter(|file| file.try_lock().is_ok());
+        Self { owner_lock, cached: Mutex::new(None) }
+    }
+
+    fn is_owner(&self) -> bool {
+        self.owner_lock.is_some()
+    }
+
+    fn save(&self, path: &Path, session: Option<serde_json::Value>) -> Result<bool, String> {
+        if !self.is_owner() {
+            return Ok(false);
+        }
+        let mut cached = self.cached.lock().map_err(|e| e.to_string())?;
+        // 显式清空也要缓存，写入失败时退出前可再试一次。
+        *cached = Some(session.unwrap_or(serde_json::Value::Null));
+        write_cached_session(path, &mut cached)
+    }
+}
+
+#[tauri::command]
+pub fn session_is_owner(state: tauri::State<'_, SessionOwnershipState>) -> bool {
+    state.is_owner()
+}
+
+#[tauri::command]
+pub fn session_save(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SessionOwnershipState>,
+    session: Option<serde_json::Value>,
+) -> Result<bool, String> {
+    if !state.is_owner() {
+        return Ok(false);
+    }
+    state.save(&settings_file(&app)?, session)
+}
+
+pub fn flush_cached_session_on_exit(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<SessionOwnershipState>() else { return };
+    if !state.is_owner() {
+        return;
+    }
+    let Ok(mut cached) = state.cached.lock() else { return };
+    if cached.is_some() {
+        if let Ok(path) = settings_file(app) {
+            let _ = write_cached_session(&path, &mut cached);
+        }
+    }
+}
+
+fn write_cached_session(path: &Path, cached: &mut Option<serde_json::Value>) -> Result<bool, String> {
+    with_locked_settings(path, |mut current| {
+        if current.get("restoreSession").and_then(|v| v.as_bool()) != Some(true) {
+            *cached = None;
+            return Ok(false);
+        }
+        let Some(session) = cached.as_ref() else { return Ok(false) };
+        current["lastSession"] = session.clone();
+        write_settings(path, &current)?;
+        Ok(true)
+    })
+}
 
 #[tauri::command]
 pub fn settings_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
@@ -16,46 +93,74 @@ pub fn settings_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> 
 
 #[tauri::command]
 pub fn settings_set(app: tauri::AppHandle, patch: serde_json::Value) -> Result<(), String> {
-    access_settings(&settings_file(&app)?, Some(patch)).map(|_| ())
+    let path = settings_file(&app)?;
+    if patch.get("restoreSession").and_then(|v| v.as_bool()) == Some(false) {
+        if let Some(state) = app.try_state::<SessionOwnershipState>() {
+            // 与保存和退出保持相同的加锁顺序，关闭时一起清除磁盘和内存里的会话。
+            let mut cached = state.cached.lock().map_err(|e| e.to_string())?;
+            *cached = None;
+            return access_settings(&path, Some(patch)).map(|_| ());
+        }
+    }
+    access_settings(&path, Some(patch)).map(|_| ())
 }
 
 fn access_settings(path: &Path, patch: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
-    use std::io::{ErrorKind, Write};
-    use std::sync::Mutex;
+    with_locked_settings(path, |mut current| {
+        if let Some(patch) = patch {
+            let serde_json::Value::Object(mut fields) = patch else {
+                return Err("设置补丁必须是对象".into());
+            };
+            if fields.get("restoreSession").and_then(|v| v.as_bool()) == Some(false) {
+                fields.insert("lastSession".into(), serde_json::Value::Null);
+            }
+            current.as_object_mut().unwrap().extend(fields);
+            write_settings(path, &current)?;
+        }
+        Ok(current)
+    })
+}
+
+fn with_locked_settings<T>(
+    path: &Path,
+    action: impl FnOnce(serde_json::Value) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::ErrorKind;
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     // 配置文件会被替换，必须锁住另一个固定文件，直到读改写全部结束。
     let lock = fs::File::options().create(true).truncate(false).read(true).write(true)
         .open(path.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut current = match fs::read(path) {
+    let current: serde_json::Value = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e.to_string()),
     };
-    let dst = current.as_object_mut().ok_or("settings.json 根节点必须是对象")?;
-    if let Some(patch) = patch {
-        let serde_json::Value::Object(fields) = patch else {
-            return Err("设置补丁必须是对象".into());
-        };
-        dst.extend(fields);
-        let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        // 持锁期间没有其他写入者，可清理上次异常退出留下的临时文件。
-        match fs::remove_file(&tmp) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
-        }
-        let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
-        drop(file);
-        // Windows 的标准库重命名支持替换已有文件，失败时不删除原件。
-        if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
-            let _ = fs::remove_file(tmp);
-            return Err(e.to_string());
-        }
+    if !current.is_object() {
+        return Err("settings.json 根节点必须是对象".into());
     }
-    Ok(current)
+    action(current)
+}
+
+fn write_settings(path: &Path, current: &serde_json::Value) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    let bytes = serde_json::to_vec_pretty(current).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    // 持锁期间没有其他写入者，可清理上次异常退出留下的临时文件。
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    // Windows 的标准库重命名支持替换已有文件，失败时不删除原件。
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -67,6 +172,48 @@ mod settings_tests {
         let dir = std::env::temp_dir().join(format!("blue-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir.join("settings.json")
+    }
+
+    #[test]
+    fn session_lock_is_exclusive_and_released() {
+        let path = test_path("session-lock");
+        let first = SessionOwnershipState::acquire(&path);
+        assert!(first.is_owner());
+        let second = SessionOwnershipState::acquire(&path);
+        assert!(!second.is_owner());
+        assert!(!second.save(&path, Some(json!({}))).unwrap());
+        assert!(second.cached.lock().unwrap().is_none());
+        assert!(!path.exists());
+        drop(first);
+        assert!(SessionOwnershipState::acquire(&path).is_owner());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn session_save_checks_current_settings() {
+        let path = test_path("session-save");
+        let state = SessionOwnershipState::acquire(&path);
+        let session = json!({"files":["a.md"]});
+        for raw in [r#"{}"#, r#"{"restoreSession":false}"#, r#"{"restoreSession":"true"}"#] {
+            fs::write(&path, raw).unwrap();
+            assert!(!state.save(&path, Some(session.clone())).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+            assert!(state.cached.lock().unwrap().is_none());
+        }
+        access_settings(&path, Some(json!({"restoreSession":true,"skin":"paper"}))).unwrap();
+        assert!(state.save(&path, Some(session.clone())).unwrap());
+        assert_eq!(access_settings(&path, None).unwrap(),
+            json!({"restoreSession":true,"skin":"paper","lastSession":session}));
+        assert!(state.save(&path, None).unwrap());
+        assert_eq!(access_settings(&path, None).unwrap().get("lastSession"), Some(&json!(null)));
+        assert!(state.save(&path, Some(session)).unwrap());
+        let disabled = access_settings(&path, Some(json!({"restoreSession":false}))).unwrap();
+        assert_eq!(disabled.get("lastSession"), Some(&json!(null)));
+        assert!(!write_cached_session(&path, &mut state.cached.lock().unwrap()).unwrap());
+        assert!(state.cached.lock().unwrap().is_none());
+        assert_eq!(access_settings(&path, None).unwrap(), disabled);
+        drop(state);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -93,6 +240,7 @@ mod settings_tests {
         for raw in ["{", "[]", "null"] {
             fs::write(&path, raw).unwrap();
             assert!(access_settings(&path, Some(json!({"windowWidth":900}))).is_err());
+            assert!(write_cached_session(&path, &mut Some(json!({"files":[]}))).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();

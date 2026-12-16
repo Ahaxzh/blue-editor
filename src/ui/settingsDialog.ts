@@ -26,6 +26,7 @@ import { fmtVer, openUpdateDialog } from './updateDialog';
 
 export interface SettingsDialogDeps {
   getSettings: () => AppSettings;
+  onRestoreSessionChange: (on: boolean) => void;
   showToast: (msg: string) => void;
   // 字号 / 行距 / 版心仍由 main 持有
   getEditorFontSize: () => number;
@@ -97,6 +98,7 @@ export function syncSettingsDialog(): void {
   $<HTMLInputElement>('set-focus-mode').checked = d().isFocusMode();
   $<HTMLInputElement>('set-typewriter-mode').checked = d().isTypewriterMode();
   $<HTMLInputElement>('set-sidebar').checked = !$('sidebar').classList.contains('hidden');
+  $<HTMLInputElement>('set-restore-session').checked = settings.restoreSession === true;
   $<HTMLInputElement>('set-auto-update').checked = settings.autoCheckUpdate !== false;
   $('set-version').textContent = cachedAppVersion ? fmtVer(cachedAppVersion) : '—';
 }
@@ -120,7 +122,9 @@ async function refreshThemesAndToast(): Promise<void> {
 
 /** 设置中心的专属事件绑定 */
 export function bindSettingsDialogEvents(): void {
-  const settings = d().getSettings();
+  $<HTMLInputElement>('set-restore-session').addEventListener('change', (e) =>
+    d().onRestoreSessionChange((e.target as HTMLInputElement).checked)
+  );
   document.querySelectorAll<HTMLElement>('.settab').forEach((btn) => {
     btn.addEventListener('click', () => switchSettingsTab(btn.dataset.set as SettingsTab));
   });
@@ -132,13 +136,13 @@ export function bindSettingsDialogEvents(): void {
     if (on) {
       setThemeMode('system');
     } else {
-      const tone = getSkinMeta(document.documentElement.dataset.skin || settings.skin).tone;
+      const tone = getSkinMeta(document.documentElement.dataset.skin || d().getSettings().skin).tone;
       setThemeMode(tone);
     }
   });
   $<HTMLSelectElement>('set-light-skin').addEventListener('change', (e) => {
     const next = normalizeLightSkin((e.target as HTMLSelectElement).value);
-    settings.lightSkin = next;
+    d().getSettings().lightSkin = next;
     void bridge.settingsSet({ lightSkin: next });
     if (getThemeMode() === 'light' || (getThemeMode() === 'system' && getSystemTone() === 'light')) {
       applySkin(next, { persist: true, clearCustom: true, preserveMode: true });
@@ -146,7 +150,7 @@ export function bindSettingsDialogEvents(): void {
   });
   $<HTMLSelectElement>('set-dark-skin').addEventListener('change', (e) => {
     const next = normalizeDarkSkin((e.target as HTMLSelectElement).value);
-    settings.darkSkin = next;
+    d().getSettings().darkSkin = next;
     void bridge.settingsSet({ darkSkin: next });
     if (getThemeMode() === 'dark' || (getThemeMode() === 'system' && getSystemTone() === 'dark')) {
       applySkin(next, { persist: true, clearCustom: true, preserveMode: true });
@@ -223,7 +227,7 @@ export function bindSettingsDialogEvents(): void {
   );
   $<HTMLInputElement>('set-auto-update').addEventListener('change', (e) => {
     const on = (e.target as HTMLInputElement).checked;
-    settings.autoCheckUpdate = on;
+    d().getSettings().autoCheckUpdate = on;
     $<HTMLInputElement>('upd-auto-check').checked = on;
     void bridge.settingsSet({ autoCheckUpdate: on });
   });
