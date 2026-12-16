@@ -2,11 +2,13 @@
 
 import { iconSvg, type IconName } from '../utils/icons';
 import { $ } from './dom';
+import { copyProjectRecommendation, openProjectRepo } from './projectShare';
 import type { SidebarPane, SidebarOptions } from './sidebarState';
 
 export type HelpGroup = 'write' | 'focus' | 'publish' | 'efficiency';
 
 export interface HelpDialogDeps {
+  showToast: (message: string) => void;
   toggleSourceMode: () => void;
   toggleSplitPane: (force?: boolean) => void;
   openFindBar: () => void;
@@ -164,6 +166,8 @@ export function switchHelpTab(name: HelpGroup): void {
 
 /** 绑定关键词过滤与分类标签（main 的 bindEvents 调用一次） */
 export function bindHelpDialogEvents(): void {
+  $('help-star').addEventListener('click', () => void openProjectRepo());
+  $('help-share').addEventListener('click', () => void copyProjectRecommendation(d().showToast));
   $<HTMLInputElement>('help-filter').addEventListener('input', renderHelpCards);
   document.querySelectorAll<HTMLElement>('.htab').forEach((btn) => {
     btn.addEventListener('click', () => switchHelpTab(btn.dataset.help as HelpGroup));

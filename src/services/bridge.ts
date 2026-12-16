@@ -2,6 +2,7 @@
 
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -204,7 +205,24 @@ export function resolveLocalFilePath(src: string, docPath: string | null): strin
   return resolveLocalPath(docPath, src) || null;
 }
 
+export type DroppedPathKind = 'markdown' | 'directory' | 'image' | 'unsupported' | 'unavailable';
+export type ClassifiedDroppedPath = { path: string; kind: DroppedPathKind };
+export type NativeDragDropPayload = {
+  type: 'enter' | 'over' | 'leave' | 'drop';
+  paths?: string[];
+};
+
 export const bridge = {
+  async classifyDroppedPaths(paths: string[]): Promise<ClassifiedDroppedPath[]> {
+    if (!isTauri()) return [];
+    return invoke('classify_dropped_paths', { paths });
+  },
+
+  async onNativeFileDrop(handler: (payload: NativeDragDropPayload) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return getCurrentWebview().onDragDropEvent(({ payload }) => handler(payload));
+  },
+
   async getStartupFiles(): Promise<string[]> {
     if (!isTauri()) return [];
     return invoke<string[]>('get_startup_files');

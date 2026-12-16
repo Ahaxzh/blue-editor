@@ -1,5 +1,6 @@
 // 在线更新弹窗：自动更新通道、手动下载兜底与启动静默检查
 
+import { openProjectRepo, PROJECT_REPO_URL } from './projectShare';
 import { bridge, isTauri, type AppSettings } from '../services/bridge';
 import { markdownToCleanHtml } from '../services/markdown';
 import {
@@ -243,7 +244,7 @@ export async function openUpdateDialog(force = true): Promise<void> {
       releaseName: '',
       releaseNotes: '',
       publishedAt: '',
-      htmlUrl: 'https://github.com/betterblueblue/blue-editor/releases',
+      htmlUrl: `${PROJECT_REPO_URL}/releases`,
     },
     true
   );
@@ -267,7 +268,7 @@ export async function openUpdateDialog(force = true): Promise<void> {
       releaseName: '',
       releaseNotes: '检查更新时出现问题，请稍后重试。',
       publishedAt: '',
-      htmlUrl: 'https://github.com/betterblueblue/blue-editor/releases',
+      htmlUrl: `${PROJECT_REPO_URL}/releases`,
     });
   } finally {
     updBusy = false;
@@ -319,6 +320,7 @@ async function runManualDownload(info: UpdateInfo): Promise<void> {
 
 /** 绑定更新弹窗事件（main 的 bindEvents 调用一次） */
 export function bindUpdateDialogEvents(): void {
+  $('upd-star').addEventListener('click', () => void openProjectRepo());
   $<HTMLDialogElement>('update-dialog').addEventListener('close', () => {
     if (!$<HTMLDialogElement>('update-dialog').open) ++notesFetchSeq;
   });

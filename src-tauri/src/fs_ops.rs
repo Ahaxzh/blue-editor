@@ -2,8 +2,9 @@
 
 use base64::Engine;
 use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 use crate::common::{
@@ -256,4 +257,139 @@ pub async fn read_image_base64(path: String) -> Result<ImageBase64Resp, String> 
     })
     .await
     .map_err(|e| format!("读取图片任务异常: {e}"))?
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DroppedPathKind {
+    Markdown,
+    Directory,
+    Image,
+    Unsupported,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub struct ClassifiedDroppedPath {
+    pub path: String,
+    pub kind: DroppedPathKind,
+}
+
+fn classify_with_metadata(
+    paths: Vec<String>,
+    metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> Vec<ClassifiedDroppedPath> {
+    use DroppedPathKind::*;
+    paths
+        .into_iter()
+        .map(|path| {
+            let p = Path::new(&path);
+            let kind = match metadata(p) {
+                Err(_) => Unavailable,
+                Ok(meta) if meta.is_dir() => Directory,
+                Ok(meta) if meta.is_file() => {
+                    if has_ext(p, MD_EXTS) {
+                        Markdown
+                    } else if has_ext(p, IMG_EXTS) {
+                        Image
+                    } else {
+                        Unsupported
+                    }
+                }
+                Ok(_) => Unsupported,
+            };
+            ClassifiedDroppedPath { path, kind }
+        })
+        .collect()
+}
+
+fn classify_dropped_paths_sync(paths: Vec<String>) -> Vec<ClassifiedDroppedPath> {
+    classify_with_metadata(paths, |p| fs::metadata(p))
+}
+
+#[tauri::command]
+pub async fn classify_dropped_paths(
+    paths: Vec<String>,
+) -> Result<Vec<ClassifiedDroppedPath>, String> {
+    tauri::async_runtime::spawn_blocking(move || classify_dropped_paths_sync(paths))
+        .await
+        .map_err(|e| format!("拖放路径分类任务异常: {e}"))
+}
+
+#[cfg(test)]
+mod drop_classify_tests {
+    use super::*;
+    use DroppedPathKind::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn classifies_mixed_paths_in_order() {
+        let root =
+            std::env::temp_dir().join(format!("blue-drop-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        let dir = TempDir(root);
+        let cases = [
+            ("note.md", Markdown),
+            ("folder.md", Directory),
+            ("missing.md", Unavailable),
+            ("photo.JPG", Image),
+            ("notes.MD", Markdown),
+            ("README", Unsupported),
+            ("docs", Directory),
+            ("book.Markdown", Markdown),
+            ("draft.mdown", Markdown),
+            ("plain.txt", Markdown),
+            ("中文%20笔记.md", Markdown),
+            ("picture.png", Image),
+            ("paper.pdf", Unsupported),
+        ];
+        let paths: Vec<_> = cases
+            .iter()
+            .map(|(name, kind)| {
+                let path = dir.0.join(name);
+                match kind {
+                    Directory => fs::create_dir(&path).unwrap(),
+                    Unavailable => (),
+                    _ => fs::write(&path, b"").unwrap(),
+                }
+                path.into_os_string().into_string().unwrap()
+            })
+            .collect();
+        let results = classify_dropped_paths_sync(paths.clone());
+        assert_eq!(results.len(), cases.len());
+        for ((result, path), (_, kind)) in results.iter().zip(paths).zip(cases) {
+            assert_eq!(result.path, path);
+            assert_eq!(result.kind, kind, "{path}");
+        }
+    }
+
+    #[test]
+    fn preserves_windows_paths_without_network_access() {
+        let paths = [
+            r"Z:\foo.md",
+            r"\\server\share\a.md",
+            r"\\?\UNC\server\share\a.md",
+        ]
+        .map(String::from);
+        // 模拟网络盘离线，避免测试访问真实共享目录。
+        let results =
+            classify_with_metadata(paths.to_vec(), |_| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(results.len(), paths.len());
+        for (result, path) in results.iter().zip(paths) {
+            assert_eq!(result.path, path);
+            assert_eq!(result.kind, Unavailable);
+        }
+    }
+
+    #[test]
+    fn empty_input_returns_no_results() {
+        assert!(classify_dropped_paths_sync(vec![]).is_empty());
+    }
 }

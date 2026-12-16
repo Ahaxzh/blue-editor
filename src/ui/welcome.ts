@@ -1,5 +1,7 @@
 // 默认欢迎文档内容
 
+import { PROJECT_REPO_URL } from './projectShare';
+
 export const WELCOME_MD = `# 欢迎使用 Blue Editor
 
 极轻、极快、完全本地的**所见即所得**中文 Markdown 写作与发布台。
@@ -42,5 +44,9 @@ console.log(greet('Blue Editor'));
 $$
 \\int_{-\\infty}^{+\\infty} e^{-x^2} dx = \\sqrt{\\pi}
 $$
+
+---
+
+> 如果觉得 Blue Editor 顺手，欢迎到 [GitHub](${PROJECT_REPO_URL}) 点个 Star，或推荐给同样常用 Markdown 的朋友和同事。
 `;
 

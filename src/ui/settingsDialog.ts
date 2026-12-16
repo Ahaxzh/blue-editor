@@ -3,6 +3,7 @@
 import { bridge, type AppSettings } from '../services/bridge';
 import { getSkinMeta, type SkinId } from '../styles/skins';
 import { $ } from './dom';
+import { copyProjectRecommendation, openProjectRepo, PROJECT_ISSUES_URL } from './projectShare';
 import {
   activateCustomTheme,
   applyShowPublishButton,
@@ -235,10 +236,13 @@ export function bindSettingsDialogEvents(): void {
     d().showToast(dir);
   });
   $('btn-about-github-star').addEventListener('click', () => {
-    void bridge.openExternal('https://github.com/betterblueblue/blue-editor');
+    void openProjectRepo();
+  });
+  $('btn-about-share').addEventListener('click', () => {
+    void copyProjectRecommendation(d().showToast);
   });
   $('btn-about-github-issue').addEventListener('click', () => {
-    void bridge.openExternal('https://github.com/betterblueblue/blue-editor/issues');
+    void bridge.openExternal(PROJECT_ISSUES_URL);
   });
 
 }

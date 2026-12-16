@@ -114,6 +114,7 @@ pub fn run() {
             search::search_workspace,
             fs_ops::save_asset,
             fs_ops::read_image_base64,
+            fs_ops::classify_dropped_paths,
             snapshots::history_list,
             snapshots::history_read,
             snapshots::history_snap,

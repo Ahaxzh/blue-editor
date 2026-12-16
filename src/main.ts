@@ -94,6 +94,8 @@ import {
   initUpdateDialog,
   openUpdateDialog,
 } from './ui/updateDialog';
+import { initNativeFileDrop } from './ui/nativeFileDrop';
+import { presentToast } from './ui/projectShare';
 import { basename, dirname, isSamePath, resolveLocalPath } from './ui/paths';
 import type { DocTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
@@ -109,14 +111,8 @@ let focusMode = false;
 let typewriterMode = false;
 // 草稿防抖按标签独立计时，快速切标签不会互相顶掉未落盘的草稿
 const draftTimers = new Map<string, number>();
-let toastTimer: number | undefined;
-
 function showToast(msg: string): void {
-  const el = $('toast');
-  el.textContent = msg;
-  el.classList.remove('hidden');
-  window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el.classList.add('hidden'), 2400);
+  presentToast($('toast'), msg);
 }
 
 function getActiveTab(): DocTab | null {
@@ -195,6 +191,7 @@ initUpdateDialog({
 });
 
 initHelpDialog({
+  showToast,
   toggleSourceMode,
   toggleSplitPane,
   openFindBar,
@@ -914,9 +911,15 @@ async function closeTab(id: string): Promise<void> {
 }
 
 // ---------- 文件读写与草稿 ----------
-async function openFileByPath(filePath: string): Promise<DocTab | null> {
+async function openFileByPath(filePath: string, canOpen?: () => boolean): Promise<DocTab | null> {
   try {
+    const existing = tabs.find(tab => isSamePath(tab.path, filePath));
+    if (existing) {
+      activateTab(existing.id);
+      return existing;
+    }
     const res = await bridge.readTextFile(filePath);
+    if (canOpen && !canOpen()) return null;
     const tab = createTab({
       title: res.name,
       path: res.path,
@@ -934,7 +937,7 @@ async function openFileByPath(filePath: string): Promise<DocTab | null> {
     }
     return tab;
   } catch (err) {
-    showToast(`打开失败: ${err}`);
+    if (!canOpen) showToast(`打开失败: ${err}`);
     return null;
   }
 }
@@ -1141,13 +1144,15 @@ async function pickAndOpenFile(): Promise<void> {
   if (p) await openFileByPath(p);
 }
 
+async function openWorkspaceFolder(dir: string, { persist }: { persist: boolean }): Promise<void> {
+  toggleSidebar(true, persist);
+  switchSidebarPane('files', { persist, autoFocus: false });
+  await setWorkspaceDir(dir);
+}
+
 async function pickAndOpenFolder(): Promise<void> {
   const dir = await bridge.pickFolder();
-  if (dir) {
-    await setWorkspaceDir(dir);
-    toggleSidebar(true, false);
-    switchSidebarPane('files', { persist: false, autoFocus: false });
-  }
+  if (dir) await openWorkspaceFolder(dir, { persist: false });
 }
 
 // ---------- 绑定全部 UI 事件与快捷键 ----------
@@ -1451,10 +1456,24 @@ async function bootstrap(): Promise<void> {
   } else {
     createTab({ title: '欢迎体验.md', content: WELCOME_MD, dirty: false });
     if (settings.recentDir) {
-      void setWorkspaceDir(settings.recentDir);
+      await setWorkspaceDir(settings.recentDir);
     } else {
       await refreshFileTree();
     }
+  }
+
+  if (isTauri()) {
+    void initNativeFileDrop({
+      openFileByPath,
+      openWorkspaceDir: dir => openWorkspaceFolder(dir, { persist: false }),
+      showToast,
+    }).then(destroy => {
+      // 用户取消关闭时仍需保留拖放功能。
+      window.addEventListener('beforeunload', event => {
+        if (!event.defaultPrevented) destroy();
+      });
+      window.addEventListener('pagehide', destroy, { once: true });
+    }).catch(err => console.warn('未能启用文件拖放', err));
   }
 
   // 底部版本号显示当前版本；启动 3 秒后纯后台静默检查更新（绝不自动弹窗打断写作）

@@ -3530,7 +3530,8 @@ dialog::backdrop {
 .help-body {
   padding: 12px 16px;
   overflow-y: auto;
-  min-height: 220px;
+  min-height: 0;
+  flex: 1;
 }
 
 .help-pane:not(.hidden) + .help-pane:not(.hidden) {
@@ -3612,6 +3613,23 @@ dialog::backdrop {
 .help-try:hover {
   background: var(--ui-accent-soft);
   border-color: var(--ui-accent);
+}
+
+.help-support-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--ui-border);
+  background: linear-gradient(var(--ui-accent-soft), var(--ui-accent-soft)), var(--ui-sheet);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ui-text);
+}
+
+.help-support-bar span {
+  flex: 1 1 260px;
 }
 
 .help-foot {
@@ -4032,7 +4050,55 @@ dialog::backdrop {
 }
 
 /* 轻提示 Toast（随皮肤独立深浅对比度 + 磨砂投影） */
+.native-drop-overlay {
+  position: fixed;
+  inset: 12px;
+  z-index: 190;
+  pointer-events: none;
+  border: 1px dashed var(--ui-accent);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-accent-soft);
+}
+
+.native-drop-overlay:not([hidden]) {
+  display: grid;
+  place-items: center;
+}
+
+.native-drop-overlay span {
+  padding: 14px 24px;
+  border-radius: var(--ui-radius-md);
+  border: 1px solid var(--ui-sheet-edge);
+  background: var(--ui-sheet);
+  color: var(--ui-text);
+  box-shadow: var(--ui-sheet-shadow);
+  font-size: 15px;
+}
+
+#toast[popover] {
+  position: fixed;
+  inset: auto auto 42px 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  border: 1px solid var(--ui-border);
+}
+
+#toast:popover-open {
+  display: block;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #toast {
+    transition: none;
+    animation: none;
+  }
+}
+
 .toast {
+  pointer-events: none;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  overflow-wrap: anywhere;
   position: fixed;
   bottom: 42px;
   left: 50%;
