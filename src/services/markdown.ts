@@ -60,6 +60,8 @@ mdHtmlParser.renderer.rules.html_inline = (tokens, idx) => {
   return mdHtmlParser.utils.escapeHtml(raw);
 };
 
+mdHtmlParser.renderer.rules.split_marker = (tokens, i) => `<!--${tokens[i].content}-->`;
+
 function restoreCodeSlots(text: string, codeSlots: string[]): string {
   return text.replace(/@@BLUE_CODE_(\d+)@@/g, (_m, idx) => codeSlots[Number(idx)] ?? '');
 }
@@ -76,8 +78,39 @@ function backtickFence(text: string, minLen: number): string {
  * Markdown 公共渲染管线：提取 raw HTML 块，再用带 html:true 的 markdown-it 解析
  * 数学公式是否转成自定义节点由 mathToNodes 控制，纯净预览保持一致的历史行为
  */
-function renderMarkdownCore(markdown: string, mathToNodes: boolean): string {
-  const norm = markdown.replace(/\r\n/g, '\n');
+function renderMarkdownCore(markdown: string, mathToNodes: boolean, track = false): string {
+  let pre = markdown.replace(/\r\n/g, '\n');
+  // 每次替换只扫描一次原串。临时空行归到块首，块后的换行接回原文末行。
+  let lines = track ? pre.split('\n').map((_, i) => i) : [];
+  function replace(pattern: RegExp, render: (text: string, group?: string) => string, restore = false) {
+    if (!track) {
+      pre = pre.replace(pattern, render);
+      return;
+    }
+    let cursor = 0, row = 0;
+    const next = [0];
+    function advance(end: number, copy: boolean) {
+      while (cursor < end) {
+        if (pre[cursor++] !== '\n') continue;
+        row++;
+        if (copy) next.push(lines[row]);
+      }
+    }
+    const result = pre.replace(pattern, (text, ...args) => {
+      const start = args[args.length - 2];
+      advance(start, true);
+      const line = lines[row];
+      const out = render(text, args[0]);
+      advance(start + text.length, false);
+      let delta = 0;
+      for (const ch of out) if (ch === '\n') next.push(restore ? line + ++delta : line);
+      if (!restore && out.endsWith('\n')) next[next.length - 1] = lines[row];
+      return out;
+    });
+    advance(pre.length, true);
+    lines = next;
+    pre = result;
+  }
 
   // 1. 先提取代码块与行内代码，保护其中的 $ 不被误识别为数学公式
   const codeSlots: string[] = [];
@@ -86,9 +119,8 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean): string {
     return `@@BLUE_CODE_${codeSlots.length - 1}@@`;
   };
 
-  let pre = norm
-    .replace(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g, stashCode)
-    .replace(/`+[^`\n]+`+/g, stashCode);
+  replace(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g, stashCode);
+  replace(/`+[^`\n]+`+/g, stashCode);
 
   // 2. 步骤 A：代码保护之后，提取成对块级 <details> 与独立空锚点
   const rawHtmlBlocks: string[] = [];
@@ -96,28 +128,40 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean): string {
     rawHtmlBlocks.push(restoreCodeSlots(m, codeSlots));
     return `\n\n@@BLUE_HTML_BLOCK_${rawHtmlBlocks.length - 1}@@\n\n`;
   };
-  pre = pre.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, stashRaw);
+  replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, stashRaw);
   // 单独的 <a id="..."></a> 会被 markdown-it 当行内 HTML，这里升级成轻量 raw 块
-  pre = pre.replace(/^[ \t]*<a\b[^>]*>\s*<\/a>[ \t]*$/gim, stashRaw);
+  replace(/^[ \t]*<a\b[^>]*>\s*<\/a>[ \t]*$/gim, stashRaw);
 
   // 3. 提取块级公式 $$...$$ 与行内公式 $...$
   const mathBlocks: string[] = [];
   const mathInlines: string[] = [];
   if (mathToNodes) {
-    pre = pre.replace(/^\$\$([^\n$]+|[ \t]*\n[\s\S]*?\n)\$\$[ \t]*$/gm, (_m, expr: string) => {
+    replace(/^\$\$([^\n$]+|[ \t]*\n[\s\S]*?\n)\$\$[ \t]*$/gm, (_m, expr: string) => {
       mathBlocks.push(expr.trim());
       return `\n\n@@BLUE_MATH_BLOCK_${mathBlocks.length - 1}@@\n\n`;
     });
-    pre = pre.replace(/(?<!\\)\$(?!\s)([^\n$]+?)(?<!\s)\$/g, (_m, expr: string) => {
+    replace(/(?<!\\)\$(?!\s)([^\n$]+?)(?<!\s)\$/g, (_m, expr: string) => {
       mathInlines.push(expr.trim());
       return `@@BLUE_MATH_INLINE_${mathInlines.length - 1}@@`;
     });
   }
 
   // 4. 还原受保护的代码，交给带 white-list HTML 规则的 markdown-it 解析
-  pre = restoreCodeSlots(pre, codeSlots);
+  replace(/@@BLUE_CODE_(\d+)@@/g, (_m, idx) => codeSlots[Number(idx)] ?? '', true);
   const env: RenderEnv = { rawHtmlBlocks };
-  let html = mdHtmlParser.render(pre, env);
+  let html: string;
+  if (track) {
+    const tokens = mdHtmlParser.parse(pre, env);
+    // 注释跟在块外面，公式换节点、代码围栏和原始 HTML 都不会吞掉它。
+    const marked = tokens.flatMap(token => {
+      if (!token.map || token.level || token.hidden || !token.block || token.nesting < 0 || token.type === 'inline') return [token];
+      const marker = Object.create(token);
+      marker.content = `blue-line:${lines[token.map[0]]}`;
+      marker.type = 'split_marker';
+      return [marker, token];
+    });
+    html = mdHtmlParser.renderer.render(marked, mdHtmlParser.options, env);
+  } else html = mdHtmlParser.render(pre, env);
 
   // 5. 只替换文本节点，避免在链接、图片属性或代码里插入标签。
   if (mathBlocks.length || mathInlines.length) {
@@ -287,11 +331,13 @@ function serializeTable(node: JSONContent): string {
   return [header, divider, ...body].join('\n');
 }
 
-function serializeBlocks(nodes?: JSONContent[], indent = ''): string {
+function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockLine[]): string {
   if (!nodes || !nodes.length) return '';
   const parts: string[] = [];
 
-  for (const n of nodes) {
+  let line = 0;
+  for (const [index, n] of nodes.entries()) {
+    const before = parts.length;
     switch (n.type) {
       case 'heading': {
         const lv = Math.min(6, Math.max(1, Number(n.attrs?.level || 1)));
@@ -367,6 +413,11 @@ function serializeBlocks(nodes?: JSONContent[], indent = ''): string {
         if (n.content) parts.push(serializeBlocks(n.content, indent));
       }
     }
+    if (blockLines && parts.length > before) {
+      const part = parts[before];
+      if (part.trim()) blockLines.push({ index, line });
+      line += 2 + (part.match(/\n/g)?.length ?? 0);
+    }
   }
 
   return parts.join('\n\n');
@@ -396,6 +447,69 @@ function serializeListItem(li: JSONContent, prefix: string, indent: string): str
 export function editorJsonToMarkdown(doc: JSONContent): string {
   const text = serializeBlocks(doc.content || []);
   return text ? `${text}\n` : '';
+}
+
+export interface BlockLine { index: number; line: number }
+export interface PreviewAnchor { element: Element; line: number }
+
+export function serializeWithLines(doc: JSONContent) {
+  const blockLines: BlockLine[] = [];
+  const text = serializeBlocks(doc.content, '', blockLines);
+  return { markdown: text ? `${text}\n` : '', blockLines };
+}
+
+function takeAnchors(fragment: DocumentFragment): PreviewAnchor[] {
+  const anchors: PreviewAnchor[] = [];
+  for (const node of [...fragment.childNodes]) {
+    if (node.nodeType !== Node.COMMENT_NODE || !node.nodeValue?.startsWith('blue-line:')) continue;
+    const element = (node as Comment).nextElementSibling;
+    if (element) anchors.push({ element, line: Number(node.nodeValue.slice(10)) });
+    node.remove();
+  }
+  return anchors;
+}
+
+export function matchSourceBlocks(markdown: string, doc: JSONContent): BlockLine[] {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderMarkdownCore(markdown, true, true);
+  const types: Record<string, string> = { P: 'paragraph', PRE: 'codeBlock', UL: 'bulletList', OL: 'orderedList', BLOCKQUOTE: 'blockquote', TABLE: 'table', HR: 'horizontalRule' };
+  const key = (type: string, text: string) => {
+    const normalized = text.replace(/\s+/g, '');
+    return type && (normalized || type === 'horizontalRule') ? `${type}:${normalized}` : '';
+  };
+  const blocks = takeAnchors(tpl.content).map(({ element, line }) => {
+    const tag = element.tagName;
+    let type = /^H[1-6]$/.test(tag) ? 'heading' : types[tag];
+    let text = element.textContent || '';
+    if (element.matches('[data-type="raw-html-block"]')) {
+      type = 'rawHtmlBlock';
+      text = decodeRawHtmlB64(element.getAttribute('data-raw-b64') || '');
+    } else if (element.matches('[data-type="math-block"]')) {
+      type = 'mathBlock';
+      text = element.getAttribute('data-latex') || '';
+    }
+    return { line, id: element.querySelector('img') ? '' : key(type, text) };
+  });
+  const content = (node: JSONContent): string => node.text ?? node.content?.map(content).join('') ?? '';
+  const keys = (doc.content || []).map(n => key(n.type, n.attrs?.raw ?? n.attrs?.latex ?? content(n)));
+  // 两边都只出现一次才允许匹配；遇到图片拆段时，在附近重新找下一块。
+  function unique(ids: string[]) {
+    const seen = new Map<string, number>();
+    ids.forEach((id, i) => seen.set(id, seen.has(id) ? -1 : i));
+    return seen;
+  }
+  const source = unique(blocks.map(b => b.id));
+  const target = unique(keys);
+  const result: BlockLine[] = [];
+  let previous = -1, shift = 0;
+  blocks.forEach(({ id, line }, i) => {
+    const index = target.get(id) ?? -1;
+    if (!id || source.get(id) !== i || index <= previous || Math.abs(index - i - shift) > 12) return;
+    result.push({ index, line });
+    previous = index;
+    shift = index - i;
+  });
+  return result;
 }
 
 /** 把 raw HTML 渲染成安全预览：details 内部正文先按 Markdown 渲染，再整体过白名单 */
@@ -434,14 +548,37 @@ export function markdownToCleanHtml(
   markdown: string,
   opts: { resolveImgSrc?: (src: string) => string; renderMath?: boolean } = {}
 ): string {
-  const html = renderMarkdownCore(markdown, !!opts.renderMath);
+  return cleanTemplate(markdown, opts).innerHTML;
+}
+
+export function renderSplitPreview(markdown: string) {
+  const anchors: PreviewAnchor[] = [];
+  const fragment = cleanTemplate(markdown, { renderMath: true }, anchors).content;
+  return { fragment, anchors: anchors.filter(a => fragment.contains(a.element)) };
+}
+
+function cleanTemplate(markdown: string, opts: { resolveImgSrc?: (src: string) => string; renderMath?: boolean }, anchors?: PreviewAnchor[]) {
+  const html = renderMarkdownCore(markdown, !!opts.renderMath, !!anchors);
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
+  const byElement = new Map<Element, PreviewAnchor>();
+  if (anchors) for (const anchor of takeAnchors(tpl.content)) {
+    anchors.push(anchor);
+    byElement.set(anchor.element, anchor);
+  }
   tpl.content.querySelectorAll('div[data-type="raw-html-block"]').forEach((el) => {
     const b64 = el.getAttribute('data-raw-b64');
     const raw = b64 ? decodeRawHtmlB64(b64) : el.getAttribute('data-raw') || '';
     const frag = document.createElement('template');
     frag.innerHTML = renderRawHtmlPreview(raw, opts.resolveImgSrc);
+    const anchor = byElement.get(el);
+    if (anchor) {
+      const visible = [...frag.content.children].find(child => child.textContent?.trim() || child.matches('hr, img, details, table') || child.querySelector('img, hr'));
+      if (visible) {
+        anchor.element = visible;
+        byElement.set(visible, anchor);
+      }
+    }
     el.replaceWith(frag.content);
   });
   if (opts.renderMath) {
@@ -459,7 +596,9 @@ export function markdownToCleanHtml(
       wrap.setAttribute('aria-label', '表格');
       table.replaceWith(wrap);
       wrap.append(table);
+      const anchor = byElement.get(table);
+      if (anchor) anchor.element = wrap;
     });
   }
-  return tpl.innerHTML;
+  return tpl;
 }

@@ -117,10 +117,6 @@ function applyDiskContent(tab: DocTab, content: string, eol: 'LF' | 'CRLF', toas
     d().refreshWordsAndOutline();
     d().syncSplitPane();
     refreshExternalBanner();
-    requestAnimationFrame(() => {
-      if (sourceMode) srcEl.scrollTop = scroll;
-      else $('wysiwyg-scroll').scrollTop = scroll;
-    });
   }
   d().renderTabBar();
   if (toast) d().showToast(`「${tab.title}」已在外部更新，已自动刷新`);

@@ -1,0 +1,63 @@
+// 同一份正文和排版可共用一次折行布局，纵向内边距由各自的文本框补上。
+const properties = ['font', 'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch',
+  'font-variant', 'font-feature-settings', 'font-kerning', 'line-height', 'letter-spacing', 'word-spacing',
+  'tab-size', 'word-break', 'overflow-wrap', 'text-indent', 'text-transform', 'direction', 'line-break'];
+
+function layout(value: string, width: number, styles: string[]) {
+  const div = document.createElement('div');
+  div.setAttribute('aria-hidden', 'true');
+  div.style.cssText = `position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none;box-sizing:content-box;width:${width}px;padding:0;border:0;margin:0;white-space:pre-wrap;`;
+  properties.forEach((name, i) => div.style.setProperty(name, styles[i]));
+  // 仅在末尾空行补一个换行，让最后一行也有可测量的字符。
+  const text = document.createTextNode(!value || value.endsWith('\n') ? value + '\n' : value);
+  div.append(text);
+  document.body.append(div);
+  const range = document.createRange();
+  const starts = [0];
+  for (let i = value.indexOf('\n'); i >= 0; i = value.indexOf('\n', i + 1)) starts.push(i + 1);
+  function top(offset: number) {
+    range.setStart(text, offset);
+    range.setEnd(text, Math.min(text.length, offset + 1));
+    return range.getBoundingClientRect?.().top ?? 0;
+  }
+  const origin = top(0);
+  const cache = new Map<number, number>();
+  function at(offset: number) {
+    const pos = Math.max(0, Math.min(value.length, offset));
+    if (!cache.has(pos)) cache.set(pos, top(pos) - origin);
+    return cache.get(pos)!;
+  }
+  return { div, value, starts, at };
+}
+
+const layouts = new Map<string, ReturnType<typeof layout>>();
+export function clearMirrors() {
+  for (const item of layouts.values()) item.div.remove();
+  layouts.clear();
+}
+
+export function sourceMirror(src: HTMLTextAreaElement) {
+  const css = getComputedStyle(src);
+  const width = src.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+  const padding = parseFloat(css.paddingTop);
+  const styles = properties.map(name => css.getPropertyValue(name));
+  const key = JSON.stringify([width, ...styles]);
+  let item = layouts.get(key);
+  const value = src.value;
+  if (!item || !item.div.isConnected || item.value !== value) {
+    item?.div.remove();
+    layouts.delete(key);
+    if (layouts.size >= 2) {
+      const [old, entry] = layouts.entries().next().value!;
+      entry.div.remove();
+      layouts.delete(old);
+    }
+    item = layout(value, width, styles);
+    layouts.set(key, item);
+  }
+  return {
+    offset: (pos: number) => padding + item.at(pos),
+    line: (line: number) => padding + item.at(item.starts[line] ?? value.length),
+    length: item.starts.length,
+  };
+}

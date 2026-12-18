@@ -24,7 +24,7 @@ import {
 import { SlashMenuController } from './slash';
 import { BubbleToolbarController, TableToolbarController } from './table-bar';
 import { bridge } from '../services/bridge';
-import { editorJsonToMarkdown, markdownToEditorHtml } from '../services/markdown';
+import { editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
 
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
 
@@ -85,7 +85,14 @@ export function createBlueEditor(opts: EditorHostOptions) {
   let suppressChange = false;
   // 滚动归位令牌：任何主动滚动都会让它自增，使旧的延后归位立即失效
   let scrollSyncToken = 0;
-  let typewriterRafId = 0;
+  let typewriterRafId = 0, restoreFrame = 0;
+  function cancelScroll() {
+    scrollSyncToken++;
+    if (restoreFrame) cancelAnimationFrame(restoreFrame);
+    if (typewriterRafId) cancelAnimationFrame(typewriterRafId);
+    restoreFrame = typewriterRafId = 0;
+  }
+  const located = () => opts.scrollContainer.dispatchEvent(new Event('split-locate'));
 
   const getTopLevelBlockDom = (editor: Editor): HTMLElement | null => {
     const { from } = editor.state.selection;
@@ -128,7 +135,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
         const currentTop = opts.scrollContainer.scrollTop;
         const desiredTop = Math.max(0, Math.min(maxScroll, currentTop + delta));
         if (Math.abs(desiredTop - currentTop) > 10) {
-          opts.scrollContainer.scrollTo({ top: desiredTop, behavior: 'smooth' });
+          opts.scrollContainer.scrollTop = desiredTop;
+          located();
         }
       } catch {
         // 忽略离屏坐标异常
@@ -295,21 +303,32 @@ export function createBlueEditor(opts: EditorHostOptions) {
     bubbleCtrl.hide();
     slashCtrl.close();
   };
-  const onScrollContainerWheel = () => {
-    scrollSyncToken += 1;
-  };
-  const onScrollContainerMouseDown = () => {
-    scrollSyncToken += 1;
+  const onScrollContainerWheel = (event: WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.deltaY) cancelScroll();
   };
 
   opts.scrollContainer.addEventListener('scroll', onScrollContainerScroll);
   opts.scrollContainer.addEventListener('wheel', onScrollContainerWheel, { passive: true });
-  opts.scrollContainer.addEventListener('mousedown', onScrollContainerMouseDown);
+  opts.scrollContainer.addEventListener('pointerdown', cancelScroll);
 
   return {
     editor,
+    cancelScroll,
+    blockAnchors(lines: BlockLine[]): PreviewAnchor[] {
+      const selected = new Map<number, number>();
+      for (let i = 0; i < lines.length; i += Math.ceil(lines.length / 500)) selected.set(lines[i].index, lines[i].line);
+      const anchors: PreviewAnchor[] = [];
+      editor.state.doc.forEach((_node, offset, index) => {
+        const line = selected.get(index);
+        if (line === undefined) return;
+        const element = editor.view.nodeDOM(offset);
+        if (element instanceof Element) anchors.push({ element, line });
+      });
+      return anchors;
+    },
     /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
     setMarkdown(md: string, targetScrollTop = 0): number {
+      cancelScroll();
       const t0 = performance.now();
       suppressChange = true;
       try {
@@ -334,7 +353,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateFocusBlock(editor);
       updateTypewriterLine(editor);
       // 等字体/表格/代码块布局完成后再校正一次，期间用户一旦滚动即放弃
-      requestAnimationFrame(() => {
+      restoreFrame = requestAnimationFrame(() => {
+        restoreFrame = 0;
         if (token === scrollSyncToken) opts.scrollContainer.scrollTop = safeTop;
       });
       return Math.round((performance.now() - t0) * 10) / 10;
@@ -353,17 +373,21 @@ export function createBlueEditor(opts: EditorHostOptions) {
       return out;
     },
     showFindMatch(hit: Range | null): void {
-      if (hit) scrollSyncToken += 1;
+      if (hit) cancelScroll();
       editor.view.dispatch(editor.state.tr.setMeta(findHighlightKey, hit));
-      if (hit) editor.view.dom.querySelector('.find-match')?.scrollIntoView({ block: 'center', inline: 'nearest' });
+      if (hit) {
+        editor.view.dom.querySelector('.find-match')?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        located();
+      }
     },
     scrollToPos(pos: number): void {
-      scrollSyncToken += 1;
-      editor.chain().focus().setTextSelection(Math.min(pos + 1, editor.state.doc.content.size)).run();
+      cancelScroll();
+      editor.chain().focus(null, { scrollIntoView: false }).setTextSelection(Math.min(pos + 1, editor.state.doc.content.size)).run();
       try {
         const domAt = editor.view.domAtPos(Math.min(pos + 1, editor.state.doc.content.size));
         const el = domAt.node.nodeType === 1 ? (domAt.node as HTMLElement) : domAt.node.parentElement;
-        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el?.scrollIntoView({ behavior: 'instant', block: 'center' });
+        located();
       } catch {
         // 忽略边界定位异常
       }
@@ -373,10 +397,10 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(editor);
     },
     destroy(): void {
-      if (typewriterRafId) cancelAnimationFrame(typewriterRafId);
+      cancelScroll();
       opts.scrollContainer.removeEventListener('scroll', onScrollContainerScroll);
       opts.scrollContainer.removeEventListener('wheel', onScrollContainerWheel);
-      opts.scrollContainer.removeEventListener('mousedown', onScrollContainerMouseDown);
+      opts.scrollContainer.removeEventListener('pointerdown', cancelScroll);
       slashCtrl.close();
       tableCtrl.destroy();
       bubbleCtrl.destroy();

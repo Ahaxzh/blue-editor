@@ -894,21 +894,6 @@ html.platform-windows.is-tauri .win-controls {
   background: var(--ui-sheet);
 }
 
-.split-head {
-  height: 36px;
-  padding: 0 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--ui-panel);
-  border-bottom: 1px solid var(--ui-border);
-}
-
-.split-head select {
-  font-size: 12px;
-  padding: 3px 8px;
-}
-
 .editor-scroll {
   flex: 1;
   overflow-y: auto;
@@ -2083,6 +2068,7 @@ body.focus-mode.is-typing #statusbar:focus-within {
   min-height: 32px;
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 0 14px;
@@ -2113,6 +2099,25 @@ body.focus-mode.is-typing #statusbar:focus-within {
   height: 22px;
   padding: 0 7px;
   border-radius: var(--ui-radius-xs);
+}
+
+.split-status-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+}
+
+.split-status-controls::before {
+  content: '';
+  width: 1px;
+  height: 14px;
+  background: var(--ui-border);
+}
+
+.status-btn:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
 }
 
 .status-btn:hover {
@@ -4116,8 +4121,12 @@ dialog::backdrop {
   box-shadow: var(--ui-inner-highlight), var(--ui-shadow-md);
 }
 
+@media screen and (max-width: 1020px) {
+  .status-left:has(.split-status-controls:not(.hidden)) :is(.sep, #stat-read) { display: none; }
+}
+
 @media screen and (max-width: 860px) {
-  .pill-btn :is(span, kbd), .status-btn > span:not([id]) { display: none; }
+  .pill-btn :is(span, kbd), .status-right .status-btn > span:not([id]) { display: none; }
   .pill-btn { padding: 0 6px; }
   .status-right { gap: 2px; }
 }
@@ -4132,7 +4141,9 @@ dialog::backdrop {
     background: var(--ui-desk);
     box-shadow: var(--ui-shadow);
   }
-  #sidebar-resizer, #stat-read, .sep, #skin-label, #btn-width-label { display: none; }
+  #sidebar-resizer, #stat-read, .sep, #skin-label, #btn-width-label,
+  #btn-split-sync > span { display: none; }
+  .status-right { flex-wrap: wrap; }
   #topbar, #statusbar { padding-inline: 6px; gap: 2px; }
   .topbar-right, .topbar-left, .status-right { gap: 1px; }
   .topbar-drag { min-width: 4px; }

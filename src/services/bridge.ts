@@ -75,6 +75,7 @@ export interface AppSettings {
   sidebar?: boolean;
   focusMode?: boolean;
   typewriterMode?: boolean;
+  splitSyncScroll?: boolean;
   /** 当前启用的 themes/*.css 主题 ID，空字符串表示仅用内置皮肤 */
   customThemeId?: string;
   /** 设置中心内联编写的附加自定义 CSS */

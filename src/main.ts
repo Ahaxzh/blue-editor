@@ -16,7 +16,8 @@ import {
   DEFAULT_SIDEBAR_WIDTH, clampSidebarPreference, normalizeSidebarPane, sidebarDragPreference,
   type SidebarPane, type SidebarOptions,
 } from './ui/sidebarState';
-import { editorJsonToMarkdown, markdownToCleanHtml } from './services/markdown';
+import { editorJsonToMarkdown, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
+import { createSplitScroll } from './ui/splitScroll';
 import { applyCnTypographyToEditor, countDocumentWords } from './services/typography';
 import { iconSvg } from './utils/icons';
 import { showConfirmDialog, showInputDialog } from './ui/dialogs';
@@ -182,7 +183,7 @@ const blueEd = createBlueEditor({
     renderTabBar();
     scheduleMetaRefresh();
     scheduleDraftSave(tab);
-    syncSplitPane();
+    splitInput(0);
   },
   onSelectionChange: () => {
     // 选区变化时按需刷新
@@ -191,6 +192,19 @@ const blueEd = createBlueEditor({
   onOpenLink: (href) => void handleOpenLink(href),
   onToast: showToast,
 });
+
+const splitScroll = createSplitScroll(['wysiwyg-scroll', 'source-editor', 'split-source', 'split-preview'].map(id => $(id)), blueEd.cancelScroll);
+let original: { doc: typeof blueEd.editor.state.doc; markdown: string } | undefined;
+let serialized: ReturnType<typeof serializeWithLines> | undefined;
+let serializedDoc: typeof blueEd.editor.state.doc | undefined;
+function richSnapshot() {
+  const doc = blueEd.editor.state.doc;
+  if (doc !== serializedDoc) {
+    serialized = serializeWithLines(blueEd.editor.getJSON());
+    serializedDoc = doc;
+  }
+  return serialized!;
+}
 
 // 弹窗模块只拿到 getter / 动作，不反向依赖本文件
 initPublishDialog({
@@ -215,6 +229,7 @@ initHistoryDialog({
   onRestored: (content) => {
     const tab = getActiveTab();
     if (!tab) return;
+    resetSplit();
     if (sourceMode) $<HTMLTextAreaElement>('source-editor').value = content;
     else blueEd.setMarkdown(content);
     tab.content = content;
@@ -266,9 +281,15 @@ initExternalSync({
   renderTabBar,
   getCurrentMarkdown,
   isSourceMode: () => sourceMode,
-  setEditorMarkdown: (md, scrollTop) => blueEd.setMarkdown(md, scrollTop),
+  setEditorMarkdown: (md, scrollTop) => {
+    resetSplit();
+    return blueEd.setMarkdown(md, scrollTop);
+  },
   refreshWordsAndOutline,
-  syncSplitPane,
+  syncSplitPane: () => {
+    if (sourceMode) resetSplit();
+    syncSplitPane();
+  },
   showToast,
   saveActiveTab: () => saveActiveTab(false),
 } satisfies ExternalSyncDeps);
@@ -297,7 +318,11 @@ initFileTree({
 
 initFindAndCmd({
   isSourceMode: () => sourceMode,
-  getEditorHost: () => blueEd,
+  getEditorHost: () => sourceMode ? {
+    ...blueEd,
+    getHeadings: sourceHeadings,
+    scrollToPos: (pos: number) => selectSourceRange(pos, pos),
+  } : blueEd,
   getSettings: () => settings,
   showToast,
   toggleSidebar,
@@ -776,7 +801,8 @@ function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
 // ---------- 标签页管理 ----------
 function getCurrentMarkdown(): string {
   if (sourceMode) return $<HTMLTextAreaElement>('source-editor').value;
-  return blueEd.getMarkdown();
+  if (original?.doc === blueEd.editor.state.doc) return original.markdown;
+  return splitOpen ? richSnapshot().markdown : blueEd.getMarkdown();
 }
 
 function syncActiveTabContent(): void {
@@ -849,6 +875,8 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
   if (!opts?.skipSync) syncActiveTabContent();
+  resetSplit();
+  original = undefined;
   activeTabId = id;
   const targetScroll = tab.scrollTop ?? 0;
 
@@ -1064,6 +1092,13 @@ function toggleSourceMode(): void {
   const tab = getActiveTab();
   if (!tab) return;
   syncActiveTabContent();
+  // 分屏同步开启时，优先沿用对侧互补栏的当前阅读位置，避免切换角色时跳页或被聚焦拉到文末
+  const syncedScroll = splitOpen && settings.splitSyncScroll !== false
+    ? (sourceMode ? $('split-preview').scrollTop : $('split-source').scrollTop)
+    : null;
+  const targetScroll = syncedScroll ?? tab.scrollTop ?? 0;
+  resetSplit();
+  original = undefined;
   sourceMode = !sourceMode;
   $('btn-source').classList.toggle('active', sourceMode);
   $('wysiwyg-scroll').classList.toggle('hidden', sourceMode);
@@ -1071,10 +1106,12 @@ function toggleSourceMode(): void {
   srcEl.classList.toggle('hidden', !sourceMode);
   if (sourceMode) {
     srcEl.value = tab.content;
-    srcEl.scrollTop = tab.scrollTop ?? 0;
-    srcEl.focus();
+    srcEl.setSelectionRange(0, 0);
+    srcEl.focus({ preventScroll: true });
+    srcEl.scrollTop = targetScroll;
   } else {
-    const ms = blueEd.setMarkdown(tab.content, tab.scrollTop ?? 0);
+    const ms = blueEd.setMarkdown(tab.content, targetScroll);
+    original = { doc: blueEd.editor.state.doc, markdown: tab.content };
     $('stat-perf').textContent = `渲染 ${ms} ms`;
     blueEd.editor.commands.focus(null, { scrollIntoView: false });
   }
@@ -1084,27 +1121,74 @@ function toggleSourceMode(): void {
 }
 
 function toggleSplitPane(force?: boolean): void {
+  resetSplit();
   splitOpen = force !== undefined ? force : !splitOpen;
   $('split-pane').classList.toggle('hidden', !splitOpen);
   $('btn-split').classList.toggle('active', splitOpen);
+  $('btn-split').setAttribute('aria-pressed', String(splitOpen));
+  $('split-status-controls').classList.toggle('hidden', !splitOpen);
+  updateSplitControls();
   syncSplitPane();
 }
 
+let splitTimer = 0, splitDeadline = 0, composing = false;
+function clearSplitTimers() {
+  window.clearTimeout(splitTimer);
+  window.clearTimeout(splitDeadline);
+  splitTimer = splitDeadline = 0;
+}
+function resetSplit() {
+  clearSplitTimers();
+  composing = false;
+  splitScroll.stop();
+  serialized = serializedDoc = undefined;
+}
+function updateSplitControls() {
+  const enabled = settings.splitSyncScroll !== false;
+  const button = $('btn-split-sync');
+  button.classList.toggle('active', enabled);
+  button.setAttribute('aria-pressed', String(enabled));
+  button.title = enabled ? '关闭同步滚动' : '开启同步滚动';
+}
+function splitInput(side: 0 | 1) {
+  if (side === 0) original = undefined;
+  if (!splitOpen) serialized = serializedDoc = undefined;
+  if (!splitOpen) return;
+  splitScroll.editing(side);
+  const markdown = getCurrentMarkdown();
+  const tab = getActiveTab();
+  if (tab) tab.content = markdown;
+  if (!side && !sourceMode) {
+    const right = $<HTMLTextAreaElement>('split-source');
+    if (right.value !== markdown) right.value = markdown;
+  }
+  if (composing) return;
+  window.clearTimeout(splitTimer);
+  splitTimer = window.setTimeout(syncSplitPane, 80);
+  if (!splitDeadline) splitDeadline = window.setTimeout(syncSplitPane, 320);
+}
 function syncSplitPane(): void {
+  clearSplitTimers();
   if (!splitOpen) return;
   const md = getCurrentMarkdown();
-  const mode = $<HTMLSelectElement>('split-mode').value;
+  let anchors: PreviewAnchor[] = [];
+  const showPreview = sourceMode;
   const src = $<HTMLTextAreaElement>('split-source');
   const prev = $('split-preview');
-  if (mode === 'source') {
-    src.classList.remove('hidden');
-    prev.classList.add('hidden');
+  src.classList.toggle('hidden', showPreview);
+  prev.classList.toggle('hidden', !showPreview);
+  if (!showPreview) {
     if (src.value !== md) src.value = md;
   } else {
-    src.classList.add('hidden');
-    prev.classList.remove('hidden');
-    prev.innerHTML = markdownToCleanHtml(md, { renderMath: true });
+    const rendered = renderSplitPreview(md);
+    prev.replaceChildren(rendered.fragment);
+    anchors = rendered.anchors;
   }
+  if (settings.splitSyncScroll === false) return;
+  const lines = sourceMode ? [] : original?.doc === blueEd.editor.state.doc
+    ? matchSourceBlocks(md, blueEd.editor.getJSON()) : richSnapshot().blockLines;
+  splitScroll.attach($(sourceMode ? 'source-editor' : 'wysiwyg-scroll'), showPreview ? prev : src,
+    () => sourceMode ? [] : blueEd.blockAnchors(lines), anchors);
 }
 
 // ---------- 字数与大纲 ----------
@@ -1125,12 +1209,14 @@ function refreshWordsAndOutline(): void {
   }
 }
 
+function sourceHeadings() {
+  return Array.from(getCurrentMarkdown().matchAll(/^ {0,3}(#{1,6})[ \t]+(.+)$/gm), (m) => ({ level: m[1].length, text: m[2], pos: m.index! }));
+}
+
 function renderOutline(): void {
   const ul = $('outline-list');
   ul.innerHTML = '';
-  const heads = sourceMode
-    ? Array.from(getCurrentMarkdown().matchAll(/^ {0,3}(#{1,6})[ \t]+(.+)$/gm), (m) => ({ level: m[1].length, text: m[2], pos: m.index! }))
-    : blueEd.getHeadings();
+  const heads = sourceMode ? sourceHeadings() : blueEd.getHeadings();
   if (!heads.length) {
     ul.innerHTML = '<li class="empty-tip">当前文档暂无标题</li>';
     return;
@@ -1233,7 +1319,6 @@ function bindEvents(): void {
   $('btn-new-tab').addEventListener('click', () => createTab({ title: '未命名.md', content: '' }));
   $('btn-cmd').addEventListener('click', () => openCmdPalette());
   $('btn-split').addEventListener('click', () => toggleSplitPane());
-  $('btn-close-split').addEventListener('click', () => toggleSplitPane(false));
   $('btn-source').addEventListener('click', toggleSourceMode);
   $('btn-publish').addEventListener('click', () => openPublishDialog('wechat'));
   $('btn-settings').addEventListener('click', () => void openSettingsDialog());
@@ -1249,7 +1334,7 @@ function bindEvents(): void {
     );
   });
 
-  function onSourceInput(): void {
+  function onSourceInput(right = false): void {
     const tab = getActiveTab();
     if (!tab) return;
     tab.dirty = true;
@@ -1257,9 +1342,20 @@ function bindEvents(): void {
     renderTabBar();
     scheduleMetaRefresh();
     scheduleDraftSave(tab);
-    if (sourceMode) syncSplitPane();
+    splitInput(right ? 1 : 0);
   }
-  $<HTMLTextAreaElement>('source-editor').addEventListener('input', onSourceInput);
+  $<HTMLTextAreaElement>('source-editor').addEventListener('input', () => onSourceInput());
+  for (const id of ['source-editor', 'wysiwyg-scroll', 'split-source']) {
+    $(id).addEventListener('compositionstart', () => {
+      composing = true;
+      clearSplitTimers();
+    });
+    $(id).addEventListener('compositionend', () => {
+      if (!composing) return;
+      composing = false;
+      splitInput(id === 'split-source' ? 1 : 0);
+    });
+  }
 
   // 专注模式打字退隐：编辑器按键即触发淡出，移动鼠标超过阈值或移入顶底栏复原
   $('editor-mount').addEventListener('keydown', (e) => {
@@ -1286,12 +1382,19 @@ function bindEvents(): void {
     }
   });
 
-  $<HTMLSelectElement>('split-mode').addEventListener('change', syncSplitPane);
+  $('btn-split-sync').addEventListener('click', () => {
+    settings.splitSyncScroll = settings.splitSyncScroll === false;
+    updateSplitControls();
+    void bridge.settingsSet({ splitSyncScroll: settings.splitSyncScroll });
+    resetSplit();
+    if (settings.splitSyncScroll || sourceMode) syncSplitPane();
+  });
   $<HTMLTextAreaElement>('split-source').addEventListener('input', (e) => {
+    if (!splitOpen || sourceMode) return;
     const val = (e.target as HTMLTextAreaElement).value;
-    if (sourceMode) $<HTMLTextAreaElement>('source-editor').value = val;
-    else blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
-    onSourceInput();
+    blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
+    original = { doc: blueEd.editor.state.doc, markdown: val };
+    onSourceInput(true);
   });
 
   // 状态栏按钮
@@ -1501,6 +1604,7 @@ async function bootstrap(): Promise<void> {
   }
 
   settings = await bridge.settingsGet();
+  updateSplitControls();
   isSessionOwner = await bridge.sessionIsOwner().catch(() => false);
   const startupFiles = await bridge.consumeStartupFiles();
   await bootstrapAppearance();

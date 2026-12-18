@@ -1,0 +1,88 @@
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest';
+import { editorJsonToMarkdown, markdownToCleanHtml, markdownToEditorHtml, matchSourceBlocks, renderSplitPreview, serializeWithLines } from '../../services/markdown';
+import { interpolate, locateScroll, scrollMap, ScrollIntent } from '../splitScroll';
+
+const paragraph = (text: string, type = 'paragraph') => ({ type, content: text ? [{ type: 'text', text }] : [] });
+
+describe('分屏原文坐标', () => {
+  it('还原多行公式、连续折叠块、代码、空锚点和表格，导出不变', () => {
+    const md = ['# 开头', '', '$$', 'x', '+y', '$$', '', '<details>甲</details>', '<details>乙</details>', '', '```js', '1', '2', '```', '', '<a id="empty"></a>', '', '下文 $a$', '', '|a|b|', '|---|---|', '|1|2|', '', '---', '', '> 引用', '', '- 列表', '', '    ', '# 结尾'].join('\r\n');
+    const before = markdownToCleanHtml(md, { renderMath: true });
+    const editor = markdownToEditorHtml(md);
+    const { fragment, anchors } = renderSplitPreview(md);
+    expect(anchors.map(a => [a.element.tagName, a.line])).toEqual([
+      ['H1', 0], ['DIV', 2], ['DETAILS', 7], ['DETAILS', 8], ['PRE', 10], ['P', 17], ['DIV', 19], ['HR', 23], ['BLOCKQUOTE', 25], ['UL', 27], ['H1', 30],
+    ]);
+    expect(anchors[6].element.className).toBe('table-scroll');
+    const box = document.createElement('div');
+    box.append(fragment);
+    expect(box.innerHTML).not.toMatch(/blue-line:|data-source-line|split_marker/);
+    expect(box.innerHTML).toBe(before);
+    expect(markdownToCleanHtml(md, { renderMath: true })).toBe(before);
+    expect(markdownToEditorHtml(md)).toBe(editor);
+  });
+  it('清洗后无可见元素的块不抢占下一段', () => {
+    const { anchors } = renderSplitPreview('    code\n\n<script>void 0</script>\n\n正文');
+    expect(anchors.map(a => [a.line, a.element.tagName])).toEqual([[0, 'PRE'], [4, 'P']]);
+  });
+  it('序列化时计算空段、分隔行和图片占用的行数', () => {
+    const doc = { content: [paragraph('甲'), paragraph('标题', 'heading'), paragraph('a\nb', 'codeBlock'), paragraph(''), { type: 'image', attrs: { src: 'a' } }, paragraph('乙')] };
+    const { markdown, blockLines } = serializeWithLines(doc);
+    expect(markdown).toBe(editorJsonToMarkdown(doc));
+    expect(blockLines.map(b => [b.index, b.line])).toEqual([[0, 0], [1, 2], [2, 4], [4, 11], [5, 13]]);
+  });
+  it('跳过重复标题和图片拆段，在下一段恢复匹配', () => {
+    const title = paragraph('标题', 'heading');
+    const doc = { content: [title, paragraph('甲'), { type: 'image' }, paragraph('乙'), title, paragraph(''), paragraph('后 文')] };
+    expect(matchSourceBlocks('# 标题\n\n甲![图](a)乙\n\n# 标题\n\n后文', doc)).toEqual([{ index: 6, line: 6 }]);
+  });
+});
+
+describe('命中行定位', () => {
+  const active = { top: 40, height: 600, scrollTop: 700, scrollHeight: 2500 };
+  const follower = { top: 76, height: 564, scrollTop: 0, scrollHeight: 3000 };
+  it('公式高度不同，直接按标题行对齐屏幕位置', () => {
+    const top = locateScroll({ line: 50, y: 1000 }, [[50, 1470.5]], active, follower);
+    expect(top).toBe(1206.5);
+    expect(follower.top + 1470.5 - top!).toBe(active.top + 1000 - active.scrollTop);
+  });
+  it('用相邻行插值，按实际命中位置而非固定参考线对齐', () => {
+    expect(locateScroll({ line: 42, y: 960 }, [[40, 1100], [48, 1500]], active, follower)).toBe(976);
+  });
+  it('上下分屏按视口比例对齐，首尾不越界', () => {
+    const stacked = { ...follower, top: 660, height: 400 };
+    const hit = { line: 0, y: 1000 };
+    expect(locateScroll(hit, [[0, 900]], active, stacked)).toBe(700);
+    expect(locateScroll(hit, [[0, 20]], active, stacked)).toBe(0);
+    expect(locateScroll(hit, [[0, 2990]], active, stacked)).toBe(2600);
+  });
+});
+
+describe('双向滚动', () => {
+  it('只保留严格递增点，长段内连续插值并在下一段恢复对齐', () => {
+    const map = scrollMap([[0, 4], [10, 10], [10, 20], [15, 9], [20, 90], [101, 95]], 100, 100);
+    expect(map).toEqual([[0, 0], [10, 10], [20, 90], [100, 100]]);
+    expect(interpolate(map, 0, 15)).toBe(50);
+    expect(interpolate(map, 1, 50)).toBe(15);
+    expect(interpolate(map, 0, 20)).toBe(90);
+    expect(interpolate(map, 1, 100)).toBe(100);
+    expect(interpolate(map, 0, 0)).toBe(0);
+  });
+  it('缺锚点按比例，单侧不可滚时不写入', () => {
+    expect(interpolate(scrollMap([], 40, 200), 1, 50)).toBe(10);
+    expect(interpolate(scrollMap([], 0, 200), 0, 0)).toBeNull();
+    expect(interpolate(scrollMap([], 20, -1), 1, 0)).toBeNull();
+  });
+  it('取整误差不回弹，主动换手立刻取消旧定位', () => {
+    const cancel = vi.fn();
+    const intent = new ScrollIntent(cancel);
+    intent.expected = 41.5;
+    expect(intent.accepts(1, 42)).toBe(false);
+    expect(intent.expected).toBeNull();
+    intent.take(1);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(intent.accepts(0, 3)).toBe(false);
+    expect(intent.accepts(1, 42)).toBe(true);
+  });
+});

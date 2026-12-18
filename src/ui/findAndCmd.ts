@@ -1,6 +1,7 @@
 // 页内查找替换条 + Ctrl+K 万能命令面板（含皮肤预览与取消恢复）
 
 import type { Editor } from '@tiptap/core';
+import { sourceMirror } from './sourceMirror';
 import type { AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
@@ -110,8 +111,10 @@ export function selectSourceRange(from: number, to: number): void {
   const input = $('find-input');
   if (document.activeElement !== input) src.focus({ preventScroll: true });
   src.setSelectionRange(from, to);
-  const height = parseFloat(getComputedStyle(src).lineHeight) || 20;
-  src.scrollTop = Math.max(0, (src.value.slice(0, from).split('\n').length - 1) * height - src.clientHeight / 2);
+  const y = sourceMirror(src).offset(from);
+  const line = src.value.slice(0, from).split('\n').length - 1;
+  src.scrollTop = Math.max(0, y - src.clientHeight / 2);
+  src.dispatchEvent(new CustomEvent('split-locate', { detail: { line, y } }));
 }
 
 function showFindMatch(range: { from: number; to: number } | null): void {
