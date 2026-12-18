@@ -3349,6 +3349,10 @@ dialog::backdrop {
   color: var(--ui-text);
 }
 
+#upd-latest {
+  color: var(--ui-accent);
+}
+
 .upd-ver-arrow {
   color: var(--ui-muted);
   font-size: 14px;
@@ -3385,7 +3389,7 @@ dialog::backdrop {
 
 .upd-notes-card {
   margin-top: 14px;
-  padding: 12px 14px;
+  padding: 14px 16px;
   background: var(--ui-panel);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
@@ -3438,6 +3442,10 @@ dialog::backdrop {
   padding-left: 20px;
 }
 
+.upd-notes li + li {
+  margin-top: 4px;
+}
+
 .upd-notes code {
   font-family: var(--font-mono);
   background: var(--ui-code-bg);
@@ -3458,21 +3466,81 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
 }
 
+.upd-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ui-border);
+}
+
 .upd-auto-row {
   display: flex;
   align-items: center;
   gap: 7px;
-  margin-top: 18px;
-  padding-top: 12px;
-  border-top: 1px solid var(--ui-border);
+  min-height: 26px;
   font-size: 12.5px;
   color: var(--ui-text2);
   cursor: pointer;
 }
 
+.upd-meta-links {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.upd-link-btn {
+  padding: 0 7px;
+  min-height: 26px;
+  border: 0;
+  border-radius: var(--ui-radius-sm);
+  background: none;
+  color: var(--ui-muted);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms, color 140ms;
+}
+
+.upd-link-btn:hover:not(:disabled) {
+  background: var(--ui-hover);
+  color: var(--ui-accent);
+}
+
+.upd-link-btn:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+
+.upd-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .upd-foot {
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+#upd-skip {
+  margin-right: auto;
+  min-width: 0;
+  min-height: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.upd-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 
 /* ---------- 使用说明速查弹窗 ---------- */

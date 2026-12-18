@@ -475,16 +475,22 @@
           <div class="prog-track"><div class="prog-fill" id="upd-prog-fill"></div></div>
           <div class="upd-prog-meta"><span id="upd-prog-text">准备中…</span><span id="upd-prog-pct">0%</span></div>
         </div>
-        <label class="upd-auto-row" for="upd-auto-check"><input id="upd-auto-check" type="checkbox" checked> 启动时自动检查更新</label>
+        <div class="upd-meta-row">
+          <label class="upd-auto-row" for="upd-auto-check"><input id="upd-auto-check" type="checkbox" checked> 启动时自动检查更新</label>
+          <div class="upd-meta-links">
+            <button id="upd-manual" type="button" class="upd-link-btn hidden">手动下载</button>
+            <button id="upd-site" type="button" class="upd-link-btn hidden" title="前往 GitHub 发布页查看完整版本说明">发布页</button>
+            <button id="upd-star" type="button" class="upd-link-btn" title="到 GitHub 为项目点个 Star">点个 Star</button>
+          </div>
+        </div>
       </div>
       <div class="modal-foot upd-foot">
-        <button id="upd-skip" type="button" class="secondary-btn hidden">跳过此版本</button>
-        <button id="upd-later" type="button" class="secondary-btn" data-close-dialog="update-dialog">稍后</button>
-        <button id="upd-site" type="button" class="secondary-btn hidden">前往 GitHub 发布页</button>
-        <button id="upd-star" type="button" class="mini-btn">支持项目（Star）</button>
-        <button id="upd-manual" type="button" class="secondary-btn hidden">改用手动更新</button>
-        <button id="upd-recheck" type="button" class="secondary-btn hidden">重新检查</button>
-        <button id="upd-primary" type="button" class="primary-btn hidden">立即更新</button>
+        <button id="upd-skip" type="button" class="upd-link-btn hidden">跳过此版本</button>
+        <div class="upd-foot-actions">
+          <button id="upd-later" type="button" class="secondary-btn" data-close-dialog="update-dialog">稍后</button>
+          <button id="upd-recheck" type="button" class="secondary-btn hidden">重新检查</button>
+          <button id="upd-primary" type="button" class="primary-btn hidden">立即更新</button>
+        </div>
       </div>
     </div>
   </dialog>

@@ -150,7 +150,6 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
       primary.onclick = () => void runAutoUpdate();
       show('upd-primary', true);
       show('upd-manual', true);
-      manual.textContent = '改用手动下载更新';
       manual.onclick = () => {
         if (updBusy) return;
         // 强制只走方案 2；切换开始后不再接收自动通道的补充说明。
@@ -164,7 +163,7 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
     } else {
       show('upd-primary', Boolean(info.downloadUrl));
       if (info.downloadUrl) {
-        primary.textContent = `应用内下载并运行安装包${info.assetSize ? ` (${formatAssetSize(info.assetSize)})` : ''}`;
+        primary.textContent = `下载并安装${info.assetSize ? ` (${formatAssetSize(info.assetSize)})` : ''}`;
         primary.onclick = () => void runManualDownload(info);
       }
       show('upd-manual', false);
