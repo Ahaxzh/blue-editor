@@ -1,12 +1,21 @@
 // 外部文件变更：监听引用计数、冲突决策、横幅刷新与红绿对比
 
-import { bridge, type ExternalFileChangeEvent } from '../services/bridge';
+import { bridge, type ExternalFileChangeEvent, type ReadFileResp } from '../services/bridge';
 import { $ } from './dom';
 import { renderDiffHtml } from './historyDialog';
 import { normPath } from './paths';
 import type { DocTab } from './types';
 
-type SyncTab = DocTab & { editRevision?: number };
+export type SyncTab = DocTab & {
+  editRevision?: number;
+  externalEventSeq?: number;
+  externalBlocked?: boolean;
+  diskFingerprint?: string | null;
+  encoding?: string;
+  savedContent?: string;
+  saveQueue?: Promise<boolean>;
+  pendingFinalSnapshot?: { path: string; content: string; fingerprint: string } | null;
+};
 
 export interface ExternalSyncDeps {
   getTabs: () => SyncTab[];
@@ -95,7 +104,16 @@ export function refreshExternalBanner(): void {
 }
 
 /** 用磁盘内容静默替换标签内容；激活标签保留当前滚动位置 */
-function applyDiskContent(tab: SyncTab, content: string, eol: 'LF' | 'CRLF', toast: boolean): void {
+function updateBaseline(tab: SyncTab, file: ReadFileResp) {
+  tab.savedContent = file.content;
+  tab.diskFingerprint = file.fingerprint ?? null;
+  tab.encoding = file.encoding;
+  tab.eol = file.eol;
+  tab.externalBlocked = false;
+}
+
+function applyDiskContent(tab: SyncTab, file: ReadFileResp, toast: boolean): void {
+  const { content } = file;
   const isActive = tab.id === d().getActiveTabId();
   const sourceMode = d().isSourceMode();
   const srcEl = $<HTMLTextAreaElement>('source-editor');
@@ -103,7 +121,7 @@ function applyDiskContent(tab: SyncTab, content: string, eol: 'LF' | 'CRLF', toa
 
   tab.content = content;
   tab.editRevision = (tab.editRevision ?? 0) + 1;
-  tab.eol = eol;
+  updateBaseline(tab, file);
   tab.dirty = false;
   tab.externalChange = null;
   tab.missingOnDisk = false;
@@ -155,6 +173,7 @@ async function reload(tab: SyncTab, manual: boolean): Promise<void> {
     const res = await bridge.readTextFile(path);
     if (!unchanged()) return;
     if (res.content === before && !manual) {
+      updateBaseline(tab, res);
       tab.externalChange = null;
       tab.missingOnDisk = false;
       if (active) refreshExternalBanner();
@@ -163,11 +182,11 @@ async function reload(tab: SyncTab, manual: boolean): Promise<void> {
     }
     if (res.content !== before) {
       failure = '备份当前稿失败，已停止加载磁盘版本，正文未改动';
-      await bridge.historySnap(path, before);
+      await bridge.historySnap(path, before, 'backup');
       if (!unchanged()) return;
     }
     failure = '加载磁盘版本失败';
-    applyDiskContent(tab, res.content, res.eol, !manual && active);
+    applyDiskContent(tab, res, !manual && active);
     if (manual) d().showToast('已加载磁盘最新版本');
   } catch (err) {
     if (valid()) d().showToast(`「${tab.title}」${failure}：${err}`);
@@ -182,6 +201,8 @@ export async function handleExternalFileChange(ev: ExternalFileChangeEvent): Pro
 
   for (const tab of matched) {
     invalidateExternalReload(tab);
+    tab.externalEventSeq = (tab.externalEventSeq ?? 0) + 1;
+    tab.externalBlocked = true;
     const action = decideExternalChangeAction(tab, ev.kind);
     if (action === 'mark-removed') {
       // 文件已不在磁盘：只提示，绝不把用户没改过的文档标成 dirty
@@ -195,16 +216,17 @@ export async function handleExternalFileChange(ev: ExternalFileChangeEvent): Pro
     tab.missingOnDisk = false;
     tab.externalChange = 'modified';
     if (tab.id === d().getActiveTabId()) refreshExternalBanner();
-    if (action === 'reload') await reload(tab, false);
+    if (action === 'reload' && !tab.saveQueue) await reload(tab, false);
   }
 }
 
 export async function loadDiskVersion(): Promise<void> {
   const tab = d().getActiveTab();
+  if (tab?.saveQueue) return d().showToast('正在保存，请稍后再加载');
   if (tab?.path) await reload(tab, true);
 }
 
-async function showExternalConflictDiff(): Promise<void> {
+export async function showExternalConflictDiff(): Promise<void> {
   const tab = d().getActiveTab();
   if (!tab?.path) return;
   const valid = startRequest(tab);
@@ -236,7 +258,8 @@ export function bindExternalChangeBanner(): void {
   $('ext-btn-ignore').addEventListener('click', () => {
     const tab = d().getActiveTab();
     if (!tab) return;
-    // 只收起横幅；文件仍不在磁盘，关闭前仍需重新保存
+    // 收起横幅不代表用户允许覆盖外部改动。
+    tab.externalBlocked = true;
     invalidateExternalReload(tab);
     tab.externalChange = null;
     refreshExternalBanner();

@@ -93,6 +93,10 @@ export function createSessionSaver(save: (session: LastSession) => Promise<boole
 
 export type ReadResult<T> = { status: 'ok'; value: T } | { status: 'not_found' | 'timeout_or_error' };
 
+export function isMissingFileError(err: unknown): boolean {
+  return /^(?:Error: )?\[MISSING\]|\bENOENT\b|\bnot_found\b|no such file|\(os error [23]\)/i.test(String(err));
+}
+
 export async function readWithTimeout<T>(read: () => Promise<T>): Promise<ReadResult<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -101,8 +105,7 @@ export async function readWithTimeout<T>(read: () => Promise<T>): Promise<ReadRe
     });
     return { status: 'ok', value: await Promise.race([read(), timeout]) };
   } catch (err) {
-    const missing = /\bENOENT\b|\bnot_found\b|no such file or directory|\(os error [23]\)/i.test(String(err));
-    return { status: missing ? 'not_found' : 'timeout_or_error' };
+    return { status: isMissingFileError(err) ? 'not_found' : 'timeout_or_error' };
   } finally {
     clearTimeout(timer);
   }

@@ -131,7 +131,7 @@ describe('加载磁盘稿', () => {
     const { tab, apply, snap, showToast, change } = setup(manual);
     snap.mockRejectedValue('磁盘空间不足');
     await (manual ? loadDiskVersion() : change());
-    expect(snap).toHaveBeenCalledWith(tab.path, '原文');
+    expect(snap).toHaveBeenCalledWith(tab.path, '原文', 'backup');
     expect(showToast).toHaveBeenCalledWith(expect.stringContaining('备份当前稿失败'));
     expect(apply).not.toHaveBeenCalled();
     expect(tab.content).toBe('原文');

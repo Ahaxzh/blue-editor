@@ -179,7 +179,7 @@
     <footer id="statusbar">
       <div class="status-left">
         <span id="stat-words">0 字</span>
-        <span class="sep" aria-hidden="true">·</span>
+        <span id="stat-read-sep" class="sep" aria-hidden="true">·</span>
         <span id="stat-read"></span>
         <span id="split-status-controls" class="split-status-controls hidden">
           <button id="btn-split-sync" class="status-btn" type="button" aria-label="同步滚动" aria-pressed="true" title="关闭同步滚动">
@@ -190,7 +190,7 @@
         <span id="stat-perf" class="hidden" title="文档加载与渲染耗时">就绪</span>
       </div>
       <div class="status-right">
-        <button id="btn-history" type="button" class="status-btn" title="版本时光机：每次保存自动留档，红绿 Diff 对比并可一键恢复">
+        <button id="btn-history" type="button" class="status-btn" title="版本时光机：写作时定期留档，手动保存和关闭时保留最新版本，可对比和恢复">
           <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
           <span>时光机</span>
         </button>
@@ -734,6 +734,10 @@
             </span>
           </label>
           <label class="set-toggle">
+            <input id="set-show-reading-time" type="checkbox" checked>
+            <span><strong>在底栏显示预计阅读时间</strong></span>
+          </label>
+          <label class="set-toggle">
             <input id="set-focus-mode" type="checkbox">
             <span>
               <strong>专注模式</strong>
@@ -755,12 +759,29 @@
             </span>
           </label>
           <label class="set-toggle">
+            <input id="set-auto-save" type="checkbox" checked>
+            <span><strong>自动保存</strong><small id="set-auto-save-hint">停笔 2 秒后自动保存，未命名文档只保留草稿</small></span>
+          </label>
+          <label class="set-toggle">
             <input id="set-restore-session" type="checkbox">
             <span>
               <strong>启动时恢复上次会话</strong>
               <small>记住关闭前打开的文件夹与文档标签，下次启动自动回到上次位置</small>
             </span>
           </label>
+          <div class="set-group">
+            <h2 id="asset-dir-heading">图片保存目录</h2>
+            <div class="lh-presets" role="group" aria-labelledby="asset-dir-heading">
+              <button type="button" data-asset-mode="per-doc" aria-pressed="true">按文档分开</button>
+              <button type="button" data-asset-mode="shared" aria-pressed="false">同目录共用</button>
+            </div>
+            <div id="set-asset-shared" class="hidden">
+              <label for="set-asset-name">共用文件夹名</label>
+              <input id="set-asset-name" type="text" value="assets" placeholder="assets" aria-describedby="set-asset-error asset-hint">
+              <p id="set-asset-error" class="input-error" role="alert"></p>
+            </div>
+            <small id="asset-hint">仅对新插入的图片生效，不影响已有图片链接。</small>
+          </div>
         </section>
 
         <section id="set-pane-about" class="set-pane hidden">
@@ -859,6 +880,7 @@
       </div>
       <div class="modal-foot">
         <button id="confirm-btn-cancel" type="button" class="secondary-btn" autofocus>取消</button>
+        <button id="confirm-btn-compare" type="button" class="secondary-btn hidden">查看对比</button>
         <button id="confirm-btn-secondary" type="button" class="secondary-btn hidden">不保存</button>
         <button id="confirm-btn-primary" type="button" class="primary-btn">确定</button>
       </div>

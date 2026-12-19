@@ -2,7 +2,7 @@
 
 import type { Editor } from '@tiptap/core';
 import { sourceMirror } from './sourceMirror';
-import type { AppSettings } from '../services/bridge';
+import { wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
 import { hitIndexForLine, matchesTerm } from './tabSafety';
@@ -11,7 +11,7 @@ import { closeTreeContextMenu, getWorkspaceFilesFlat } from './fileTree';
 import { openHelpDialog } from './helpDialog';
 import { openHistoryDialog } from './historyDialog';
 import { handleExportDocx, handleExportHtml, handleExportPdf, openPublishDialog } from './publishDialog';
-import { openSettingsDialog } from './settingsDialog';
+import { openSettingsDialog, setAutoSave, setReadingTime } from './settingsDialog';
 import {
   activateCustomTheme,
   applyShowPublishButton,
@@ -271,6 +271,8 @@ function collectCommands(): CmdEntry[] {
         d().showToast(show ? '已显示顶栏「发布 / 导出」按钮' : '已隐藏顶栏「发布 / 导出」按钮');
       },
     },
+    { title: '在底栏显示预计阅读时间', sub: settings.showReadingTime === false ? '点击显示' : '点击隐藏', run: () => setReadingTime(settings.showReadingTime === false) },
+    { title: '自动保存', sub: wasSettingsLoadFailed() ? '设置读取失败，本次暂停' : settings.autoSave === false ? '点击开启' : '点击关闭', run: () => setAutoSave(settings.autoSave === false) },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
     { title: '中文排版一键修正', sub: '自动加空格/全角标点，支持 Ctrl+Z 撤回', kbd: 'Ctrl+Shift+T', run: () => d().runCnTypography() },
     { title: '搜索整个文件夹', sub: '在当前文件夹中查找文字', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); } },

@@ -3,7 +3,8 @@
 import MarkdownIt from 'markdown-it';
 import katex from 'katex';
 import type { JSONContent } from '@tiptap/core';
-import { sanitizeSafeHtml } from './htmlSanitizer';
+import { isAllowedImage, sanitizeSafeHtml } from './htmlSanitizer';
+export { isAllowedImage };
 
 const mdHtmlParser = new MarkdownIt({
   html: true,
@@ -58,6 +59,20 @@ mdHtmlParser.renderer.rules.html_inline = (tokens, idx) => {
   const raw = tokens[idx].content || '';
   if (/^<br\s*\/?>$/i.test(raw.trim())) return '<br>';
   return mdHtmlParser.utils.escapeHtml(raw);
+};
+
+// markdown-it 默认把转义符号当作特殊文本，生成图片描述时会漏掉方括号。
+const renderImage = mdHtmlParser.renderer.rules.image!;
+mdHtmlParser.renderer.rules.image = (tokens, i, options, env, renderer) => {
+  for (const child of tokens[i].children ?? []) {
+    if (child.type === 'text_special') child.type = 'text';
+  }
+  // markdown-it 会把 Windows 盘符后的反斜线编码为 %5C。
+  const src = tokens[i].attrGet('src') ?? '';
+  const path = /^[a-z]:%5c/i.test(src) ? src.replace(/%5c/gi, '/') : src;
+  if (!isAllowedImage(path)) return mdHtmlParser.utils.escapeHtml(tokens[i].content);
+  if (path !== src) tokens[i].attrSet('src', path);
+  return renderImage(tokens, i, options, env, renderer);
 };
 
 mdHtmlParser.renderer.rules.split_marker = (tokens, i) => `<!--${tokens[i].content}-->`;
@@ -220,6 +235,11 @@ export function markdownToEditorHtml(markdown: string): string {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
 
+  // 图片是块节点；单图外再套段落会在每次重载时多出一个空段。
+  tpl.content.querySelectorAll('p > img:only-child').forEach(img => {
+    if (img.parentElement?.childNodes.length === 1) img.parentElement.replaceWith(img);
+  });
+
   // 升级任务列表 - [ ] / - [x]
   tpl.content.querySelectorAll('ul').forEach((ul) => {
     const items = [...ul.children].filter((c) => c.tagName === 'LI');
@@ -265,19 +285,18 @@ export function markdownToEditorHtml(markdown: string): string {
 
 // ---------- ProseMirror JSON → 标准 Markdown ----------
 
+function imageMarkdown(n: JSONContent): string {
+  const alt = String(n.attrs?.alt || '').replace(/[\\[\]]/g, '\\$&');
+  return `![${alt}](${n.attrs?.src || ''})`;
+}
+
 function serializeInline(nodes?: JSONContent[]): string {
   if (!nodes || !nodes.length) return '';
   return nodes
     .map((n) => {
       if (n.type === 'hardBreak') return '  \n';
       if (n.type === 'mathInline') return `$${n.attrs?.latex || ''}$`;
-      if (n.type === 'image') {
-        const src = n.attrs?.src || '';
-        const alt = n.attrs?.alt || '';
-        const width = n.attrs?.width;
-        if (width) return `![${alt}](${src})`;
-        return `![${alt}](${src})`;
-      }
+      if (n.type === 'image') return imageMarkdown(n);
       if (n.type !== 'text') return serializeInline(n.content);
 
       let text = n.text || '';
@@ -365,9 +384,7 @@ function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockL
         break;
       }
       case 'image': {
-        const alt = n.attrs?.alt || '';
-        const src = n.attrs?.src || '';
-        parts.push(`![${alt}](${src})`);
+        parts.push(imageMarkdown(n));
         break;
       }
       case 'blockquote': {
@@ -551,9 +568,14 @@ export function markdownToCleanHtml(
   return cleanTemplate(markdown, opts).innerHTML;
 }
 
-export function renderSplitPreview(markdown: string) {
+export function renderSplitPreview(markdown: string, resolveImgSrc?: (src: string) => string) {
   const anchors: PreviewAnchor[] = [];
   const fragment = cleanTemplate(markdown, { renderMath: true }, anchors).content;
+  fragment.querySelectorAll('img[src]').forEach(img => {
+    const src = img.getAttribute('src')!;
+    if (!isAllowedImage(src)) img.remove();
+    else if (resolveImgSrc) img.setAttribute('src', resolveImgSrc(src));
+  });
   return { fragment, anchors: anchors.filter(a => fragment.contains(a.element)) };
 }
 

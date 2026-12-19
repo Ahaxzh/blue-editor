@@ -40,15 +40,22 @@ function isSafeHref(value: string): boolean {
   return !/^[a-z][a-z0-9+.-]*:/.test(compact);
 }
 
-function isSafeImgSrc(value: string): boolean {
-  const compact = compactUrl(value);
-  if (!compact) return false;
-  if (/^(javascript|vbscript|data:text\/html|data:image\/svg\+xml)/.test(compact)) return false;
-  if (compact.startsWith('data:')) {
-    return /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=]*$/.test(compact);
+// Markdown、粘贴 HTML、原始 HTML 预览和导出使用同一套图片地址规则。
+export function isAllowedImage(src: string): boolean {
+  if (!src || src.trim() !== src || /[\x00-\x1f\x7f-\x9f]/.test(src)) return false;
+  if (/^data:/i.test(src)) {
+    const data = /^data:image\/(?:png|jpeg|gif|webp);base64,([a-z0-9+/]+={0,2})$/i.exec(src)?.[1];
+    return !!data && (data.endsWith('=') ? data.length % 4 === 0 : data.length % 4 !== 1);
   }
-  if (compact.startsWith('http://') || compact.startsWith('https://')) return true;
-  return !/^[a-z][a-z0-9+.-]*:/.test(compact);
+  if (/^(?:https?|asset):\/\//i.test(src)) {
+    try {
+      const url = new URL(src);
+      return !!url.hostname || (url.protocol === 'asset:' && url.pathname.length > 1);
+    } catch { return false; }
+  }
+  // 本地地址只允许盘符带冒号，双斜线开头可能变成网络请求。
+  if (/^[a-z]:[\\/]/i.test(src)) return !src.slice(2).includes(':');
+  return !/^[\\/]{2}|^[?#]|:/.test(src);
 }
 
 function sanitizeAttributes(el: HTMLElement, tag: string, opts: SanitizeSafeHtmlOptions): void {
@@ -74,7 +81,7 @@ function sanitizeAttributes(el: HTMLElement, tag: string, opts: SanitizeSafeHtml
       continue;
     }
     if ((tag === 'img' || tag === 'source') && name === 'src') {
-      if (!isSafeImgSrc(value)) {
+      if (!isAllowedImage(value)) {
         el.removeAttribute(attr.name);
         continue;
       }

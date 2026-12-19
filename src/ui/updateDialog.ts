@@ -19,6 +19,7 @@ import {
 import { $ } from './dom';
 
 export interface UpdateDialogDeps {
+  withSavedDocuments: (install: () => Promise<void>) => Promise<void>;
   getSettings: () => AppSettings;
   /** main 负责同步内存中的 settings，模块负责持久化 */
   setSettings: (patch: Partial<AppSettings>) => void;
@@ -258,10 +259,13 @@ async function runAutoUpdate(): Promise<void> {
   updBusy = true;
   setUpdateDialogLocked(true);
   try {
-    await installAutoUpdate(pendingUpdate.autoUpdate, setUpdateProgress);
-    setUpdateProgress({ percent: 100, text: '安装完成，正在重启应用…' });
-    await new Promise((r) => setTimeout(r, 500));
-    await relaunchApp();
+    const update = pendingUpdate.autoUpdate;
+    await d().withSavedDocuments(async () => {
+      await installAutoUpdate(update, setUpdateProgress);
+      setUpdateProgress({ percent: 100, text: '安装完成，正在重启应用…' });
+      await new Promise((r) => setTimeout(r, 500));
+      await relaunchApp();
+    });
   } catch (err) {
     // 安装失败：保留弹窗并自动切到方案 2 手动兜底
     setUpdateProgress({ percent: 0, text: '自动更新安装失败' });
@@ -279,17 +283,20 @@ async function runManualDownload(info: UpdateInfo): Promise<void> {
   if (!info.downloadUrl || !info.assetName || updBusy) return;
   updBusy = true;
   setUpdateDialogLocked(true);
-  setUpdateProgress({ percent: 0, text: '正在准备下载…' });
-  const unlisten = await onManualDownloadProgress(setUpdateProgress);
   try {
-    const result = await bridge.downloadAndLaunchInstaller(info.downloadUrl, info.assetName);
-    setUpdateProgress({ percent: 100, text: '安装包已就绪，请按提示完成安装' });
-    d().showToast(`安装包已保存：${result.split('\n')[0].split(/[\\/]/).pop()}`);
+    await d().withSavedDocuments(async () => {
+      setUpdateProgress({ percent: 0, text: '正在准备下载…' });
+      const unlisten = await onManualDownloadProgress(setUpdateProgress);
+      try {
+        const result = await bridge.downloadAndLaunchInstaller(info.downloadUrl!, info.assetName!);
+        setUpdateProgress({ percent: 100, text: '安装包已就绪，请按提示完成安装' });
+        d().showToast(`安装包已保存：${result.split('\n')[0].split(/[\\/]/).pop()}`);
+      } finally { unlisten(); }
+    });
   } catch (err) {
     setUpdateProgress({ percent: 0, text: '下载失败' });
     d().showToast(`下载失败：${err}`);
   } finally {
-    unlisten();
     updBusy = false;
     setUpdateDialogLocked(false);
   }

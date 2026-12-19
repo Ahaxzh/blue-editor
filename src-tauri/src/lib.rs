@@ -36,10 +36,13 @@ pub fn run() {
             // macOS 原生菜单栏：让输入框的 Cmd+C/V/X/A/Z 与窗口操作走系统标准菜单
             #[cfg(target_os = "macos")]
             {
-                use tauri::menu::{MenuBuilder, PredefinedMenuItem, SubmenuBuilder};
+                use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 
                 let about =
                     PredefinedMenuItem::about(app, Some("关于 Blue Editor"), None)?;
+                let quit = MenuItemBuilder::with_id("app-quit", "退出 Blue Editor")
+                    .accelerator("CmdOrCtrl+Q")
+                    .build(app)?;
                 let app_menu = SubmenuBuilder::new(app, "Blue Editor")
                     .item(&about)
                     .separator()
@@ -49,7 +52,7 @@ pub fn run() {
                     .hide_others()
                     .show_all()
                     .separator()
-                    .quit()
+                    .item(&quit)
                     .build()?;
                 let edit_menu = SubmenuBuilder::new(app, "编辑")
                     .undo()
@@ -63,14 +66,23 @@ pub fn run() {
                 let window_menu = SubmenuBuilder::new(app, "窗口")
                     .minimize()
                     .maximize()
-                    .separator()
-                    .close_window()
                     .build()?;
                 let menu = MenuBuilder::new(app)
                     .items(&[&app_menu, &edit_menu, &window_menu])
                     .build()?;
                 // 仅 macOS 挂载，Windows 保持无传统菜单栏的极简界面
                 app.set_menu(menu)?;
+                app.on_menu_event(|app, event| {
+                    if event.id().as_ref() == "app-quit" {
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            if let Err(e) = main_win.close() {
+                                eprintln!("请求关闭主窗口失败: {e}");
+                            }
+                        } else {
+                            app.exit(0);
+                        }
+                    }
+                });
             }
 
             // 分平台初始化原生窗口框架，并在启动首帧按已保存皮肤刷色避免闪白或露系统强调色

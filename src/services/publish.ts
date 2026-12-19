@@ -25,7 +25,7 @@ import HeaderExtension from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { MathInline, MathBlock, Callout, RawHtmlBlock } from '../editor/extensions';
-import { markdownToCleanHtml, markdownToEditorHtml } from './markdown';
+import { isAllowedImage, markdownToCleanHtml, markdownToEditorHtml } from './markdown';
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 
@@ -522,16 +522,37 @@ export function renderQuoteCard(
 async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun | TextRun> {
   const src = String(n.attrs?.src || '');
   try {
+    if (!isAllowedImage(src)) throw new Error();
     const local = resolveLocalFilePath(src, path);
     let data: Uint8Array<ArrayBuffer>;
-    if (local) {
+    if (/^data:/i.test(src)) {
+      data = Uint8Array.from(atob(src.slice(src.indexOf(',') + 1)), c => c.charCodeAt(0));
+    } else if (local) {
       const { base64 } = await bridge.readImageBase64(local);
       data = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-    } else if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+    } else if (/^https?:\/\//i.test(src)) {
       const res = await fetch(src, { signal: AbortSignal.timeout(12000) });
       if (!res.ok) throw new Error();
       data = new Uint8Array(await res.arrayBuffer());
     } else throw new Error();
+    // Word 不能直接嵌入 WebP，按文件头识别，避免误信扩展名。
+    const header = new DataView(data.buffer);
+    if ((local || /^data:/i.test(src)) && header.getUint32(0) === 0x52494646 && header.getUint32(8) === 0x57454250) {
+      const img = new Image();
+      img.src = URL.createObjectURL(new Blob([data], { type: 'image/webp' }));
+      try {
+        await img.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error();
+        ctx.drawImage(img, 0, 0);
+        const png = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+        if (!png) throw new Error();
+        data = new Uint8Array(await png.arrayBuffer());
+      } finally { URL.revokeObjectURL(img.src); }
+    }
     const view = new DataView(data.buffer);
     const sig = view.getUint32(0);
     const type = sig === 0x89504e47 ? 'png' : sig >>> 8 === 0xffd8ff ? 'jpg'

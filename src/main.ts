@@ -11,6 +11,7 @@ import {
   isTauri,
   isWindows,
   resolveImageDisplaySrc,
+  wasSettingsLoadFailed, type SaveMode, type ReadFileResp,
   type AppSettings,
 } from './services/bridge';
 import {
@@ -33,6 +34,7 @@ import {
   refreshExternalBanner,
   releaseWatch,
   retainWatch,
+  showExternalConflictDiff, type SyncTab,
   type ExternalSyncDeps,
 } from './ui/externalSync';
 import {
@@ -43,7 +45,7 @@ import {
   hasWorkspaceDir,
   restoreWorkspaceDir,
   highlightCurrentInTree,
-  initFileTree,
+  initFileTree, invalidateAssetParent,
   refreshFileTree,
   setWorkspaceDir,
   startInlineTreeRename,
@@ -77,7 +79,7 @@ import {
   openPublishDialog,
 } from './ui/publishDialog';
 import {
-  bindSettingsDialogEvents,
+  applyShowReadingTime, bindSettingsDialogEvents,
   initSettingsDialog,
   openSettingsDialog,
   setCachedAppVersion,
@@ -110,7 +112,7 @@ import type { DocTab as BaseTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
 import {
-  chooseActiveTab, createSessionSaver, normalizeSession, readSessionFiles, readWithTimeout,
+  chooseActiveTab, createSessionSaver, isMissingFileError, normalizeSession, readSessionFiles, readWithTimeout,
   restoreSetting, shouldSaveAfterRestore, type ReadResult,
 } from './ui/session';
 
@@ -155,13 +157,26 @@ async function flushSessionSave(): Promise<void> {
   await sessionSaver.flush();
 }
 
-type DocTab = BaseTab & {
+type DocTab = SyncTab & {
   editRevision: number;
-  saveQueue?: Promise<boolean>;
+  savedContent: string;
+  savedDoc?: typeof blueEd.editor.state.doc;
+  editorLoadedSource?: string;
+  editorLoadedDoc?: typeof blueEd.editor.state.doc;
+  currentDoc?: typeof blueEd.editor.state.doc;
+  recoveredFromDraft?: boolean;
+  autoTimer?: number;
+  autoFailed?: boolean;
+  fileBusy?: boolean;
+  writing?: boolean;
   draftId?: string;
   draftQueue?: Promise<void>;
 };
 let tabs: DocTab[] = [];
+let isClosingWindow = false;
+let closingTab: DocTab | null = null;
+let fileChanges = 0;
+const draftWrites = new Set<Promise<void>>();
 let activeTabId = '';
 let sourceMode = false;
 let splitOpen = false;
@@ -186,18 +201,16 @@ const blueEd = createBlueEditor({
   tableBarEl: $('table-bar'),
   bubbleBarEl: $('bubble-bar'),
   getDocPath: () => getActiveTab()?.path || null,
+  getTabId: () => activeTabId,
+  canInsertImage: () => !isClosingWindow && !closingTab && !sourceMode,
+  getAssetOptions: () => ({ assetDirMode: settings.assetDirMode ?? 'per-doc', assetDirName: settings.assetDirName || 'assets' }),
+  onSharedAsset: invalidateAssetParent,
   isTypewriter: () => typewriterMode,
   isFocusMode: () => focusMode,
   onChange: () => {
     const tab = getActiveTab();
     if (!tab) return;
-    tab.editRevision++;
-    tab.dirty = true;
-    markTypingActivity();
-    renderTabBar();
-    scheduleMetaRefresh();
-    scheduleDraftSave(tab);
-    splitInput(0);
+    recordEdit(tab, false);
   },
   onSelectionChange: () => {},
   onOpenCard: (text) => openPublishDialog('card', text),
@@ -207,6 +220,23 @@ const blueEd = createBlueEditor({
 
 const splitScroll = createSplitScroll(['wysiwyg-scroll', 'source-editor', 'split-source', 'split-preview'].map(id => $(id)), blueEd.cancelScroll);
 let original: { doc: typeof blueEd.editor.state.doc; markdown: string } | undefined;
+
+function recordLoadedSource(markdown: string) {
+  const doc = blueEd.editor.state.doc;
+  original = { doc, markdown };
+  const tab = getActiveTab();
+  if (!tab) return;
+  tab.editorLoadedDoc = doc;
+  tab.editorLoadedSource = markdown;
+  if (markdown === tab.savedContent) tab.savedDoc = doc;
+}
+
+function loadRichText(markdown: string, scrollTop = 0) {
+  const ms = blueEd.setMarkdown(markdown, scrollTop);
+  recordLoadedSource(markdown);
+  return ms;
+}
+
 // 撤销整篇替换时，编辑器会重建根节点，但会复用原有的段落。
 const restoredSources = new WeakMap<typeof blueEd.editor.state.doc, NonNullable<typeof original>>();
 function rememberSource(markdown: string): void {
@@ -427,7 +457,7 @@ initHistoryDialog({
   getMarkdown: () => getCurrentMarkdown(),
   onRestored: (content, tabId, docPath) => {
     const tab = getActiveTab();
-    if (!tab || tab.id !== tabId || tab.path !== docPath) throw new Error('当前文档已切换');
+    if (isClosingWindow || !tab || tab.id !== tabId || tab.path !== docPath) throw new Error('当前文档已切换');
     const revision = tab.editRevision;
     resetSplit();
     if (sourceMode) {
@@ -440,18 +470,18 @@ initHistoryDialog({
     } else {
       rememberSource(getCurrentMarkdown());
       blueEd.replaceMarkdownUndoable(content);
-      original = { doc: blueEd.editor.state.doc, markdown: content };
+      recordLoadedSource(content);
       rememberSource(content);
       blueEd.editor.view.focus();
     }
     // 原生插入可能没有触发输入事件，避免漏记或重复计数。
     if (revision === tab.editRevision) tab.editRevision++;
     tab.content = content;
-    tab.dirty = true;
+    tab.autoFailed = false;
+    reconcileEdit(tab, true);
     renderTabBar();
     syncSplitPane();
     refreshWordsAndOutline();
-    scheduleDraftSave(tab);
     resetFindHits();
   },
   showToast,
@@ -459,6 +489,7 @@ initHistoryDialog({
 });
 
 initUpdateDialog({
+  withSavedDocuments: install => prepareExit(install),
   getSettings: () => settings,
   setSettings: (patch) => Object.assign(settings, patch),
   showToast,
@@ -497,13 +528,17 @@ initExternalSync({
   isSourceMode: () => sourceMode,
   setEditorMarkdown: (md, scrollTop) => {
     resetSplit();
-    const ms = blueEd.setMarkdown(md, scrollTop);
-    original = { doc: blueEd.editor.state.doc, markdown: md };
-    return ms;
+    return loadRichText(md, scrollTop);
   },
   onDiskApplied: tab => {
     const target = tabs.find(t => t === tab);
-    if (target) clearTabDraft(target);
+    if (target) {
+      target.currentDoc = target.savedDoc = getActiveTab() === target && !sourceMode ? blueEd.editor.state.doc : undefined;
+      target.recoveredFromDraft = false;
+      target.autoFailed = false;
+      stopAuto(target);
+      clearTabDraft(target);
+    }
     if (getActiveTab() === tab) {
       invalidateHistoryDialog();
       resetFindHits();
@@ -519,6 +554,7 @@ initExternalSync({
 } satisfies ExternalSyncDeps);
 
 initFileTree({
+  pauseFileChanges,
   onSessionChange,
   getTabs: () => tabs,
   getActiveTab,
@@ -569,6 +605,7 @@ initFindAndCmd({
 } satisfies FindCmdDeps);
 
 initSettingsDialog({
+  onAutoSaveChange: () => tabs.forEach(scheduleAuto),
   setImmersiveWing,
   onRestoreSessionChange,
   getSettings: () => settings,
@@ -616,13 +653,7 @@ function bindWindowControls(): void {
     await bridge.windowToggleMaximize();
     void refreshWindowMaximizeBtn();
   });
-  closeBtn?.addEventListener('click', async () => {
-    flushEditorFontSizeSave();
-    flushEditorLineHeightSave();
-    await flushSessionSave();
-    await bridge.flushSettings();
-    await bridge.windowClose();
-  });
+  closeBtn?.addEventListener('click', () => void bridge.windowClose());
 
   // Tauri 自带 drag.js 会在双击 data-tauri-drag-region 时调用 internal_toggle_maximize，
   // 这里只在未触发原生双击最大化时兜底，防止同一动作连续翻转两次
@@ -1036,6 +1067,8 @@ function getCurrentMarkdown(): string {
 }
 
 function syncActiveTabContent(): void {
+  const active = getActiveTab();
+  if (active) active.currentDoc = sourceMode ? undefined : blueEd.editor.state.doc;
   syncTabSnapshot(tabs, activeTabId, () => ({
     content: getCurrentMarkdown(),
     scrollTop: $(sourceMode ? 'source-editor' : 'wysiwyg-scroll').scrollTop,
@@ -1098,8 +1131,8 @@ function renderTabBar(): void {
   }
 }
 
-function activateTab(id: string, opts?: { skipSync?: boolean }): void {
-  if (activeTabId === id) return;
+function activateTab(id: string, opts?: { skipSync?: boolean; forExit?: boolean }): void {
+  if (activeTabId === id || (isClosingWindow && !opts?.forExit) || composing) return;
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
   invalidateHistoryDialog();
@@ -1109,6 +1142,7 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
   immersivePeek.closeQuickMenu();
   lastSource = null;
   if (!opts?.skipSync) syncActiveTabContent();
+  if (previous && !isClosingWindow) triggerAuto(previous);
   resetSplit();
   original = undefined;
   activeTabId = id;
@@ -1120,8 +1154,7 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
     srcEl.scrollTop = targetScroll;
     $('stat-perf').textContent = '源码模式';
   } else {
-    const ms = blueEd.setMarkdown(tab.content, targetScroll);
-    original = { doc: blueEd.editor.state.doc, markdown: tab.content };
+    const ms = loadRichText(tab.content, targetScroll);
     $('stat-perf').textContent = `渲染 ${ms} ms`;
   }
   renderTabBar();
@@ -1142,6 +1175,8 @@ function appendTab(opts: {
   path?: string | null;
   content?: string;
   dirty?: boolean;
+  fingerprint?: string;
+  encoding?: string;
   eol?: 'LF' | 'CRLF';
 }): DocTab {
   if (opts.path) {
@@ -1154,6 +1189,11 @@ function appendTab(opts: {
     path: opts.path || null,
     content: opts.content ?? '',
     dirty: Boolean(opts.dirty),
+    savedContent: opts.content ?? '',
+    diskFingerprint: opts.fingerprint ?? null,
+    encoding: opts.encoding ?? 'utf8',
+    externalEventSeq: 0,
+    pendingFinalSnapshot: null,
     editRevision: 0,
     eol: opts.eol || 'LF',
     scrollTop: 0,
@@ -1170,32 +1210,89 @@ function createTab(opts: Parameters<typeof appendTab>[0]): DocTab {
 }
 
 async function closeTab(id: string): Promise<void> {
-  const idx = tabs.findIndex((t) => t.id === id);
-  if (idx === -1) return;
-  const tab = tabs[idx];
-  // 磁盘文件已消失的干净标签同样需要关闭前确认，便于重新保存
+  const tab = tabs.find(t => t.id === id);
+  if (!tab || closingTab || isClosingWindow || composing || fileChanges) return;
+  const revision = tab.editRevision;
+  const wasMissing = Boolean(tab.missingOnDisk);
+  const externalSeq = tab.externalEventSeq;
+  const changed = () => revision !== tab.editRevision || (!wasMissing && tab.missingOnDisk) ||
+    externalSeq !== tab.externalEventSeq;
+  closingTab = tab;
+  stopAuto(tab);
+  try {
+    if (!await blueEd.waitForImages()) return showToast('图片未插入，已取消关闭');
+    if (getActiveTab() === tab) syncActiveTabContent();
+    await tab.saveQueue;
+    if (!tabs.includes(tab) || changed()) return;
+    await saveBeforeClose(tab);
+    if (changed()) return;
+    const choice = await confirmClose(tab, changed);
+    if (choice === 'cancel') return;
+    // 只允许丢弃用户明确放弃的那一版，等待保存和留档时的新输入必须保留。
+    if (changed() || (choice !== 'discard' && (tab.dirty || tab.missingOnDisk)) ||
+        (getActiveTab() === tab && (composing || blueEd.editor.view.composing))) {
+      return showToast('文档刚刚发生变化，已取消关闭');
+    }
+    removeTab(tab);
+  } catch {
+    showToast('没能完成保存，已取消关闭');
+  } finally {
+    closingTab = null;
+    if (tabs.includes(tab)) scheduleAuto(tab);
+  }
+}
+
+async function saveBeforeClose(tab: DocTab) {
+  if (canAutoSave(tab)) await enqueueSave(tab, 'auto-close');
+}
+
+async function confirmClose(tab: DocTab, invalidated?: () => boolean): Promise<'saved' | 'discard' | 'cancel'> {
+  const revision = tab.editRevision;
+  const changed = invalidated ?? (() => revision !== tab.editRevision);
+  let discard = false;
   if (tab.dirty || tab.missingOnDisk) {
     const removedOnly = !tab.dirty && Boolean(tab.missingOnDisk);
     const choice = await showConfirmDialog({
       title: removedOnly ? '重新保存已移除的文件？' : '保存未完成的修改？',
       message: removedOnly
         ? `原文件「${tab.title}」已从磁盘移除，是否重新保存？`
-        : `文档「${tab.title}」还有未保存的改动，关闭前要保存吗？`,
+        : `文档「${tab.title}」还有未保存的改动，关闭前要保存吗？${tab.path ? '' : `\n${tab.content.trim().slice(0, 60)}`}`,
       primaryText: '保存并关闭',
       secondaryText: removedOnly ? '直接关闭' : '不保存直接关闭',
       cancelText: '取消',
     });
-    if (choice === 'cancel') return;
-    if (choice === 'primary') {
-      if (activeTabId !== tab.id) activateTab(tab.id);
-      const saved = await saveActiveTab(false);
-      if (!saved || tab.dirty || tab.missingOnDisk) return;
+    if (choice === 'cancel' || changed()) return 'cancel';
+    discard = choice === 'secondary';
+    if (!discard) {
+      activateTab(tab.id, { forExit: true });
+      if (!await enqueueSave(tab, 'manual') || changed() || tab.dirty || tab.missingOnDisk) return 'cancel';
     }
   }
-  const curIdx = tabs.findIndex((t) => t.id === id);
+  while (tab.pendingFinalSnapshot) {
+    const pending = tab.pendingFinalSnapshot;
+    try {
+      await finishSnapshot(tab);
+    } catch {
+      if (changed()) return 'cancel';
+      const choice = await showConfirmDialog({
+        title: '时光机留档失败',
+        message: `「${tab.title}」上次写入的正文未能存入时光机。跳过留档不会改动磁盘文件。`,
+        primaryText: '重试留档', secondaryText: '不留档继续关闭', cancelText: '取消',
+      });
+      if (choice === 'cancel' || changed()) return 'cancel';
+      if (choice === 'secondary' && tab.pendingFinalSnapshot === pending) tab.pendingFinalSnapshot = null;
+    }
+  }
+  if (changed()) return 'cancel';
+  return discard ? 'discard' : 'saved';
+}
+
+function removeTab(tab: DocTab) {
+  const id = tab.id;
+  const curIdx = tabs.indexOf(tab);
   if (curIdx === -1) return;
-  clearTabDraft(tab);
   tabs.splice(curIdx, 1);
+  clearTabDraft(tab);
   void releaseWatch(tab.path);
   if (!tabs.length) {
     createTab({ title: '未命名.md', content: '' });
@@ -1213,22 +1310,23 @@ async function closeTab(id: string): Promise<void> {
 // ---------- 文件读写与草稿 ----------
 async function openFileByPath(filePath: string, canOpen?: () => boolean): Promise<DocTab | null> {
   try {
+    if (isClosingWindow || composing) return null;
     const existing = tabs.find(tab => isSamePath(tab.path, filePath));
     if (existing) {
       activateTab(existing.id);
       return existing;
     }
     const res = await bridge.readTextFile(filePath);
-    if (canOpen && !canOpen()) return null;
+    if (isClosingWindow || composing || (canOpen && !canOpen())) return null;
     const tab = createTab({
       title: res.name,
       path: res.path,
       content: res.content,
       dirty: false,
-      eol: res.eol,
+      eol: res.eol, encoding: res.encoding, fingerprint: res.fingerprint,
     });
     if (res.encoding !== 'utf8') {
-      showToast(`已按 ${res.encoding.toUpperCase()} 解码打开，保存将转为 UTF-8`);
+      showToast('为保留原文件编码，已暂停自动保存。手动保存时可确认转换。');
     }
     return tab;
   } catch (err) {
@@ -1237,17 +1335,187 @@ async function openFileByPath(filePath: string, canOpen?: () => boolean): Promis
   }
 }
 
-async function saveActiveTab(saveAs = false): Promise<boolean> {
-  const tab = getActiveTab();
-  if (!tab) return false;
-  const save = async () => {
-    if (!tabs.includes(tab)) return false;
-    try {
-      return await saveTab(tab, saveAs);
-    } catch (err) {
-      showToast(`保存失败：${err}`);
-      return false;
+function stopAuto(tab: DocTab) {
+  window.clearTimeout(tab.autoTimer);
+  tab.autoTimer = undefined;
+}
+
+function canAutoSave(tab: DocTab) {
+  return tab.dirty && !!tab.path && !tab.fileBusy && !tab.autoFailed && !tab.recoveredFromDraft
+    && !tab.externalBlocked && !tab.externalChange && !tab.missingOnDisk && tab.encoding === 'utf8'
+    && (!isTauri() || !!tab.diskFingerprint) && !wasSettingsLoadFailed() && settings.autoSave !== false
+    && !(tab === getActiveTab() && (composing || blueEd.editor.view.composing))
+    && !tabs.some(other => other !== tab && isSamePath(tab.path, other.path));
+}
+
+function triggerAuto(tab: DocTab) {
+  if (isClosingWindow || closingTab === tab || !canAutoSave(tab)) return;
+  stopAuto(tab);
+  void enqueueSave(tab, 'auto');
+}
+
+function scheduleAuto(tab: DocTab) {
+  stopAuto(tab);
+  if (!isClosingWindow && closingTab !== tab && tab.dirty && tab.path && settings.autoSave !== false && !tab.autoFailed && !tab.fileBusy) {
+    tab.autoTimer = window.setTimeout(() => triggerAuto(tab), 2000);
+  }
+}
+
+function recordEdit(tab: DocTab, fromSource: boolean) {
+  tab.editRevision++;
+  tab.autoFailed = false;
+  markTypingActivity();
+  if (!fromSource) {
+    const doc = blueEd.editor.state.doc;
+    const saved = doc.firstChild && restoredSources.get(doc.firstChild);
+    original = saved?.doc.eq(doc) ? { doc, markdown: saved.markdown } : undefined;
+  }
+  reconcileEdit(tab, fromSource);
+  splitInput(fromSource && !sourceMode ? 1 : 0);
+  renderTabBar();
+  scheduleMetaRefresh();
+}
+
+// 不同的 Markdown 可能渲染成同一棵树。先找回本次载入的源码，再判断它是否已保存。
+function reconcileEdit(tab: DocTab, fromSource: boolean) {
+  const doc = blueEd.editor.state.doc;
+  if (!fromSource && !original && tab.editorLoadedSource !== undefined && tab.editorLoadedDoc?.eq(doc)) {
+    original = { doc, markdown: tab.editorLoadedSource };
+  }
+  if (!sourceMode && original?.doc === doc) tab.content = original.markdown;
+  const equal = fromSource || original?.doc === doc || !tab.savedDoc
+    ? getCurrentMarkdown() === tab.savedContent : tab.savedDoc.eq(doc);
+  tab.dirty = !!tab.recoveredFromDraft || !equal;
+  if (!tab.dirty) {
+    tab.content = tab.savedContent;
+    if (!sourceMode) original = { doc, markdown: tab.savedContent };
+    if (!tab.writing) clearTabDraft(tab);
+  } else scheduleDraftSave(tab);
+  scheduleAuto(tab);
+}
+
+async function finishSnapshot(tab: DocTab) {
+  const pending = tab.pendingFinalSnapshot;
+  if (!pending) return;
+  await bridge.historySnap(pending.path, pending.content, 'doc');
+  if (tab.pendingFinalSnapshot === pending) tab.pendingFinalSnapshot = null;
+}
+
+async function pauseFileChanges(affected: BaseTab[]) {
+  const targets = tabs.filter(tab => affected.includes(tab));
+  if (isClosingWindow || closingTab || fileChanges) return null;
+  fileChanges++;
+  const paths = targets.map(tab => tab.path);
+  for (const tab of targets) {
+    tab.fileBusy = true;
+    stopAuto(tab);
+    invalidateExternalReload(tab);
+  }
+  const resume = () => {
+    fileChanges--;
+    targets.forEach((tab, i) => {
+      tab.fileBusy = false;
+      if (!tabs.includes(tab)) return;
+      if (paths[i] !== tab.path) {
+        if (!tab.path) {
+          tab.diskFingerprint = null;
+          tab.missingOnDisk = false;
+          tab.recoveredFromDraft = true;
+        }
+        if (tab.dirty) scheduleDraftSave(tab);
+        if (tab === getActiveTab()) { blueEd.refreshImages(); syncSplitPane(); }
+      }
+      scheduleAuto(tab);
+    });
+  };
+  try {
+    await Promise.all(targets.map(tab => tab.saveQueue));
+    if (targets.some((tab, i) => tab.path !== paths[i])) throw new Error();
+    await Promise.all(targets.map(finishSnapshot));
+    return resume;
+  } catch {
+    resume();
+    showToast('文件有变化或版本未保存，请稍后重试');
+    return null;
+  }
+}
+
+async function prepareExit(install?: () => Promise<void>): Promise<void> {
+  if (isClosingWindow || closingTab || fileChanges || !bootReady || composing || blueEd.editor.view.composing ||
+      $<HTMLDialogElement>('confirm-dialog').open || $<HTMLDialogElement>('input-dialog').open) {
+    showToast('请先完成当前操作');
+    return;
+  }
+  isClosingWindow = true;
+  $('shell').inert = true;
+  tabs.forEach(stopAuto);
+  let destroyed = false;
+  let installing = false;
+  const discarded: DocTab[] = [];
+  let cleared = false;
+  try {
+    if (!await blueEd.waitForImages()) return showToast('图片未插入，已取消关闭');
+    syncActiveTabContent();
+    await Promise.all(tabs.map(tab => tab.saveQueue));
+    for (const tab of tabs) await saveBeforeClose(tab);
+    for (const tab of tabs) {
+      const choice = await confirmClose(tab);
+      if (choice === 'cancel') return;
+      if (choice === 'discard') discarded.push(tab);
     }
+    if (tabs.some(tab => (tab.dirty || tab.missingOnDisk) && !discarded.includes(tab))) {
+      return showToast('有文档刚刚发生变化，请检查后重试');
+    }
+    cleared = true;
+    for (const tab of discarded) clearTabDraft(tab);
+    await Promise.all(draftWrites);
+    flushEditorFontSizeSave();
+    flushEditorLineHeightSave();
+    await flushSessionSave();
+    await bridge.flushSettings();
+    if (install) {
+      installing = true;
+      await install();
+    } else {
+      await bridge.windowDestroy();
+      destroyed = true;
+    }
+  } catch (err) {
+    if (installing) throw err;
+    showToast('未能完成保存或关闭窗口，文档已保留，请重试');
+  } finally {
+    if (!destroyed) {
+      $('shell').inert = false;
+      isClosingWindow = false;
+      if (cleared) for (const tab of discarded) if (tab.dirty) saveDraftNow(tab);
+      tabs.forEach(scheduleAuto);
+    }
+  }
+}
+
+function saveActiveTab(saveAs = false): Promise<boolean> {
+  const tab = getActiveTab();
+  return tab && !isClosingWindow && !closingTab ? enqueueSave(tab, saveAs ? 'save-as' : 'manual') : Promise.resolve(false);
+}
+
+type SaveTrigger = SaveMode | 'save-as';
+async function enqueueSave(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
+  const auto = trigger === 'auto' || trigger === 'auto-close';
+  const save = async () => {
+    if (!tabs.includes(tab) || tab.fileBusy || (getActiveTab() === tab && (composing || blueEd.editor.view.composing))) return false;
+    if (auto && (!canAutoSave(tab) || (trigger === 'auto' && (isClosingWindow || closingTab === tab)))) return false;
+    const revision = tab.editRevision;
+    if (!auto) tab.autoFailed = false;
+    try {
+      return await saveTab(tab, trigger);
+    } catch (err) {
+      const message = String(err).replace(/^Error: /, '');
+      if (auto && revision === tab.editRevision) tab.autoFailed = true;
+      if (tab.dirty) scheduleDraftSave(tab);
+      else if (tab.editRevision !== revision) clearTabDraft(tab);
+      showToast(`${auto ? '自动保存' : '保存'}失败：${message.replace(/^\[\w+\]\s*/, '')}`);
+      return false;
+    } finally { tab.writing = false; }
   };
   const pending = tab.saveQueue ? tab.saveQueue.then(save) : save();
   tab.saveQueue = pending;
@@ -1258,46 +1526,105 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
   }
 }
 
-async function saveTab(tab: DocTab, saveAs: boolean): Promise<boolean> {
-  if (getActiveTab() === tab) syncActiveTabContent();
-  const savingRevision = tab.editRevision;
-  const content = tab.content;
-  const oldPath = tab.path;
-  let targetPath = saveAs ? null : tab.path;
-  if (!targetPath) {
-    const picked = await bridge.pickSaveFile(tab.path || tab.title || 'untitled.md', 'Markdown', ['md']);
-    if (!picked) return false;
-    targetPath = picked;
+async function readSaveTarget(path: string): Promise<ReadFileResp | null> {
+  try { return await bridge.readTextFile(path); }
+  catch (err) {
+    if (isMissingFileError(err)) return null;
+    throw err;
   }
-  const duplicate = tabs.find(
-    (t) => t !== tab && isSamePath(t.path, targetPath)
-  );
-  const duplicateRevision = duplicate?.editRevision;
-  if (duplicate?.dirty) {
-    const choice = await showConfirmDialog({
-      title: `覆盖「${duplicate.title}」？`,
-      message: '目标文件已在另一标签页打开且有未保存修改，覆盖将丢失这些修改。',
-      primaryText: '确认覆盖', cancelText: '取消',
-    });
+}
+
+function flagSaveConflict(tab: DocTab, missing: boolean) {
+  tab.externalBlocked = true;
+  tab.missingOnDisk = missing;
+  tab.externalChange = missing ? 'removed' : 'modified';
+  refreshExternalBanner();
+  renderTabBar();
+}
+
+async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
+  const mode = trigger === 'save-as' ? 'manual' : trigger;
+  const oldPath = tab.path;
+  const sequence = tab.externalEventSeq;
+  const pick = () => bridge.pickSaveFile(oldPath || tab.title || 'untitled.md', 'Markdown', ['md']);
+  let targetPath = trigger === 'save-as' || !oldPath ? await pick() : oldPath;
+  if (!targetPath) return false;
+  let expected = tab.diskFingerprint;
+  let allowCreate = false;
+  let encoding = tab.encoding;
+  let eol = tab.eol;
+  if (mode === 'manual' && isSamePath(targetPath, oldPath) &&
+      (tab.recoveredFromDraft || tab.externalBlocked || tab.externalChange || tab.missingOnDisk || !expected)) {
+    const disk = await readSaveTarget(targetPath);
+    if (!disk || !expected || expected !== disk.fingerprint || tab.externalBlocked || tab.externalChange) {
+      const choice = await showConfirmDialog({
+        title: disk ? '确认覆盖磁盘上的文档？' : '原文件已移除',
+        message: disk ? `「${tab.title}」的磁盘版本可能已变化，覆盖会替换磁盘上的内容。` : `要在原位置重新创建「${tab.title}」吗？`,
+        primaryText: disk ? '覆盖保存' : '重新创建', secondaryText: '另存为', danger: !!disk,
+        onCompare: disk ? () => { activateTab(tab.id, { forExit: true }); void showExternalConflictDiff(); } : undefined,
+      });
+      if (choice === 'cancel') return false;
+      // 用户考虑是否重建时，原文件可能已被其他程序恢复。
+      if (!disk && choice === 'primary' && await readSaveTarget(targetPath)) {
+        flagSaveConflict(tab, false);
+        throw new Error('[CONFLICT] 原文件已重新出现，请核对后再保存');
+      }
+      if (choice === 'secondary') {
+        targetPath = await pick();
+        if (!targetPath || isSamePath(targetPath, oldPath)) return false;
+      }
+    }
+    expected = disk?.fingerprint ?? null;
+    allowCreate = !disk;
+    encoding = disk?.encoding ?? encoding;
+    eol = disk?.eol ?? eol;
+  }
+  if (!isSamePath(targetPath, oldPath)) {
+    const target = await readSaveTarget(targetPath);
+    expected = target?.fingerprint ?? null;
+    allowCreate = !target;
+    encoding = target?.encoding ?? 'utf8';
+  }
+  if (mode === 'manual' && encoding !== 'utf8') {
+    const choice = await showConfirmDialog({ title: '转换文件编码？',
+      message: `保存会将「${basename(targetPath)}」从 ${encoding === 'utf8-bom' ? '带签名的 UTF-8' : encoding?.toUpperCase()} 转为普通 UTF-8。`,
+      primaryText: '转换并保存', cancelText: '取消' });
     if (choice !== 'primary') return false;
   }
-  if (!tabs.includes(tab) || oldPath !== tab.path || duplicate?.editRevision !== duplicateRevision) return false;
+  if (!allowCreate && isTauri() && !expected) throw new Error('无法核对磁盘版本，请另存为新文件');
+  if (!tabs.includes(tab) || tab.fileBusy || oldPath !== tab.path || sequence !== tab.externalEventSeq ||
+      (getActiveTab() === tab && (composing || blueEd.editor.view.composing))) return false;
+  if (tabs.some(other => other !== tab && isSamePath(other.path, targetPath))) {
+    showToast('目标文件已在另一标签打开，请先关闭它或换个文件名');
+    return false;
+  }
+  if (getActiveTab() === tab) syncActiveTabContent();
+  const { editRevision, content, currentDoc } = tab;
+  const sameFile = isSamePath(targetPath, oldPath);
+  const oldSnapshot = sameFile ? null : tab.pendingFinalSnapshot;
   invalidateExternalReload(tab);
-  await bridge.writeTextFile(targetPath, content, tab.eol);
+  tab.writing = true;
+  const result = await bridge.writeTextFile(targetPath, content, eol, {
+    saveMode: mode, expectedFingerprint: expected ?? null, allowCreate,
+    ...(allowCreate ? { createOnly: true } : {}),
+  }).catch(err => {
+    // 另存为也可能选中原路径；新路径冲突则不能误标原文档。
+    const message = String(err).replace(/^Error: /, '');
+    if (sameFile && /^\[(CONFLICT|MISSING)\]/.test(message)) flagSaveConflict(tab, message.startsWith('[MISSING]'));
+    throw err;
+  });
   if (!tabs.includes(tab) || oldPath !== tab.path) return false;
   invalidateExternalReload(tab);
-  // 另存为期间另一标签可能又有新输入，不能沿用之前的确认把它关掉。
-  const other = tabs.find(t => t !== tab && isSamePath(t.path, targetPath));
-  if (other) {
-    if (other !== duplicate || other.editRevision !== duplicateRevision || other.saveQueue) {
-      showToast('已写入目标文件，另一标签有新变化，已保留两份文档');
-      return false;
-    }
-    if (getActiveTab() === other) activateTab(tab.id);
-    clearTabDraft(other);
-    void releaseWatch(other.path);
-    tabs = tabs.filter(t => t !== other);
-  }
+  // 先记下确实写入的版本；写入期间撤销到旧原文也属于新改动。
+  tab.savedContent = content;
+  tab.savedDoc = currentDoc;
+  tab.diskFingerprint = result?.fingerprint ?? null;
+  tab.pendingFinalSnapshot = result?.snapshotStatus === 'throttled' || result?.snapshotStatus === 'failed'
+    ? { path: targetPath, content, fingerprint: result.fingerprint } : null;
+  tab.eol = eol;
+  tab.encoding = 'utf8';
+  tab.recoveredFromDraft = false;
+  tab.autoFailed = false;
   if (oldPath !== targetPath) {
     if (getActiveTab() === tab) invalidateHistoryDialog();
     retainWatch(targetPath);
@@ -1305,21 +1632,35 @@ async function saveTab(tab: DocTab, saveAs: boolean): Promise<boolean> {
   }
   tab.path = targetPath;
   tab.title = basename(targetPath);
-  tab.externalChange = null;
-  tab.missingOnDisk = false;
-  if (tab.editRevision === savingRevision) {
-    tab.dirty = false;
-    clearTabDraft(tab);
-  } else {
-    tab.dirty = true;
-    scheduleDraftSave(tab);
+  if (tab.externalEventSeq === sequence) {
+    tab.externalChange = null;
+    tab.externalBlocked = false;
+    tab.missingOnDisk = false;
   }
+  if (getActiveTab() === tab) {
+    if (tab.editRevision !== editRevision) syncActiveTabContent();
+    if (!sourceMode && tab.content === content) tab.savedDoc = blueEd.editor.state.doc;
+  }
+  tab.dirty = tab.editRevision !== editRevision && tab.content !== content;
+  if (tab.dirty) scheduleDraftSave(tab);
+  else clearTabDraft(tab);
+  scheduleAuto(tab);
   renderTabBar();
   refreshExternalBanner();
-  showToast(tab.dirty ? `已保存「${tab.title}」的上一版，新改动尚未保存` : `已保存 ${tab.title}`);
+  if (mode !== 'manual') return !tab.dirty;
+  if (oldPath !== targetPath && getActiveTab() === tab) { blueEd.refreshImages(); syncSplitPane(); }
+  // 先完成另存为，再尝试给旧路径补留档。旧版失败不能阻止切换路径或抹掉新文件的待补记录。
+  let oldSnapshotFailed = false;
+  if (oldSnapshot) {
+    try { await bridge.historySnap(oldSnapshot.path, oldSnapshot.content, 'doc'); }
+    catch { oldSnapshotFailed = true; }
+  }
+  if (oldSnapshotFailed) showToast(`已保存「${tab.title}」，${result.snapshotStatus === 'failed' ? '新旧文件均未能留档' : '原文件未能留档'}`);
+  else if (result?.snapshotStatus === 'failed') showToast(`「${tab.title}」正文已保存，时光机留档失败，关闭时会重试`);
+  else showToast(tab.dirty ? `已保存「${tab.title}」的上一版，新改动尚未保存` : `已保存 ${tab.title}`);
   if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
   else void refreshFileTree();
-  if (saveAs || oldPath !== targetPath) onSessionChange();
+  if (trigger === 'save-as' || oldPath !== targetPath) onSessionChange();
   return !tab.dirty;
 }
 
@@ -1328,25 +1669,30 @@ function queueDraft(tab: DocTab, write: (id: string) => Promise<void>): void {
   const id = tab.draftId ?? tab.id;
   tab.draftQueue = (tab.draftQueue ?? Promise.resolve()).then(() => write(id))
     .catch(err => showToast(`处理「${tab.title}」的草稿失败：${err}`));
+  const pending = tab.draftQueue;
+  draftWrites.add(pending);
+  void pending.finally(() => draftWrites.delete(pending));
 }
 
 function clearTabDraft(tab: DocTab): void {
+  // 单标签关闭时，正文写完后还可能等待补存快照，等确定移除标签再清草稿。
+  if (closingTab === tab && tabs.includes(tab)) return;
   window.clearTimeout(draftTimers.get(tab.id));
   draftTimers.delete(tab.id);
   queueDraft(tab, bridge.draftClear);
 }
 
+function saveDraftNow(tab: DocTab): void {
+  draftTimers.delete(tab.id);
+  if (!tabs.includes(tab) || !tab.dirty) return;
+  const content = tab.id === activeTabId ? getCurrentMarkdown() : tab.content;
+  const { path, diskFingerprint } = tab;
+  queueDraft(tab, id => bridge.draftSave(id, path, content, diskFingerprint));
+}
+
 function scheduleDraftSave(tab: DocTab): void {
   window.clearTimeout(draftTimers.get(tab.id));
-  draftTimers.set(tab.id, window.setTimeout(() => {
-    draftTimers.delete(tab.id);
-    // 标签已关闭或从文件树删除后不再补写草稿
-    if (!tabs.includes(tab) || !tab.dirty) return;
-    // 非激活标签只存自身内容，避免读成当前编辑器里另一篇文档
-    const content = tab.id === activeTabId ? getCurrentMarkdown() : tab.content;
-    const path = tab.path;
-    queueDraft(tab, id => bridge.draftSave(id, path, content));
-  }, 1500));
+  draftTimers.set(tab.id, window.setTimeout(() => saveDraftNow(tab), 1500));
 }
 
 async function handleOpenLink(href: string): Promise<void> {
@@ -1364,6 +1710,8 @@ async function handleOpenLink(href: string): Promise<void> {
 
 // ---------- 源码模式与左右分屏 ----------
 function toggleSourceMode(): void {
+  if (isClosingWindow || composing) return;
+  blueEd.invalidateImages();
   lastSource = null;
   const tab = getActiveTab();
   if (!tab) return;
@@ -1386,8 +1734,7 @@ function toggleSourceMode(): void {
     srcEl.focus({ preventScroll: true });
     srcEl.scrollTop = targetScroll;
   } else {
-    const ms = blueEd.setMarkdown(tab.content, targetScroll);
-    original = { doc: blueEd.editor.state.doc, markdown: tab.content };
+    const ms = loadRichText(tab.content, targetScroll);
     $('stat-perf').textContent = `渲染 ${ms} ms`;
     blueEd.editor.commands.focus(null, { scrollIntoView: false });
   }
@@ -1432,11 +1779,6 @@ function updateSplitControls() {
   button.title = enabled ? '关闭同步滚动' : '开启同步滚动';
 }
 function splitInput(side: 0 | 1) {
-  if (side === 0) {
-    const doc = blueEd.editor.state.doc;
-    const saved = !sourceMode && doc.firstChild ? restoredSources.get(doc.firstChild) : undefined;
-    original = saved?.doc.eq(doc) ? { doc, markdown: saved.markdown } : undefined;
-  }
   if (!splitOpen) serialized = serializedDoc = undefined;
   if (!splitOpen) return;
   splitScroll.editing(side);
@@ -1465,7 +1807,8 @@ function syncSplitPane(): void {
   if (!showPreview) {
     if (src.value !== md) src.value = md;
   } else {
-    const rendered = renderSplitPreview(md);
+    const path = getActiveTab()?.path ?? null;
+    const rendered = renderSplitPreview(md, src => resolveImageDisplaySrc(src, path));
     prev.replaceChildren(rendered.fragment);
     anchors = rendered.anchors;
   }
@@ -1633,27 +1976,25 @@ function bindEvents(): void {
     );
   });
 
-  function onSourceInput(right = false): void {
+  function onSourceInput(): void {
     const tab = getActiveTab();
     if (!tab) return;
-    tab.editRevision++;
-    tab.dirty = true;
-    markTypingActivity();
-    renderTabBar();
-    scheduleMetaRefresh();
-    scheduleDraftSave(tab);
-    splitInput(right ? 1 : 0);
+    recordEdit(tab, true);
   }
   $<HTMLTextAreaElement>('source-editor').addEventListener('input', () => onSourceInput());
   for (const id of ['source-editor', 'wysiwyg-scroll', 'split-source']) {
     $(id).addEventListener('compositionstart', () => {
       composing = true;
+      const tab = getActiveTab();
+      if (tab) stopAuto(tab);
       clearSplitTimers();
     });
     $(id).addEventListener('compositionend', () => {
       if (!composing) return;
       composing = false;
       splitInput(id === 'split-source' ? 1 : 0);
+      const tab = getActiveTab();
+      if (tab) scheduleAuto(tab);
     });
   }
 
@@ -1692,9 +2033,8 @@ function bindEvents(): void {
   $<HTMLTextAreaElement>('split-source').addEventListener('input', (e) => {
     if (!splitOpen || sourceMode) return;
     const val = (e.target as HTMLTextAreaElement).value;
-    blueEd.setMarkdown(val, $('wysiwyg-scroll').scrollTop);
-    original = { doc: blueEd.editor.state.doc, markdown: val };
-    onSourceInput(true);
+    loadRichText(val, $('wysiwyg-scroll').scrollTop);
+    onSourceInput();
   });
 
   // 发布弹窗内整理中文排版（保留快捷键 Ctrl+Shift+T 与命令面板入口，整理后立即刷新发布预览）
@@ -1742,8 +2082,12 @@ function bindEvents(): void {
     { passive: false }
   );
 
-  // 关闭窗口前立即刷盘防抖中的字号与行距设置，并提示未处理文档
+  const saveOnBlur = () => tabs.forEach(triggerAuto);
+  window.addEventListener('blur', saveOnBlur);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) saveOnBlur(); });
+  // 浏览器预览仍保留关闭提示，桌面端由窗口关闭请求统一处理。
   window.addEventListener('beforeunload', (e) => {
+    if (isClosingWindow) return;
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
     if (tabs.some((t) => t.dirty || t.missingOnDisk)) {
@@ -1754,7 +2098,7 @@ function bindEvents(): void {
 
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229 || composing || e.defaultPrevented || deferToDialog(e)) return;
+    if (e.isComposing || e.keyCode === 229 || composing || e.defaultPrevented || deferToDialog(e) || isClosingWindow) return;
     const mod = e.ctrlKey || e.metaKey;
     if ($('math-popover').classList.contains('hidden') && $('slash-menu').classList.contains('hidden')) {
       if (mod && e.key.toLowerCase() === 'j' && (isFindBarFocused() || blueEd.editor.view.composing)) return;
@@ -1928,6 +2272,8 @@ async function recoverDrafts(): Promise<void> {
       title: existing ? `${existing.title}（草稿副本）` : basename(draft.path),
     });
     tab.draftId = draft.id;
+    tab.recoveredFromDraft = true;
+    tab.diskFingerprint = draft.baseFingerprint ?? null;
     tab.content = draft.content;
     tab.editRevision++;
     tab.dirty = true;
@@ -1938,6 +2284,11 @@ async function recoverDrafts(): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   sessionSaver.pause();
+  await bridge.onWindowCloseRequested(async ev => {
+    ev.preventDefault();
+    if (isClosingWindow) return;
+    await prepareExit();
+  });
   let externalQueue = Promise.resolve();
   await bridge.onOpenFiles(paths => {
     if (!bootReady) {
@@ -1963,6 +2314,11 @@ async function bootstrap(): Promise<void> {
   }
 
   settings = await bridge.settingsGet();
+  if (wasSettingsLoadFailed()) {
+    settings.autoSave = false;
+    showToast('设置读取失败，本次已暂停自动保存');
+  }
+  applyShowReadingTime(settings.showReadingTime !== false);
   setImmersiveWing(settings.immersiveWing === 'desk' ? 'desk' : 'mist', false);
   bindStage();
   updateSplitControls();
@@ -2042,7 +2398,7 @@ async function bootstrap(): Promise<void> {
     runCnTypography,
     sampleWindowChrome,
     getMarkdown: getCurrentMarkdown,
-    benchmarkLoad: (md: string) => blueEd.setMarkdown(md),
+    benchmarkLoad: (md: string) => loadRichText(md),
     benchmarkSerialize: () => {
       const t0 = performance.now();
       const out = blueEd.getMarkdown();

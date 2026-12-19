@@ -11,6 +11,7 @@ import type { DocTab } from './types';
 
 export interface FileTreeDeps {
   onSessionChange: () => void;
+  pauseFileChanges: (affected: DocTab[]) => Promise<(() => void) | null>;
   getTabs: () => DocTab[];
   getActiveTab: () => DocTab | null;
   getActiveTabId: () => string;
@@ -51,6 +52,11 @@ let selectedTreeKind: 'file' | 'dir' | null = null;
 let treeMenuTargetDir = '';
 let treeMenuItemPath: string | null = null;
 let treeMenuItemKind: 'file' | 'dir' | null = null;
+
+export function invalidateAssetParent(docPath: string): void {
+  const parent = dirname(docPath);
+  for (const path of dirCache.keys()) if (isSamePath(path, parent)) dirCache.delete(path);
+}
 
 export function getWorkspaceDir(): string | null {
   return workspaceDir;
@@ -433,6 +439,8 @@ export function startInlineTreeRename(itemPath: string, kind: 'file' | 'dir'): v
     const affected = tabs.filter((tab) =>
       tab.path ? (kind === 'file' ? isSamePath(tab.path, itemPath) : isPathInside(tab.path, itemPath)) : false
     );
+    const resume = await d().pauseFileChanges(affected);
+    if (!resume) { input.replaceWith(nameSpan); return; }
     // 重命名前先撤销监听，避免系统把旧路径的删除事件误报成外部改动
     await Promise.all(affected.map((tab) => d().releaseWatch(tab.path)));
     let watchesRestored = false;
@@ -470,7 +478,7 @@ export function startInlineTreeRename(itemPath: string, kind: 'file' | 'dir'): v
       if (!watchesRestored) for (const tab of affected) d().retainWatch(tab.path);
       input.replaceWith(nameSpan);
       d().showToast(`重命名失败: ${renameErr}`);
-    }
+    } finally { resume(); }
   };
 
   input.addEventListener('click', (e) => e.stopPropagation());
@@ -505,7 +513,7 @@ export async function deleteTreeItem(itemPath: string, kind: 'file' | 'dir'): Pr
     title: kind === 'dir' ? '删除文件夹' : '删除文档',
     message:
       kind === 'dir'
-        ? `确定永久删除文件夹「${itemName}」及其中的全部内容吗？此操作无法撤销。`
+        ? `确定永久删除文件夹「${itemName}」及其中的全部内容吗？此操作无法撤销。若里面有共用图片，其他文档也会看不到这些图片。`
         : `确定永久删除文档「${itemName}」吗？此操作无法撤销。`,
     primaryText: '确认删除',
     cancelText: '取消',
@@ -517,6 +525,8 @@ export async function deleteTreeItem(itemPath: string, kind: 'file' | 'dir'): Pr
   const affected = tabs.filter((tab) =>
     tab.path ? (kind === 'dir' ? isPathInside(tab.path, itemPath) : isSamePath(tab.path, itemPath)) : false
   );
+  const resume = await d().pauseFileChanges(affected);
+  if (!resume) return;
   // 内部删除前先撤销监听，避免把主动删除误报成外部移除
   await Promise.all(affected.map((tab) => d().releaseWatch(tab.path)));
   let deleted = false;
@@ -571,7 +581,7 @@ export async function deleteTreeItem(itemPath: string, kind: 'file' | 'dir'): Pr
   } catch (err) {
     if (!deleted) for (const tab of affected) d().retainWatch(tab.path);
     d().showToast(`删除失败: ${err}`);
-  }
+  } finally { resume(); }
 }
 
 export async function runWorkspaceSearch(): Promise<void> {

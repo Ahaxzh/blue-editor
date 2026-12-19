@@ -216,7 +216,7 @@ async function runAction(action: 'restore' | 'clear'): Promise<void> {
       return;
     }
     failure = '备份当前稿失败，已停止恢复，正文未改动';
-    await bridge.historySnap(s.docPath, markdown);
+    await bridge.historySnap(s.docPath, markdown, 'backup');
     if (!current(s)) return;
     if (deps.getMarkdown() !== markdown) {
       showTip($('hist-diff'), '正文已变化，请重新选择快照再恢复');

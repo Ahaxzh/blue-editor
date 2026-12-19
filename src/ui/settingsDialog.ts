@@ -1,6 +1,6 @@
 // 设置中心（外观 / 写作 / 关于）
 
-import { bridge, type AppSettings } from '../services/bridge';
+import { bridge, wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { getSkinMeta, type SkinId } from '../styles/skins';
 import { $ } from './dom';
 import { copyProjectRecommendation, openProjectRepo, PROJECT_ISSUES_URL } from './projectShare';
@@ -26,6 +26,7 @@ import { fmtVer, openUpdateDialog } from './updateDialog';
 
 export interface SettingsDialogDeps {
   getSettings: () => AppSettings;
+  onAutoSaveChange: () => void;
   onRestoreSessionChange: (on: boolean) => void;
   showToast: (msg: string) => void;
   // 字号 / 行距 / 版心仍由 main 持有
@@ -56,6 +57,60 @@ function d(): SettingsDialogDeps {
 
 export function initSettingsDialog(next: SettingsDialogDeps): void {
   deps = next;
+}
+
+export function applyShowReadingTime(show: boolean): void {
+  $('stat-read').classList.toggle('hidden', !show);
+  $('stat-read-sep').classList.toggle('hidden', !show);
+}
+
+function savePreference(patch: Partial<AppSettings>) {
+  Object.assign(d().getSettings(), patch);
+  void bridge.settingsSet(patch).catch(() => d().showToast('没能保存设置，请重试'));
+}
+
+export function setReadingTime(show: boolean) {
+  applyShowReadingTime(show);
+  savePreference({ showReadingTime: show });
+}
+
+export function setAutoSave(on: boolean) {
+  if (wasSettingsLoadFailed()) {
+    d().showToast('设置读取失败，本次已暂停自动保存');
+    return;
+  }
+  savePreference({ autoSave: on });
+  d().onAutoSaveChange();
+}
+
+export function assetDirectoryError(raw: string): string {
+  const name = raw.trim();
+  if (/[\\/:<>"|?*\x00-\x1f\x7f-\x9f]|\.\./.test(raw)) return '请只填文件夹名，不能含路径符号、连续两点或特殊字符';
+  if (!name) return '';
+  if (/[. ]$/.test(raw) || name.endsWith('.')) return '文件夹名不能以点或空格结尾';
+  if (/\.assets$/i.test(name)) return '请换个名字，以 .assets 结尾的文件夹留给单篇文档使用';
+  if (/^(con|nul|prn|aux|(?:com|lpt)[1-9¹²³])$/i.test(name.split('.')[0].trimEnd())) return '这是系统保留的名称，请换一个';
+  return '';
+}
+
+function checkAssetName(): boolean {
+  const field = $<HTMLInputElement>('set-asset-name');
+  const error = assetDirectoryError(field.value);
+  $('set-asset-error').textContent = error;
+  field.setCustomValidity(error);
+  field.setAttribute('aria-invalid', String(!!error));
+  return !error;
+}
+
+function syncAssetMode() {
+  const mode = d().getSettings().assetDirMode ?? 'per-doc';
+  document.querySelectorAll<HTMLElement>('[data-asset-mode]').forEach(btn => {
+    const active = btn.dataset.assetMode === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  $('set-asset-shared').classList.toggle('hidden', mode !== 'shared');
+  checkAssetName();
 }
 
 let cachedAppVersion = '';
@@ -96,6 +151,13 @@ export function syncSettingsDialog(): void {
   $<HTMLTextAreaElement>('set-custom-css').value = settings.customCss || '';
   setCssStatus(evaluateCustomCssStatus(settings.customCss || ''));
   $<HTMLInputElement>('set-show-publish').checked = settings.showPublishButton !== false;
+  $<HTMLInputElement>('set-show-reading-time').checked = settings.showReadingTime !== false;
+  const auto = $<HTMLInputElement>('set-auto-save');
+  auto.disabled = wasSettingsLoadFailed();
+  auto.checked = !auto.disabled && settings.autoSave !== false;
+  if (auto.disabled) $('set-auto-save-hint').textContent = '设置读取失败，本次已暂停自动保存';
+  $<HTMLInputElement>('set-asset-name').value = settings.assetDirName || 'assets';
+  syncAssetMode();
   $<HTMLInputElement>('set-focus-mode').checked = d().isFocusMode();
   $<HTMLInputElement>('set-typewriter-mode').checked = d().isTypewriterMode();
   $<HTMLInputElement>('set-sidebar').checked = !$('sidebar').classList.contains('hidden');
@@ -123,6 +185,24 @@ async function refreshThemesAndToast(): Promise<void> {
 
 /** 设置中心的专属事件绑定 */
 export function bindSettingsDialogEvents(): void {
+  $('set-show-reading-time').addEventListener('change', e => setReadingTime((e.target as HTMLInputElement).checked));
+  $('set-auto-save').addEventListener('change', e => setAutoSave((e.target as HTMLInputElement).checked));
+  document.querySelectorAll<HTMLElement>('[data-asset-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      savePreference({ assetDirMode: btn.dataset.assetMode === 'shared' ? 'shared' : 'per-doc' });
+      syncAssetMode();
+    });
+  });
+  const name = $<HTMLInputElement>('set-asset-name');
+  name.addEventListener('input', checkAssetName);
+  name.addEventListener('change', () => {
+    if (!checkAssetName()) {
+      d().showToast('文件夹名无效，仍使用原来的图片目录');
+      return;
+    }
+    name.value = name.value.trim() || 'assets';
+    savePreference({ assetDirName: name.value });
+  });
   $<HTMLInputElement>('set-restore-session').addEventListener('change', (e) =>
     d().onRestoreSessionChange((e.target as HTMLInputElement).checked)
   );

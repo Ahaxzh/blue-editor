@@ -118,19 +118,20 @@ describe('启动读取', () => {
     vi.useFakeTimers();
     let busy = 0;
     let peak = 0;
-    const read = readSessionFiles(['1', '2', '3', '4', '5', '6'], async path => {
+    const read = readSessionFiles(['1', '2', '3', '4', '5', '6', '7'], async path => {
       peak = Math.max(peak, ++busy);
       await new Promise(resolve => setTimeout(resolve, 10 - Number(path)));
       busy--;
       if (path === '3') throw '读取文件失败: (os error 2)';
       if (path === '6') throw '读取文件失败: (os error 32)';
+      if (path === '7') throw '[MISSING] 原文件已不存在';
       return path;
     });
     await vi.runAllTimersAsync();
     const results = await read;
     expect(peak).toBe(4);
     expect(results.map(r => r.status === 'ok' ? r.value : r.status))
-      .toEqual(['1', '2', 'not_found', '4', '5', 'timeout_or_error']);
+      .toEqual(['1', '2', 'not_found', '4', '5', 'timeout_or_error', 'not_found']);
     expect(shouldSaveAfterRestore(results.slice(0, 5), false)).toBe(true);
     expect(shouldSaveAfterRestore(results, false)).toBe(false);
   });
@@ -168,7 +169,8 @@ it('真实入口：找回两类草稿，保存时继续输入不关标签，排�
     { id: 'original', path, savedAt: 1, content: '_原稿_\n\n\n保留空行' },
   ]);
   const clear = vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
-  const write = vi.spyOn(bridge, 'writeTextFile').mockResolvedValue(undefined);
+  const result = { fingerprint: 'saved', snapshotStatus: 'saved' as const };
+  const write = vi.spyOn(bridge, 'writeTextFile').mockResolvedValue(result);
   const el = (id: string) => document.getElementById(id)!;
   const save = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
   const src = el('source-editor') as HTMLTextAreaElement;
@@ -200,8 +202,13 @@ it('真实入口：找回两类草稿，保存时继续输入不关标签，排�
     el('btn-split').click();
     el('btn-source').click();
     let finish!: () => void;
-    write.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(result); }));
     document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    await vi.waitFor(() => expect(el('confirm-btn-primary').textContent).toBe('保存并关闭'));
+    el('confirm-btn-primary').click();
+    await vi.waitFor(() => expect(el('confirm-btn-primary').textContent).toBe('覆盖保存'));
+    expect(write).not.toHaveBeenCalled();
+    expect(el('confirm-btn-compare').classList.contains('hidden')).toBe(false);
     el('confirm-btn-primary').click();
     await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
     edit('保存期间的新输入');
@@ -209,14 +216,16 @@ it('真实入口：找回两类草稿，保存时继续输入不关标签，排�
     await vi.waitFor(() => expect(el('toast').textContent).toContain('新改动尚未保存'));
     expect(document.querySelectorAll('.tab-dirty')).toHaveLength(2);
     expect(clear).not.toHaveBeenCalled();
-    write.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(result); }));
     save();
     edit('最新正文');
     save();
     expect(write).toHaveBeenCalledTimes(2);
     finish();
     await vi.waitFor(() => expect(clear).toHaveBeenCalledWith('original'));
-    expect(write.mock.calls.at(-1)).toEqual([path, '最新正文', 'CRLF']);
+    expect(write.mock.calls.at(-1)).toEqual([path, '最新正文', 'CRLF', {
+      saveMode: 'manual', expectedFingerprint: 'saved', allowCreate: false,
+    }]);
     expect(clear).toHaveBeenCalledTimes(1);
     expect(document.querySelectorAll('.tab-dirty')).toHaveLength(1);
     document.querySelector<HTMLElement>('.tab-item:not(.active)')!.click();

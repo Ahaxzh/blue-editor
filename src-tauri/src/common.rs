@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 pub const MD_EXTS: &[&str] = &["md", "markdown", "mdown", "txt"];
@@ -21,6 +21,39 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// 正文、原版备份和正文快照共用截止时间，避免一次保存连续等好几个 5 秒。
+pub fn lock_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+pub fn wait_for_lock<T>(
+    deadline: Instant,
+    busy: &str,
+    mut attempt: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    loop {
+        if let Some(guard) = attempt()? {
+            return Ok(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("{busy}，请稍后重试"));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+pub fn lock_file_until(path: &Path, deadline: Instant, name: &str) -> Result<fs::File, String> {
+    let file = fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(path).map_err(|e| format!("打开{name}锁文件失败: {e}"))?;
+    wait_for_lock(deadline, &format!("{name}正被另一写入占用"), || match file.try_lock() {
+        Ok(()) => Ok(Some(())),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(format!("锁定{name}失败: {e}")),
+    })?;
+    Ok(file)
+}
+
 pub fn has_ext(p: &Path, exts: &[&str]) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
@@ -32,6 +65,39 @@ pub fn path_sha1(s: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(s.to_lowercase().as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+pub fn file_fingerprint(bytes: &[u8]) -> String {
+    format!("{:x}", Sha1::digest(bytes))
+}
+
+pub fn validate_shared_asset_dir_name(raw: Option<&str>) -> Result<String, String> {
+    let raw = raw.unwrap_or_default();
+    if raw.chars().any(char::is_control) {
+        return Err("共用图片文件夹名不能包含控制字符".into());
+    }
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok("assets".to_owned());
+    }
+    if raw.ends_with([' ', '.']) || name.ends_with('.') {
+        return Err("共用图片文件夹名不能以空格或点号结尾".into());
+    }
+    if name.contains("..") || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+    {
+        return Err("共用图片文件夹名不能包含路径、连续点号或非法符号".into());
+    }
+    if name.to_ascii_lowercase().ends_with(".assets") {
+        return Err("共用图片文件夹名不能以 .assets 结尾，这是文档专用目录".into());
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    {
+        return Err("共用图片文件夹名不能使用 Windows 保留设备名".into());
+    }
+    Ok(name.to_owned())
 }
 
 pub fn assets_dir_of(doc_path: &Path) -> PathBuf {
@@ -118,6 +184,15 @@ pub struct ReadFileResp {
     pub content: String,
     pub encoding: String,
     pub eol: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteFileResp {
+    pub fingerprint: String,
+    pub snapshot_status: String,
+    pub snapshot_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +225,8 @@ pub struct SearchHit {
 pub struct HistoryIndex {
     pub path: String,
     pub snaps: Vec<u64>,
+    #[serde(default)]
+    pub last_doc_snap_ts: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -166,6 +243,8 @@ pub struct DraftRecord {
     pub path: Option<String>,
     pub content: String,
     pub saved_at: u64,
+    #[serde(default)]
+    pub base_fingerprint: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -213,15 +292,8 @@ pub struct OpenedFilesState(pub std::sync::Mutex<OpenedFilesInner>);
 // ---------- 启动文件 ----------
 
 fn startup_path(p: &Path) -> PathBuf {
-    // Windows 只补全路径，避免把映射盘解析成网络共享路径。
-    #[cfg(windows)]
-    {
-        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
-    }
-    #[cfg(not(windows))]
-    {
-        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-    }
+    // 只补全路径，保留末端符号链接供保存前检查，也避免展开 Windows 映射盘。
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// 把命令行 / Finder 事件传入的参数规整为真实存在的 Markdown 文件路径
@@ -250,6 +322,35 @@ pub fn get_startup_files(state: tauri::State<'_, OpenedFilesState>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_shared_directory_before_trimming() {
+        for empty in [None, Some(""), Some("   ")] {
+            assert_eq!(validate_shared_asset_dir_name(empty).unwrap(), "assets");
+        }
+        for name in [" 中文 图库", "COM10", "lpt0", "a.b"] {
+            assert_eq!(validate_shared_asset_dir_name(Some(name)).unwrap(), name.trim());
+        }
+        for name in [".", "..", "图..库", "../x", "a/b", "a\\b", "c:", "x\n", "x\0y", "a<", "b>",
+            "a\"", "b|", "?", "*", "图库.", "图库 ", "图.AsSeTs", ".assets", "CON.txt", "pRn", "AUX",
+            "nul", "COM1", "com9.png", "lPt1.test", "LPT9", "con .txt", "\t", "\n\r", " \t ", "\u{85}",
+            "COM¹", "com².jpg", "COM³", "lpt¹.test", "LPT²", "LpT³ .png"] {
+            assert!(validate_shared_asset_dir_name(Some(name)).is_err(), "{name:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_keeps_file_symlink() {
+        let dir = std::env::temp_dir().join(format!("blue-link-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("link.md");
+        fs::write(dir.join("note.md"), "原文").unwrap();
+        std::os::unix::fs::symlink("note.md", &link).unwrap();
+        let path = canonical_md_file(link.to_str().unwrap()).unwrap();
+        assert!(fs::symlink_metadata(path).unwrap().is_symlink());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

@@ -224,6 +224,37 @@ describe('exportDocxBytes', () => {
     for (const text of ['最新正文', '第二段', '子列表', 'w:left="720"', '[图片未找到: 缺图]', '<w:drawing>']) expect(xml).toContain(text);
     expect(Object.keys(files).some(name => name.endsWith('.png'))).toBe(true);
   });
+  it('内嵌 WebP 直接解码，转为 PNG 写入 Word，不依赖 fetch', async () => {
+    const webp = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    const fetch = vi.fn().mockRejectedValue(new Error('CSP'));
+    const drawImage = vi.fn();
+    const createObjectURL = vi.fn(() => 'blob:test');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    vi.stubGlobal('Image', class { naturalWidth = 1; naturalHeight = 1; async decode() {} });
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+    const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(cb => cb({ arrayBuffer: async () => png.buffer } as Blob));
+    try {
+      const files = unzipSync(await exportDocxBytes(`![图](data:image/webp;base64,${webp})`));
+      expect(fetch).not.toHaveBeenCalled();
+      expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'image/webp', size: atob(webp).length }));
+      expect(drawImage).toHaveBeenCalledOnce();
+      expect(toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/png');
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:test');
+      expect(strFromU8(files['word/document.xml'])).toContain('<w:drawing>');
+      expect(Object.entries(files).find(([name]) => name.endsWith('.png'))?.[1]).toEqual(png);
+    } finally {
+      toBlob.mockRestore();
+      context.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('从 ProseMirror JSON 生成 DOCX 二进制', async () => {
     const doc: JSONContent = {
       type: 'doc',

@@ -4,22 +4,37 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::Instant;
 
 use crate::common::{
-    drafts_dir, history_dir, history_root, normalize_doc_path_key, now_ms, DraftRecord, HistoryIndex,
-    HistorySnapMeta, HIST_KEEP, HIST_MAX_AGE_MS,
+    drafts_dir, history_dir, history_root, lock_deadline, lock_file_until, normalize_doc_path_key,
+    now_ms, wait_for_lock, DraftRecord, HistoryIndex, HistorySnapMeta, HIST_KEEP, HIST_MAX_AGE_MS,
 };
 
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
+pub const DOC_INTERVAL_MS: u64 = 300_000;
 
-// 锁文件不随索引替换或单份文档的历史清空而消失，多个应用实例也能依次读改写。
-fn lock_root(root: &Path) -> Result<fs::File, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Backup,
+    Doc,
+    AutoDoc,
+}
+
+fn lock_history(deadline: Instant) -> Result<MutexGuard<'static, ()>, String> {
+    wait_for_lock(deadline, "历史记录正被占用", || match HISTORY_LOCK.try_lock() {
+        Ok(guard) => Ok(Some(guard)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Poisoned(e)) => Err(format!("锁定历史记录失败: {e}")),
+    })
+}
+
+// 等其他实例释放文件锁时，不占用进程内的历史锁。只读操作只取后者。
+fn lock_root(root: &Path, deadline: Instant) -> Result<(fs::File, MutexGuard<'static, ()>), String> {
     fs::create_dir_all(root).map_err(|e| format!("创建历史目录失败: {e}"))?;
-    let file = fs::File::options().create(true).truncate(false).read(true).write(true)
-        .open(root.join(".history.lock")).map_err(|e| format!("打开历史锁文件失败: {e}"))?;
-    file.lock().map_err(|e| format!("锁定历史目录失败: {e}"))?;
-    Ok(file)
+    let file = lock_file_until(&root.join(".history.lock"), deadline, "历史记录")?;
+    Ok((file, lock_history(deadline)?))
 }
 
 fn sibling(path: &Path, tag: &str) -> PathBuf {
@@ -85,9 +100,13 @@ fn scan_snapshots(dir: &Path) -> io::Result<Vec<u64>> {
 fn load_index(dir: &Path, doc_path: &str) -> Result<(HistoryIndex, bool), String> {
     let path = dir.join("index.json");
     let snaps = scan_snapshots(dir).map_err(|e| format!("扫描历史快照失败: {e}"))?;
+    let mut last_doc_snap_ts = None;
     let repair = match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<HistoryIndex>(&bytes) {
-            Ok(idx) => idx.snaps != snaps || idx.path != doc_path,
+            Ok(idx) => {
+                last_doc_snap_ts = idx.last_doc_snap_ts.filter(|ts| snaps.binary_search(ts).is_ok());
+                idx.snaps != snaps || idx.path != doc_path || last_doc_snap_ts != idx.last_doc_snap_ts
+            }
             Err(_) => {
                 atomic_write_file(&sibling(&path, "corrupt"), &bytes)
                     .map_err(|e| format!("备份损坏的历史索引失败: {e}"))?;
@@ -97,7 +116,7 @@ fn load_index(dir: &Path, doc_path: &str) -> Result<(HistoryIndex, bool), String
         Err(e) if e.kind() == ErrorKind::NotFound => true,
         Err(e) => return Err(format!("读取历史索引失败，已保留原件: {e}")),
     };
-    Ok((HistoryIndex { path: doc_path.to_owned(), snaps }, repair))
+    Ok((HistoryIndex { path: doc_path.to_owned(), snaps, last_doc_snap_ts }, repair))
 }
 
 fn save_index(dir: &Path, idx: &HistoryIndex) -> Result<(), String> {
@@ -105,18 +124,48 @@ fn save_index(dir: &Path, idx: &HistoryIndex) -> Result<(), String> {
     atomic_write_file(&dir.join("index.json"), &bytes).map_err(|e| format!("写入历史索引失败: {e}"))
 }
 
-fn save_snapshot(root: &Path, doc_path: &str, content: &str) -> Result<String, String> {
-    let _guard = HISTORY_LOCK.lock().map_err(|e| format!("锁定历史失败: {e}"))?;
-    let _lock = lock_root(root)?;
+pub fn save_snapshot(
+    root: &Path,
+    doc_path: &str,
+    content: &str,
+    kind: SnapshotKind,
+    now: u64,
+) -> Result<String, String> {
+    save_snapshot_until(root, doc_path, content, kind, now, lock_deadline())
+}
+
+pub fn save_snapshot_until(
+    root: &Path,
+    doc_path: &str,
+    content: &str,
+    kind: SnapshotKind,
+    now: u64,
+    deadline: Instant,
+) -> Result<String, String> {
+    let _lock = lock_root(root, deadline)?;
     let dir = history_dir(root, doc_path);
     fs::create_dir_all(&dir).map_err(|e| format!("创建快照目录失败: {e}"))?;
     let (mut idx, repair) = load_index(&dir, doc_path)?;
-    let now = now_ms();
+    if kind == SnapshotKind::AutoDoc
+        && idx.last_doc_snap_ts.is_some_and(|last| now.saturating_sub(last) < DOC_INTERVAL_MS)
+    {
+        if repair {
+            save_index(&dir, &idx)?;
+        }
+        return Ok("throttled".into());
+    }
     let mut ts = now;
     if let Some(&last) = idx.snaps.last() {
         let prev = fs::read(dir.join(format!("{last}.md"))).map_err(|e| format!("读取最新快照失败: {e}"))?;
-        if prev == content.as_bytes() {
-            if repair {
+        // 原版接近过期时重新备份，避免紧随其后的正文快照将唯一的原版清掉。
+        let renew = kind == SnapshotKind::Backup
+            && now.saturating_sub(last) >= HIST_MAX_AGE_MS - DOC_INTERVAL_MS;
+        if !renew && prev == content.as_bytes() {
+            let mark_doc = kind == SnapshotKind::Doc && idx.last_doc_snap_ts != Some(last);
+            if mark_doc {
+                idx.last_doc_snap_ts = Some(last);
+            }
+            if repair || mark_doc {
                 save_index(&dir, &idx)?;
             }
             return Ok("unchanged".to_owned());
@@ -129,6 +178,11 @@ fn save_snapshot(root: &Path, doc_path: &str, content: &str) -> Result<String, S
     let expired = idx.snaps.partition_point(|&t| now.saturating_sub(t) >= HIST_MAX_AGE_MS);
     let remove = expired.max(idx.snaps.len().saturating_sub(HIST_KEEP));
     let obsolete: Vec<_> = idx.snaps.drain(..remove).collect();
+    if kind != SnapshotKind::Backup {
+        idx.last_doc_snap_ts = Some(ts);
+    } else if idx.last_doc_snap_ts.is_some_and(|t| obsolete.contains(&t)) {
+        idx.last_doc_snap_ts = None;
+    }
     if let Err(e) = save_index(&dir, &idx) {
         // 只撤销本次新增的文件，不碰任何旧快照。
         let _ = fs::remove_file(snapshot);
@@ -142,12 +196,8 @@ fn save_snapshot(root: &Path, doc_path: &str, content: &str) -> Result<String, S
     Ok("saved".to_owned())
 }
 
-pub fn save_history_snapshot(app: &tauri::AppHandle, doc_path: &str, content: &str) -> Result<String, String> {
-    save_snapshot(&history_root(app)?, doc_path, content)
-}
-
 fn list_snapshots(root: &Path, doc_path: &str) -> Result<Vec<HistorySnapMeta>, String> {
-    let _guard = HISTORY_LOCK.lock().map_err(|e| format!("锁定历史失败: {e}"))?;
+    let _guard = lock_history(lock_deadline())?;
     let dir = history_dir(root, doc_path);
     let snaps = scan_snapshots(&dir).map_err(|e| format!("扫描历史快照失败: {e}"))?;
     let mut out = Vec::with_capacity(snaps.len());
@@ -170,21 +220,35 @@ pub async fn history_list(app: tauri::AppHandle, doc_path: String) -> Result<Vec
 
 #[tauri::command]
 pub fn history_read(app: tauri::AppHandle, doc_path: String, ts: u64) -> Result<String, String> {
-    let _guard = HISTORY_LOCK.lock().map_err(|e| format!("锁定历史失败: {e}"))?;
+    let _guard = lock_history(lock_deadline())?;
     let dir = history_dir(&history_root(&app)?, &doc_path);
     fs::read_to_string(dir.join(format!("{ts}.md"))).map_err(|e| format!("读取快照失败: {e}"))
 }
 
 #[tauri::command]
-pub fn history_snap(app: tauri::AppHandle, doc_path: String, content: String) -> Result<String, String> {
-    save_history_snapshot(&app, &doc_path, &content)
+pub async fn history_snap(
+    app: tauri::AppHandle,
+    doc_path: String,
+    content: String,
+    kind: Option<String>,
+) -> Result<String, String> {
+    // 老调用方只在恢复前备份。关闭时补存的正文由前端显式标为 doc。
+    let kind = match kind.as_deref() {
+        None | Some("backup") => SnapshotKind::Backup,
+        Some("doc") => SnapshotKind::Doc,
+        _ => return Err("未知的快照类型".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        save_snapshot(&history_root(&app)?, &doc_path, &content, kind, now_ms())
+    })
+    .await
+    .map_err(|e| format!("保存快照任务异常: {e}"))?
 }
 
 #[tauri::command]
 pub fn history_clear(app: tauri::AppHandle, doc_path: String) -> Result<(), String> {
-    let _guard = HISTORY_LOCK.lock().map_err(|e| format!("锁定历史失败: {e}"))?;
     let root = history_root(&app)?;
-    let _lock = lock_root(&root)?;
+    let _lock = lock_root(&root, lock_deadline())?;
     let dir = history_dir(&root, &doc_path);
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("清空历史失败: {e}")),
@@ -213,6 +277,9 @@ fn move_history(root: &Path, src: &Path, new_path: &str) -> Result<(), String> {
         }
         atomic_write_file(&dst.join(format!("{ts}.md")), &bytes).map_err(|e| format!("迁移快照失败: {e}"))?;
         target.snaps.push(ts);
+        if idx.last_doc_snap_ts == Some(old) {
+            target.last_doc_snap_ts = target.last_doc_snap_ts.max(Some(ts));
+        }
     }
     target.snaps.sort_unstable();
     save_index(&dst, &target)?;
@@ -226,11 +293,10 @@ fn move_history(root: &Path, src: &Path, new_path: &str) -> Result<(), String> {
 }
 
 pub fn migrate_history(root: &Path, from: &str, to: &str, is_dir: bool) -> Result<(), String> {
-    let _guard = HISTORY_LOCK.lock().map_err(|e| format!("锁定历史失败: {e}"))?;
     if !root.exists() {
         return Ok(());
     }
-    let _lock = lock_root(root)?;
+    let _lock = lock_root(root, lock_deadline())?;
     if !is_dir {
         let src = history_dir(root, from);
         return if src.is_dir() { move_history(root, &src, to) } else { Ok(()) };
@@ -270,6 +336,7 @@ pub fn draft_save(
     id: String,
     path: Option<String>,
     content: String,
+    base_fingerprint: Option<String>,
 ) -> Result<(), String> {
     let dir = drafts_dir(&app)?;
     let safe_id: String = id.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
@@ -278,6 +345,7 @@ pub fn draft_save(
         path,
         content,
         saved_at: now_ms(),
+        base_fingerprint,
     };
     write_draft(&dir, &rec)
 }
@@ -333,7 +401,7 @@ mod tests {
         }
 
         fn save(&self, content: &str) -> Result<String, String> {
-            save_snapshot(&self.0, DOC, content)
+            save_snapshot(&self.0, DOC, content, SnapshotKind::Doc, now_ms())
         }
 
         fn list(&self) -> Vec<u64> {
@@ -349,6 +417,53 @@ mod tests {
 
     fn index(dir: &Path) -> HistoryIndex {
         serde_json::from_slice(&fs::read(dir.join("index.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn legacy_index_and_draft_have_no_fingerprint_or_timer() {
+        let idx: HistoryIndex = serde_json::from_str(r#"{"path":"a.md","snaps":[1]}"#).unwrap();
+        assert_eq!(idx.last_doc_snap_ts, None);
+        let draft: DraftRecord = serde_json::from_str(
+            r#"{"id":"a","path":null,"content":"原稿","savedAt":1}"#,
+        ).unwrap();
+        assert_eq!(draft.base_fingerprint, None);
+    }
+
+    #[test]
+    fn backups_never_start_or_extend_doc_timer() {
+        use SnapshotKind::*;
+        let root = TempDir::new();
+        let save = |content, kind, time| save_snapshot(&root.0, DOC, content, kind, time).unwrap();
+        assert_eq!(save("原稿", Backup, 100), "saved");
+        assert_eq!(index(&root.dir()).last_doc_snap_ts, None);
+        assert_eq!(save("正文", AutoDoc, 101), "saved");
+        assert_eq!(save("恢复前", Backup, 200), "saved");
+        assert_eq!(index(&root.dir()).last_doc_snap_ts, Some(101));
+        assert_eq!(save("下一稿", AutoDoc, 100 + DOC_INTERVAL_MS), "throttled");
+        assert_eq!(save("下一稿", AutoDoc, 101 + DOC_INTERVAL_MS), "saved");
+        assert_eq!(save("下一稿", Doc, 102 + DOC_INTERVAL_MS), "unchanged");
+    }
+
+    #[test]
+    fn unchanged_doc_records_backup_timestamp_in_index() {
+        let root = TempDir::new();
+        assert_eq!(save_snapshot(&root.0, DOC, "正文", SnapshotKind::Backup, 100).unwrap(), "saved");
+        assert_eq!(index(&root.dir()).last_doc_snap_ts, None);
+        assert_eq!(save_snapshot(&root.0, DOC, "正文", SnapshotKind::Doc, 200).unwrap(), "unchanged");
+        let idx = index(&root.dir());
+        assert_eq!(idx.snaps, [100]);
+        assert_eq!(idx.last_doc_snap_ts, Some(100));
+    }
+
+    #[test]
+    fn renews_original_before_retention_removes_it() {
+        let root = TempDir::new();
+        let now = HIST_MAX_AGE_MS + 100;
+        save_snapshot(&root.0, DOC, "A", SnapshotKind::Doc, 101).unwrap();
+        save_snapshot(&root.0, DOC, "A", SnapshotKind::Backup, now).unwrap();
+        save_snapshot(&root.0, DOC, "B", SnapshotKind::AutoDoc, now + 1).unwrap();
+        assert_eq!(root.list(), [now + 1, now]);
+        assert_eq!(fs::read_to_string(root.dir().join(format!("{now}.md"))).unwrap(), "A");
     }
 
     #[test]
@@ -405,7 +520,7 @@ mod tests {
         for &ts in &snaps {
             fs::write(dir.join(format!("{ts}.md")), "旧").unwrap();
         }
-        save_index(&dir, &HistoryIndex { path: DOC.to_owned(), snaps: snaps.clone() }).unwrap();
+        save_index(&dir, &HistoryIndex { path: DOC.to_owned(), snaps: snaps.clone(), last_doc_snap_ts: None }).unwrap();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -425,6 +540,24 @@ mod tests {
     }
 
     #[test]
+    fn history_locks_time_out_without_writing_snapshots() {
+        use std::time::Duration;
+        let root = TempDir::new();
+        let held = fs::File::create_new(root.0.join(".history.lock")).unwrap();
+        held.try_lock().unwrap();
+        let start = Instant::now();
+        let err = save_snapshot_until(&root.0, DOC, "正文", SnapshotKind::Doc, 1,
+            start + Duration::from_millis(60)).unwrap_err();
+        assert!(err.contains("历史记录") && err.contains("稍后重试"), "{err}");
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!root.dir().exists());
+        drop(held);
+        let _guard = lock_history(lock_deadline()).unwrap();
+        assert!(lock_history(Instant::now()).unwrap_err().contains("稍后重试"));
+    }
+
+    #[test]
     fn parallel_writers_do_not_overwrite_each_other() {
         let root = TempDir::new();
         std::thread::scope(|scope| {
@@ -441,7 +574,10 @@ mod tests {
     #[test]
     fn draft_replacement_is_complete_and_cleans_temporary_files() {
         let root = TempDir::new();
-        let mut rec = DraftRecord { id: "draft".into(), path: None, content: "第一版内容很长".into(), saved_at: now_ms() };
+        let mut rec = DraftRecord {
+            id: "draft".into(), path: None, content: "第一版内容很长".into(),
+            saved_at: now_ms(), base_fingerprint: Some("abc".into()),
+        };
         let path = root.0.join("draft.json");
         write_draft(&root.0, &rec).unwrap();
         rec.content = "短".into();
@@ -456,6 +592,7 @@ mod tests {
         write_draft(&root.0, &rec).unwrap();
         let saved: DraftRecord = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(saved.content, "短");
+        assert_eq!(saved.base_fingerprint.as_deref(), Some("abc"));
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
 
@@ -465,7 +602,7 @@ mod tests {
         let doc = "notes/More/B.md";
         let other = "notes-old/c.md";
         for path in [DOC, doc, other] {
-            save_snapshot(&root.0, path, path).unwrap();
+            save_snapshot(&root.0, path, path, SnapshotKind::Doc, now_ms()).unwrap();
         }
         migrate_history(&root.0, "notes", "work", true).unwrap();
         for (old, new) in [(DOC, "work/a.md"), (doc, "work/More/B.md"), (other, other)] {

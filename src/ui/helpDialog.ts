@@ -91,7 +91,7 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'filePlus', name: '多标签页', desc: '顶部可以同时打开多篇文档，点标签切换，标签上的小圆点表示有未保存修改。', kbd: 'Ctrl+N', try: () => { closeHelp(); d().createTab(); }, tryLabel: '新建' },
     { icon: 'search', name: '搜索整个文件夹', desc: '输入关键词后按回车，点击结果就能跳到对应位置。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); }, tryLabel: '试一下' },
     { icon: 'command', name: '万能命令面板', desc: '所有功能都在这一个框里：输入命令名、文件名或皮肤名（支持实时预览），回车即可执行。', kbd: 'Ctrl+K / Ctrl+Shift+P', try: () => { closeHelp(); d().openCmdPalette(); }, tryLabel: '打开' },
-    { icon: 'history', name: '版本时光机', desc: '每次保存自动留档，随时红绿 Diff 对比并一键恢复，恢复后还能 Ctrl+Z 撤回。', try: () => { closeHelp(); d().openHistoryDialog(); }, tryLabel: '打开' },
+    { icon: 'history', name: '版本时光机', desc: '写作时定期留档，手动保存和关闭时保留最新版本。可以对比改动、一键恢复，也能按 Ctrl+Z 撤回。', try: () => { closeHelp(); d().openHistoryDialog(); }, tryLabel: '打开' },
     { icon: 'palette', name: '6 套精品皮肤切换', desc: '青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟，支持右下角调色盘悬停预览、一键明暗切换与跟随系统深浅色。', kbd: 'Ctrl+Shift+D', try: () => { closeHelp(); d().openCmdPalette('皮肤'); }, tryLabel: '切皮肤' },
     { icon: 'external', name: '在线更新 + 手动兜底', desc: '点击底部版本号或按 Ctrl+K 搜「检查更新」随时核验；自动更新失效时无缝切换至手动下载安装。', try: () => { closeHelp(); void d().openUpdateDialog(true); }, tryLabel: '检查更新' },
   ],

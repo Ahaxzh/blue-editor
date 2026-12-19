@@ -20,12 +20,13 @@ import {
   MathInline,
   RawHtmlBlock,
   ResizableImage,
+  refreshEditorImages,
   SmartClipboard,
 } from './extensions';
 import { SlashMenuController } from './slash';
 import { BubbleToolbarController, TableToolbarController } from './table-bar';
-import { bridge } from '../services/bridge';
-import { editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
+import { bridge, type AppSettings } from '../services/bridge';
+import { isAllowedImage, editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
 
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
 
@@ -42,6 +43,10 @@ export interface EditorHostOptions {
   tableBarEl: HTMLElement;
   bubbleBarEl: HTMLElement;
   getDocPath: () => string | null;
+  getTabId?: () => string;
+  getAssetOptions?: () => Pick<AppSettings, 'assetDirMode' | 'assetDirName'>;
+  onSharedAsset?: (docPath: string) => void;
+  canInsertImage?: () => boolean;
   isTypewriter: () => boolean;
   isFocusMode: () => boolean;
   onChange: () => void;
@@ -145,31 +150,56 @@ export function createBlueEditor(opts: EditorHostOptions) {
     });
   };
 
-  const handleImageFiles = async (editor: Editor, files: File[]) => {
+  let generation = 0;
+  const imageTasks = new Set<Promise<boolean>>();
+  async function insertImages(editor: Editor, files: File[]) {
     const docPath = opts.getDocPath();
+    const tabId = opts.getTabId?.();
+    const started = generation;
+    const asset = opts.getAssetOptions?.() ?? {};
+    const checkTarget = () => {
+      if (editor.isDestroyed || started !== generation || opts.getTabId?.() !== tabId || opts.getDocPath() !== docPath) {
+        throw new Error('文档已切换，请回到原文重新插入图片');
+      }
+    };
     for (const f of files) {
       if (!f.type.startsWith('image/')) continue;
       const { name, bytes } = await compressImageIfNeeded(f);
-      let src = '';
+      checkTarget();
+      let src: string;
       if (docPath) {
-        try {
-          src = await bridge.saveAsset(docPath, name, bytes);
-        } catch (err) {
-          opts.onToast(`保存图片失败: ${err}`);
-          continue;
-        }
+        const raw = await bridge.saveAsset(docPath, name, bytes, asset);
+        if (asset.assetDirMode === 'shared') opts.onSharedAsset?.(docPath);
+        src = raw.split('/').map(part => encodeURIComponent(part).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
       } else {
         // 未保存文档先转为 data URL，保存后可继续使用
         const blob = new Blob([bytes as unknown as BlobPart], { type: name.endsWith('.webp') ? 'image/webp' : f.type });
-        src = await new Promise<string>((res) => {
+        src = await new Promise<string>((res, reject) => {
           const reader = new FileReader();
+          reader.onerror = reader.onabort = () => reject(new Error('无法读取图片，请重试'));
           reader.onload = () => res(String(reader.result || ''));
           reader.readAsDataURL(blob);
         });
       }
-      editor.chain().focus().setImage({ src, alt: name }).run();
+      checkTarget();
+      if (!src || !isAllowedImage(src)) throw new Error('未命名文档只能嵌入 PNG、JPEG、GIF 或 WebP 图片');
+      if (!editor.chain().focus().setImage({ src, alt: name }).run()) throw new Error('请换个位置插入图片');
     }
-  };
+  }
+
+  function handleImageFiles(editor: Editor, files: File[]) {
+    if (opts.canInsertImage?.() === false) return;
+    const task = insertImages(editor, files).then(() => true, err => {
+      opts.onToast(`插入图片失败：${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    });
+    imageTasks.add(task);
+    void task.finally(() => imageTasks.delete(task));
+  }
+
+  function refreshImages() {
+    refreshEditorImages(editor.view.dom, opts.getDocPath());
+  }
 
   const editor = new Editor({
     element: opts.element,
@@ -196,6 +226,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       TaskItem.configure({ nested: true }),
       ResizableImage.configure({
         inline: false,
+        allowBase64: true,
         getDocPath: opts.getDocPath,
       }),
       MathInline,
@@ -316,6 +347,9 @@ export function createBlueEditor(opts: EditorHostOptions) {
   return {
     editor,
     cancelScroll,
+    refreshImages,
+    invalidateImages() { generation++; },
+    async waitForImages() { return (await Promise.all(imageTasks)).every(Boolean); },
     blockAnchors(lines: BlockLine[]): PreviewAnchor[] {
       const selected = new Map<number, number>();
       for (let i = 0; i < lines.length; i += Math.ceil(lines.length / 500)) selected.set(lines[i].index, lines[i].line);
@@ -330,6 +364,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
     setMarkdown(md: string, targetScrollTop = 0): number {
+      generation++;
       cancelScroll();
       const t0 = performance.now();
       suppressChange = true;
@@ -343,6 +378,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
           plugins: editor.state.plugins,
         });
         editor.view.updateState(fresh);
+        refreshImages();
       } finally {
         suppressChange = false;
       }
@@ -362,6 +398,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       return Math.round((performance.now() - t0) * 10) / 10;
     },
     replaceMarkdownUndoable(md: string): void {
+      generation++;
       const doc = createDocument(markdownToEditorHtml(md), editor.schema);
       cancelScroll();
       // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。

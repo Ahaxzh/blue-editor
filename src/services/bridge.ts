@@ -18,6 +18,14 @@ export interface ReadFileResp {
   content: string;
   encoding: string;
   eol: 'LF' | 'CRLF';
+  fingerprint?: string;
+}
+
+export type SaveMode = 'manual' | 'auto' | 'auto-close';
+export interface WriteFileResp {
+  fingerprint: string;
+  snapshotStatus: 'saved' | 'unchanged' | 'throttled' | 'failed';
+  snapshotError?: string | null;
 }
 
 export interface ExternalFileChangeEvent {
@@ -56,6 +64,7 @@ export interface DraftRecord {
   path: string | null;
   content: string;
   savedAt: number;
+  baseFingerprint?: string | null;
 }
 
 export interface CustomThemeMeta {
@@ -66,6 +75,10 @@ export interface CustomThemeMeta {
 }
 
 export interface AppSettings {
+  autoSave?: boolean;
+  assetDirMode?: 'per-doc' | 'shared';
+  assetDirName?: string;
+  showReadingTime?: boolean;
   skin?: SkinId;
   /** 明暗模式：浅色 / 深色 / 跟随系统（默认跟随当前皮肤） */
   themeMode?: ThemeMode;
@@ -105,6 +118,9 @@ export interface AppSettings {
   restoreSession?: boolean;
   lastSession?: LastSession | null;
 }
+
+let settingsLoadFailed = false;
+export const wasSettingsLoadFailed = () => settingsLoadFailed;
 
 const pendingSettings = new Set<Promise<void>>();
 
@@ -244,7 +260,7 @@ export const bridge = {
 
   async sessionSave(session: LastSession): Promise<boolean> {
     if (isTauri()) return invoke<boolean>('session_save', { session });
-    if (readLocalSettings().restoreSession !== true) return false;
+    if (readLocalSettings()?.restoreSession !== true) return false;
     await bridge.settingsSet({ lastSession: session });
     return true;
   },
@@ -282,9 +298,12 @@ export const bridge = {
     return invoke<ReadFileResp>('read_text_file', { path });
   },
 
-  async writeTextFile(path: string, content: string, eol: 'LF' | 'CRLF' = 'LF'): Promise<void> {
-    if (!isTauri()) return;
-    await invoke('write_text_file', { path, content, eol });
+  async writeTextFile(path: string, content: string, eol: 'LF' | 'CRLF' = 'LF', opts: {
+    saveMode?: SaveMode; expectedFingerprint?: string | null; allowCreate?: boolean; createOnly?: boolean;
+  } = {}): Promise<WriteFileResp> {
+    if (!isTauri()) return { fingerprint: '', snapshotStatus: 'unchanged' };
+    const { saveMode = 'manual', expectedFingerprint = null, allowCreate = false, createOnly = false } = opts;
+    return invoke<WriteFileResp>('write_text_file', { path, content, eol, saveMode, expectedFingerprint, allowCreate, createOnly });
   },
 
   /** 监听磁盘文件的外部变更；失败只影响提示，不影响正常编辑 */
@@ -355,8 +374,9 @@ export const bridge = {
     return invoke<SearchHit[]>('search_workspace', { root, query, limit });
   },
 
-  async saveAsset(docPath: string, fileName: string, bytes: Uint8Array): Promise<string> {
-    return invoke<string>('save_asset', { docPath, fileName, bytes: Array.from(bytes) });
+  async saveAsset(docPath: string, fileName: string, bytes: Uint8Array, opts: Pick<AppSettings, 'assetDirMode' | 'assetDirName'> = {}): Promise<string> {
+    const { assetDirMode = 'per-doc', assetDirName = 'assets' } = opts;
+    return invoke<string>('save_asset', { docPath, fileName, bytes: Array.from(bytes), assetDirMode, assetDirName });
   },
 
   async readImageBase64(path: string): Promise<{ mime: string; base64: string }> {
@@ -372,9 +392,9 @@ export const bridge = {
     return invoke<string>('history_read', { docPath, ts });
   },
 
-  async historySnap(docPath: string, content: string): Promise<'saved' | 'unchanged'> {
+  async historySnap(docPath: string, content: string, kind?: 'doc' | 'backup'): Promise<'saved' | 'unchanged'> {
     if (!isTauri()) return 'unchanged';
-    return invoke<'saved' | 'unchanged'>('history_snap', { docPath, content });
+    return invoke<'saved' | 'unchanged'>('history_snap', { docPath, content, kind });
   },
 
   async historyClear(docPath: string): Promise<void> {
@@ -382,9 +402,9 @@ export const bridge = {
     await invoke('history_clear', { docPath });
   },
 
-  async draftSave(id: string, path: string | null, content: string): Promise<void> {
+  async draftSave(id: string, path: string | null, content: string, baseFingerprint: string | null = null): Promise<void> {
     if (!isTauri()) return;
-    await invoke('draft_save', { id, path, content });
+    await invoke('draft_save', { id, path, content, baseFingerprint });
   },
 
   async draftClear(id: string): Promise<void> {
@@ -398,11 +418,13 @@ export const bridge = {
   },
 
   async settingsGet(): Promise<AppSettings> {
-    if (!isTauri()) return readLocalSettings() ?? {};
     try {
-      return await invoke<AppSettings>('settings_get');
+      const value = isTauri() ? await invoke<AppSettings>('settings_get') : readLocalSettings();
+      if (!isPlainObject(value)) settingsLoadFailed = true;
+      return isPlainObject(value) ? value : {};
     } catch (e) {
       // 配置文件损坏时回退默认设置，确保界面正常启动，同时保留损坏原文件不被覆盖
+      settingsLoadFailed = true;
       console.error('读取设置失败，已回退默认设置：', e);
       return {};
     }
@@ -541,6 +563,15 @@ export const bridge = {
     } catch {
       return false;
     }
+  },
+
+  async onWindowCloseRequested(cb: (ev: { preventDefault: () => void }) => void | Promise<void>): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return getCurrentWindow().onCloseRequested(cb);
+  },
+
+  async windowDestroy(): Promise<void> {
+    if (isTauri()) await getCurrentWindow().destroy();
   },
 
   /** 关闭当前桌面窗口（纯浏览器环境安全跳过） */

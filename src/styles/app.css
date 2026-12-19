@@ -2858,6 +2858,8 @@ dialog::backdrop {
   gap: 10px;
 }
 
+#confirm-dialog .modal-foot { flex-wrap: wrap; }
+
 #confirm-message {
   max-height: 45vh;
   overflow: auto;
@@ -2875,7 +2877,9 @@ dialog::backdrop {
   color: var(--ui-text2);
 }
 
-#input-field {
+#set-asset-shared, #asset-hint { display: block; margin-top: 10px; color: var(--ui-text2); }
+#set-asset-error:empty { display: none; }
+#set-asset-name, #input-field {
   width: 100%;
   height: 36px;
   padding: 0 11px;
@@ -2889,7 +2893,7 @@ dialog::backdrop {
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
-#input-field:focus {
+#set-asset-name:focus, #input-field:focus {
   border-color: var(--ui-accent);
   box-shadow: var(--focus-ring);
 }

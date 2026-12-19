@@ -43,7 +43,7 @@ describe('时光机', () => {
     await vi.waitFor(() => expect(onRestored).toHaveBeenCalledWith('旧稿20', 'a', '/a.md'));
     expect(read).toHaveBeenCalledTimes(1);
     expect(read.mock.invocationCallOrder[0]).toBeLessThan(snap.mock.invocationCallOrder[0]);
-    expect(snap).toHaveBeenCalledWith('/a.md', '当前稿');
+    expect(snap).toHaveBeenCalledWith('/a.md', '当前稿', 'backup');
     expect(onRestored).toHaveBeenCalledTimes(1);
   });
 

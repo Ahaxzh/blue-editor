@@ -1,9 +1,22 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { fileUrlToPath, resolveImageDisplaySrc, resolveLocalFilePath } from '../bridge';
+import { bridge, fileUrlToPath, resolveImageDisplaySrc, resolveLocalFilePath } from '../bridge';
 
 const share = '\\\\server\\share';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('重建文件与两种历史快照的参数原样交给桌面端', async () => {
+  const invoke = vi.fn().mockResolvedValue('saved');
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+  const path = '/notes/a.md';
+  const opts = { saveMode: 'manual', allowCreate: true, createOnly: true, expectedFingerprint: null } as const;
+  await bridge.writeTextFile(path, '正文', 'LF', opts);
+  expect(invoke.mock.calls[0].slice(0, 2)).toEqual(['write_text_file', { path, content: '正文', eol: 'LF', ...opts }]);
+  for (const kind of ['doc', 'backup'] as const) {
+    await bridge.historySnap(path, '正文', kind);
+    expect(invoke.mock.calls.at(-1)?.slice(0, 2)).toEqual(['history_snap', { docPath: path, content: '正文', kind }]);
+  }
+});
 
 it.each([
   ['file://server/share/p.png', share + '\\p.png'],

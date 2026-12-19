@@ -9,12 +9,16 @@ export interface ConfirmDialogOptions {
   secondaryText?: string;
   cancelText?: string;
   danger?: boolean;
+  onCompare?: () => void;
 }
 
 export function showConfirmDialog(
   opts: ConfirmDialogOptions
 ): Promise<'primary' | 'secondary' | 'cancel'> {
   const dlg = $<HTMLDialogElement>('confirm-dialog');
+  if (dlg.open) return Promise.resolve('cancel');
+  const compareBtn = document.getElementById('confirm-btn-compare');
+  compareBtn?.classList.toggle('hidden', !opts.onCompare);
   const titleEl = $('confirm-title');
   const msgEl = $('confirm-message');
   const cancelBtn = $<HTMLButtonElement>('confirm-btn-cancel');
@@ -45,6 +49,7 @@ export function showConfirmDialog(
     let settled = false;
     const cleanup = () => {
       cancelBtn.removeEventListener('click', onCancel);
+      compareBtn?.removeEventListener('click', onCompare);
       secondaryBtn.removeEventListener('click', onSecondary);
       primaryBtn.removeEventListener('click', onPrimary);
       dlg.removeEventListener('close', onClose);
@@ -59,7 +64,12 @@ export function showConfirmDialog(
     const onPrimary = () => finish('primary');
     const onSecondary = () => finish('secondary');
     const onCancel = () => finish('cancel');
-    const onClose = () => finish('cancel');
+    const onClose = () => { if (!dlg.open) finish('cancel'); };
+    const onCompare = () => {
+      finish('cancel');
+      opts.onCompare?.();
+    };
+    compareBtn?.addEventListener('click', onCompare);
 
     cancelBtn.addEventListener('click', onCancel);
     secondaryBtn.addEventListener('click', onSecondary);
@@ -124,7 +134,7 @@ export function showInputDialog(opts: InputDialogOptions): Promise<string | null
     };
     const onOk = () => submit();
     const onCancel = () => finish(null);
-    const onClose = () => finish(null);
+    const onClose = () => { if (!dlg.open) finish(null); };
     const onInput = () => {
       if (!errorEl.classList.contains('hidden')) {
         errorEl.textContent = '';

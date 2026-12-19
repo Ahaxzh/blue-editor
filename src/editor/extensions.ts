@@ -1,6 +1,6 @@
 // 定制 ProseMirror / TipTap 扩展：KaTeX 行内/块级公式、Callout 提示框、增强代码块、可拖拽缩放图片、专业多格式剪贴板
 
-import { Extension, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
+import { Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
@@ -8,7 +8,7 @@ import { DOMSerializer } from '@tiptap/pm/model';
 import { common, createLowlight } from 'lowlight';
 import katex from 'katex';
 import { resolveImageDisplaySrc } from '../services/bridge';
-import { decodeRawHtmlB64, renderRawHtmlPreview } from '../services/markdown';
+import { decodeRawHtmlB64, isAllowedImage, renderRawHtmlPreview } from '../services/markdown';
 import { iconSvg } from '../utils/icons';
 
 export const lowlight = createLowlight(common);
@@ -709,7 +709,38 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
 }).configure({ lowlight });
 
 /** 可拖拽缩放图片（支持本地相对路径解析 + 右下角拖动实时调宽） */
+// 编辑器可能复用上篇文档的节点。只刷新显示地址，不把绝对路径写回正文。
+const imageSources = new WeakMap<HTMLImageElement, string>();
+function displayImage(img: HTMLImageElement, src: string, path: string | null) {
+  imageSources.set(img, src);
+  if (!isAllowedImage(src)) return img.removeAttribute('src');
+  const url = resolveImageDisplaySrc(src, path);
+  if (url !== img.getAttribute('src')) img.src = url;
+}
+
+export function refreshEditorImages(root: HTMLElement, path: string | null) {
+  root.querySelectorAll('img').forEach(img => {
+    const src = imageSources.get(img);
+    if (src) displayImage(img, src, path);
+  });
+}
+
 export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => string | null }>({
+  addInputRules() {
+    // Tiptap 的图片规则第 3 个捕获组是 src。建节点前拒绝，才能保留原文。
+    return this.parent().map(rule => new InputRule({
+      find: rule.find,
+      handler: props => isAllowedImage(props.match[3]) ? rule.handler(props) : null,
+    }));
+  },
+  parseHTML() {
+    return [{ tag: 'img[src]', getAttrs: el => isAllowedImage(el.getAttribute('src') || '') ? {} : false }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    // 复制或导出时也校验，避免手输的图片语法绕过粘贴检查。
+    if (!isAllowedImage(String(HTMLAttributes.src || ''))) return ['span', {}, String(HTMLAttributes.alt || '')];
+    return ['img', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)];
+  },
   addOptions() {
     return {
       ...this.parent?.(),
@@ -739,7 +770,7 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
       const applySrc = (n: typeof node) => {
         const rawSrc = String(n.attrs.src || '');
         const docPath = this.options.getDocPath?.() ?? null;
-        img.src = resolveImageDisplaySrc(rawSrc, docPath);
+        displayImage(img, rawSrc, docPath);
         img.alt = String(n.attrs.alt || '');
         if (n.attrs.width) img.style.width = `${parseInt(String(n.attrs.width), 10)}px`;
         else img.style.width = '';
@@ -879,9 +910,9 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
 
       const renderPreview = () => {
         const raw = String(currentNode.attrs.raw || '');
-        preview.innerHTML = renderRawHtmlPreview(raw, (src) =>
-          resolveImageDisplaySrc(src, nodeOptions.getDocPath?.() ?? null)
-        );
+        preview.innerHTML = renderRawHtmlPreview(raw);
+        preview.querySelectorAll<HTMLImageElement>('img[src]').forEach(img =>
+          displayImage(img, img.getAttribute('src')!, nodeOptions.getDocPath?.() ?? null));
         // 纯不可见锚点不留大空白，方便阅读又保留锚点能力
         dom.classList.toggle('is-anchor-only', /^(?:\s*<a\b[^>]*>\s*<\/a>\s*)+$/i.test(raw));
       };
