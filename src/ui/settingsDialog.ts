@@ -39,6 +39,7 @@ export interface SettingsDialogDeps {
   applyEditorWidth: (px: number, opts?: { fullWidth?: boolean; persist?: boolean }) => void;
   getDefaultEditorWidth: () => number;
   // 模式与侧栏
+  setImmersiveWing: (wing: 'mist' | 'desk') => void;
   setFocusMode: (on: boolean) => void;
   isFocusMode: () => boolean;
   setTypewriterMode: (on: boolean) => void;
@@ -82,14 +83,14 @@ export function syncSettingsDialog(): void {
   const lineHeight = d().getEditorLineHeight();
   const editorWidth = d().getEditorWidth();
   $<HTMLInputElement>('set-font-size').value = String(fontSize);
-  $('set-font-size-val').textContent = `${d().formatFontSizeLabel(fontSize)} px`;
+  $('set-font-size-val').textContent = d().formatFontSizeLabel(fontSize);
   document.querySelectorAll<HTMLElement>('[data-set-lh]').forEach((btn) => {
     btn.classList.toggle('active', Math.abs(Number(btn.dataset.setLh) - lineHeight) < 0.005);
   });
   const fullWidth = document.body.classList.contains('editor-full-width');
   $<HTMLInputElement>('set-editor-width').value = String(editorWidth);
   $<HTMLInputElement>('set-editor-width').disabled = fullWidth;
-  $('set-editor-width-val').textContent = fullWidth ? '全宽' : `${editorWidth} px`;
+  $('set-editor-width-val').textContent = $('pop-editor-width-val').textContent;
   $<HTMLInputElement>('set-editor-full-width').checked = fullWidth;
   renderSettingsThemeOptions();
   $<HTMLTextAreaElement>('set-custom-css').value = settings.customCss || '';
@@ -125,6 +126,9 @@ export function bindSettingsDialogEvents(): void {
   $<HTMLInputElement>('set-restore-session').addEventListener('change', (e) =>
     d().onRestoreSessionChange((e.target as HTMLInputElement).checked)
   );
+  document.querySelectorAll<HTMLElement>('[data-wing]').forEach(btn => {
+    btn.addEventListener('click', () => d().setImmersiveWing(btn.dataset.wing === 'desk' ? 'desk' : 'mist'));
+  });
   document.querySelectorAll<HTMLElement>('.settab').forEach((btn) => {
     btn.addEventListener('click', () => switchSettingsTab(btn.dataset.set as SettingsTab));
   });
@@ -173,12 +177,12 @@ export function bindSettingsDialogEvents(): void {
   });
   $('btn-editor-width-reset').addEventListener('click', () => {
     d().applyEditorWidth(d().getDefaultEditorWidth(), { fullWidth: false });
-    d().showToast(`正文版心已重置为 ${d().getDefaultEditorWidth()} px`);
+    d().showToast('正文版心已恢复默认');
   });
   $<HTMLInputElement>('set-editor-full-width').addEventListener('change', (e) => {
     const on = (e.target as HTMLInputElement).checked;
     d().applyEditorWidth(d().getEditorWidth(), { fullWidth: on });
-    d().showToast(on ? '正文已铺满全宽' : `已恢复自定义版心（${d().getEditorWidth()} px）`);
+    d().showToast(on ? '正文已铺满全宽' : '已恢复原来的版心');
   });
   $<HTMLSelectElement>('set-theme-select').addEventListener('change', (e) => {
     const id = (e.target as HTMLSelectElement).value;

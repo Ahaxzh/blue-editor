@@ -4,6 +4,140 @@ import { clearMirrors, sourceMirror } from './sourceMirror';
 type Point = [number, number];
 type Side = 0 | 1;
 
+export interface SplitResizerOptions {
+  container: HTMLElement;
+  resizer: HTMLElement;
+  minRatio?: number;
+  maxRatio?: number;
+  initialRatio?: number;
+  onChange?: (ratio: number) => void;
+  onCommit?: (ratio: number) => void;
+}
+
+export interface SplitResizerController {
+  getRatio(): number;
+  setRatio(ratio: number, commit?: boolean): void;
+  reset(commit?: boolean): void;
+  destroy(): void;
+}
+
+// 两个方向的手柄共用拖动生命周期；只在拖动时监听窗口，失焦或卸载也能清理。
+export function bindResizeDrag(handle: HTMLElement, start: (down: MouseEvent) => {
+  move(e: MouseEvent): void;
+  end(commit: boolean): void;
+}) {
+  const win = handle.ownerDocument.defaultView!;
+  const events = new AbortController();
+  let cancel: (() => void) | undefined;
+  function begin(down: MouseEvent) {
+    if (down.button !== 0 || cancel) return;
+    down.preventDefault();
+    const drag = start(down);
+    const session = new AbortController();
+    const options = { capture: true, signal: session.signal };
+    function finish(commit: boolean) {
+      session.abort();
+      cancel = undefined;
+      drag.end(commit);
+    }
+    cancel = () => finish(false);
+    win.addEventListener('blur', cancel, options);
+    if (down.type === 'pointerdown') {
+      const id = (down as PointerEvent).pointerId;
+      const capture = id != null && handle.hasPointerCapture?.(id) === false && handle.isConnected;
+      if (capture && down.isTrusted) handle.setPointerCapture(id);
+      win.addEventListener('pointermove', e => { if (e.pointerId === id) drag.move(e); }, options);
+      win.addEventListener('pointerup', e => { if (e.pointerId === id) finish(true); }, options);
+      win.addEventListener('pointercancel', e => { if (e.pointerId === id) finish(false); }, options);
+      handle.addEventListener('lostpointercapture', e => { if (e.pointerId === id) finish(false); }, options);
+      session.signal.addEventListener('abort', () => {
+        if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
+      });
+    } else {
+      win.addEventListener('mousemove', drag.move, options);
+      win.addEventListener('mouseup', () => finish(true), options);
+    }
+  }
+  handle.addEventListener('pointerdown', begin, { signal: events.signal });
+  handle.addEventListener('mousedown', begin, { signal: events.signal });
+  return { cancel: () => cancel?.(), destroy() { cancel?.(); events.abort(); } };
+}
+
+export function attachSplitResizer(opts: SplitResizerOptions): SplitResizerController {
+  const { container, resizer } = opts;
+  const body = container.ownerDocument.body;
+  const limit = (value: number, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(value, 1)) : fallback;
+  const min = limit(opts.minRatio, .28);
+  const max = Math.max(min, limit(opts.maxRatio, .72));
+  const clamp = (value: number) => Math.max(min, Math.min(value, max));
+  let ratio = clamp(limit(opts.initialRatio, .5));
+  const percent = (value: number) => String(Math.round(value * 100));
+  resizer.setAttribute('role', 'separator');
+  resizer.setAttribute('aria-orientation', 'vertical');
+  resizer.setAttribute('aria-valuemin', percent(min));
+  resizer.setAttribute('aria-valuemax', percent(max));
+  resizer.tabIndex = 0;
+  const touchAction = resizer.style.touchAction;
+  resizer.style.touchAction = 'none';
+  function paint() {
+    container.style.setProperty('--split-left-ratio', String(ratio));
+    resizer.setAttribute('aria-valuenow', percent(ratio));
+  }
+  paint();
+  function setRatio(value: number, commit = false) {
+    if (!Number.isFinite(value)) return;
+    const next = clamp(value);
+    if (next !== ratio) {
+      ratio = next;
+      paint();
+      opts.onChange?.(ratio);
+    }
+    if (commit) opts.onCommit?.(ratio);
+  }
+  const reset = (commit = false) => setRatio(.5, commit);
+  const drag = bindResizeDrag(resizer, () => {
+    const initial = ratio;
+    body.classList.add('is-resizing-split');
+    return {
+      move(e) {
+        const { left, width } = container.getBoundingClientRect();
+        if (width > 0) setRatio((e.clientX - left) / width);
+      },
+      end(commit) {
+        body.classList.remove('is-resizing-split');
+        if (commit) opts.onCommit?.(ratio);
+        else setRatio(initial);
+      },
+    };
+  });
+  function keydown(e: KeyboardEvent) {
+    const step = e.shiftKey ? .05 : .02;
+    let value: number;
+    switch (e.key) {
+      case 'ArrowLeft': value = Number((ratio - step).toFixed(8)); break;
+      case 'ArrowRight': value = Number((ratio + step).toFixed(8)); break;
+      case 'Home': value = min; break;
+      case 'End': value = max; break;
+      case 'Enter': case ' ': case 'Space': value = .5; break;
+      default: return;
+    }
+    e.preventDefault();
+    setRatio(value, true);
+  }
+  const doubleClick = () => reset(true);
+  resizer.addEventListener('keydown', keydown);
+  resizer.addEventListener('dblclick', doubleClick);
+  return {
+    getRatio: () => ratio, setRatio, reset,
+    destroy() {
+      drag.destroy();
+      resizer.style.touchAction = touchAction;
+      resizer.removeEventListener('keydown', keydown);
+      resizer.removeEventListener('dblclick', doubleClick);
+    },
+  };
+}
+
 export function scrollMap(points: Point[], a: number, b: number) {
   if (!(a > 0 && b > 0)) return [];
   const map: Point[] = [[0, 0]];

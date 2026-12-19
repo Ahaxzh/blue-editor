@@ -11,6 +11,8 @@ export interface HelpDialogDeps {
   showToast: (message: string) => void;
   toggleSourceMode: () => void;
   toggleSplitPane: (force?: boolean) => void;
+  toggleImmersive: () => void;
+  togglePeek: () => void;
   openFindBar: () => void;
   setFocusMode: (on: boolean) => void;
   isFocusMode: () => boolean;
@@ -63,16 +65,18 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'table', name: '表格悬浮操作条', desc: '鼠标点进表格任意单元格，上方浮现操作条，可增删行列、删表格，编辑就像表格软件一样顺手。' },
     { icon: 'image', name: '图片粘贴与缩放', desc: '直接 Ctrl+V 粘贴截图会自动压缩存本地；点中图片拖动右下角手柄即可缩放宽度。' },
     { icon: 'code', name: '源码视图', desc: '在所见即所得和纯 Markdown 源码之间切换，改完切回来立刻渲染。', kbd: 'Ctrl+/', try: () => { closeHelp(); d().toggleSourceMode(); }, tryLabel: '试一下' },
-    { icon: 'split', name: '左右分屏对照', desc: '一边写正文一边对照实时源码或纯净阅读视图，长文校对很顺手。', kbd: 'Ctrl+\\', try: () => { closeHelp(); d().toggleSplitPane(true); }, tryLabel: '试一下' },
+    { icon: 'split', name: '左右分屏对照', desc: '一边写，一边看源码或预览。拖动中线调整左右宽度，双击恢复等宽。选中中线后也能按左右键调整、按回车复位。', kbd: 'Ctrl+\\', try: () => { closeHelp(); d().toggleSplitPane(true); }, tryLabel: '试一下' },
     { icon: 'search', name: '页内查找替换', desc: '在当前文档里查找关键词，逐个或全部替换为新词。', kbd: 'Ctrl+F', try: () => { closeHelp(); d().openFindBar(); }, tryLabel: '试一下' },
   ],
   focus: [
+    { icon: 'layout', name: '沉浸模式', desc: '暂时收起侧栏，保留原来的行宽和分屏。宽屏单栏时，在「写作偏好」里选晨雾或书案。专注和打字机可单独开关。', kbd: 'F11', try: () => { closeHelp(); d().toggleImmersive(); } },
+    { icon: 'file', name: '大纲目录', desc: '按 Ctrl+J（Mac 用 ⌘J）打开目录。用 ↑ ↓ 选章节或段落，按 Enter 跳转，按 Esc 关闭。', kbd: 'Ctrl+J', try: () => { closeHelp(); d().togglePeek(); } },
     { icon: 'focus', name: '专注模式', desc: '只高亮你正在写的那一段，其余内容柔化淡出，连续打字时顶底栏自动调暗，减少干扰。', try: () => { closeHelp(); d().setFocusMode(!d().isFocusMode()); }, tryLabel: '试一下' },
     { icon: 'typewriter', name: '打字机模式', desc: '打字时光标所在行始终保持在屏幕中央并轻度高亮，写长文不用低头盯着屏幕最底边。', try: () => { closeHelp(); d().setTypewriterMode(!d().isTypewriterMode()); }, tryLabel: '试一下' },
     { icon: 'typography', name: '自由缩放字号', desc: '按住 Ctrl 滚动鼠标滚轮，或按 Ctrl++ / Ctrl+- 实时调节阅读字号，Ctrl+0 一键恢复默认。', kbd: 'Ctrl+滚轮', try: () => { closeHelp(); d().stepEditorFontSize(1); }, tryLabel: '放大试试' },
     { icon: 'check', name: '中文排版管家', desc: '一键自动修正中英文空格与标点（如「中文English」→「中文 English」），支持 Ctrl+Z 整批撤回。', kbd: 'Ctrl+Shift+T', try: () => { closeHelp(); d().runCnTypography(); }, tryLabel: '试一下' },
     { icon: 'sidebar', name: '侧栏 / 大纲', desc: '左侧文件树浏览与管理本地笔记，大纲页按标题快速跳转到文档任意位置。', kbd: 'Ctrl+B', try: () => { closeHelp(); d().toggleSidebar(); }, tryLabel: '打开' },
-    { icon: 'layout', name: '侧栏拖拽与版面排版', desc: '拖动侧栏右缘调宽，双击手柄复位；底部状态栏「版面排版」浮层可随时调节版心宽度、字号与三档行距。', try: () => { closeHelp(); d().toggleEditorFullWidth(); }, tryLabel: '试全宽' },
+    { icon: 'layout', name: '侧栏与写作偏好', desc: '拖动侧栏右缘调宽，双击复位。点右下角「写作偏好」可调版心、字号和行距。', try: () => { closeHelp(); d().toggleEditorFullWidth(); }, tryLabel: '试全宽' },
   ],
   publish: [
     { icon: 'publish', name: '一稿多发', desc: '同一篇文章一键复制成公众号（内联样式+外链脚注）、知乎、掘金的格式，到目标平台直接粘贴。', kbd: 'Ctrl+Shift+C', try: () => { closeHelp(); d().openPublishDialog('wechat'); }, tryLabel: '打开' },
@@ -85,8 +89,8 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'code', name: '自定义 CSS 主题', desc: '把 .css 放进本机 themes 目录，或直接在设置中心插入代码片段微调外观；写坏了可用命令面板一键重置。', try: () => { closeHelp(); void d().openSettingsDialog('appearance'); }, tryLabel: '去设置' },
     { icon: 'refresh', name: 'CSS 急救重置', desc: '自定义 CSS 写坏导致界面不可用时，按 Windows Ctrl+Alt+Shift+0 或 macOS ⌘⌥⇧0，无需进设置即可清空外部主题与内联 CSS。', kbd: 'Ctrl+Alt+Shift+0' },
     { icon: 'filePlus', name: '多标签页', desc: '顶部可以同时打开多篇文档，点标签切换，标签上的小圆点表示有未保存修改。', kbd: 'Ctrl+N', try: () => { closeHelp(); d().createTab(); }, tryLabel: '新建' },
-    { icon: 'search', name: '全文件夹毫秒搜索', desc: 'Rust 原生遍历整个笔记目录，输入关键词秒出命中位置，点结果直接跳转。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); }, tryLabel: '试一下' },
-    { icon: 'command', name: '万能命令面板', desc: '所有功能都在这一个框里：输入命令名、文件名或皮肤名（支持实时预览），回车即可执行。', kbd: 'Ctrl+K', try: () => { closeHelp(); d().openCmdPalette(); }, tryLabel: '打开' },
+    { icon: 'search', name: '搜索整个文件夹', desc: '输入关键词后按回车，点击结果就能跳到对应位置。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); }, tryLabel: '试一下' },
+    { icon: 'command', name: '万能命令面板', desc: '所有功能都在这一个框里：输入命令名、文件名或皮肤名（支持实时预览），回车即可执行。', kbd: 'Ctrl+K / Ctrl+Shift+P', try: () => { closeHelp(); d().openCmdPalette(); }, tryLabel: '打开' },
     { icon: 'history', name: '版本时光机', desc: '每次保存自动留档，随时红绿 Diff 对比并一键恢复，恢复后还能 Ctrl+Z 撤回。', try: () => { closeHelp(); d().openHistoryDialog(); }, tryLabel: '打开' },
     { icon: 'palette', name: '6 套精品皮肤切换', desc: '青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟，支持右下角调色盘悬停预览、一键明暗切换与跟随系统深浅色。', kbd: 'Ctrl+Shift+D', try: () => { closeHelp(); d().openCmdPalette('皮肤'); }, tryLabel: '切皮肤' },
     { icon: 'external', name: '在线更新 + 手动兜底', desc: '点击底部版本号或按 Ctrl+K 搜「检查更新」随时核验；自动更新失效时无缝切换至手动下载安装。', try: () => { closeHelp(); void d().openUpdateDialog(true); }, tryLabel: '检查更新' },

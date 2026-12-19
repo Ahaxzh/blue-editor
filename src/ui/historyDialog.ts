@@ -1,4 +1,4 @@
-// 版本时光机：历史快照列表、红绿逐行 Diff 与恢复
+// 版本时光机：历史快照列表、红绿逐行对比与恢复
 
 import DiffMatchPatch from 'diff-match-patch';
 import { bridge } from '../services/bridge';
@@ -13,137 +13,245 @@ export interface HistoryConfirmOptions {
 }
 
 export interface HistoryDialogDeps {
-  getActiveTab: () => { title: string; path: string | null } | null;
+  getActiveTab: () => { id: string; title: string; path: string | null } | null;
   getMarkdown: () => string;
-  /** 恢复后由 main 同步标签内容、未保存状态与标签栏 */
-  onRestored: (content: string) => void;
+  onRestored: (content: string, tabId: string, docPath: string) => void;
   showToast: (msg: string) => void;
   showConfirmDialog: (opts: HistoryConfirmOptions) => Promise<'primary' | 'secondary' | 'cancel'>;
 }
 
-let deps: HistoryDialogDeps | null = null;
-let selectedTs: number | null = null;
-
-function d(): HistoryDialogDeps {
-  if (!deps) throw new Error('版本时光机尚未初始化');
-  return deps;
+interface Session {
+  seq: number;
+  tabId: string;
+  docPath: string;
+  previewSeq: number;
+  selectedTs: number | null;
+  identical: boolean;
+  busy: boolean;
 }
+
+let deps: HistoryDialogDeps;
+let openSessionSeq = 0;
+let session: Session | null = null;
+const dialog = () => $<HTMLDialogElement>('history-dialog');
 
 export function initHistoryDialog(next: HistoryDialogDeps): void {
   deps = next;
 }
 
-/** 红绿逐行 Diff：旧内容红色删除，新内容绿色新增；时光机、AI 与外部冲突共用 */
+function current(s: Session): boolean {
+  const tab = deps.getActiveTab();
+  return s.seq === openSessionSeq && dialog().open && tab?.id === s.tabId && tab.path === s.docPath;
+}
+
+export function invalidateHistoryDialog(): void {
+  ++openSessionSeq;
+  session = null;
+  if (dialog().open) dialog().close();
+}
+
+function updateControls(s: Session): void {
+  const disabled = s.busy || s.selectedTs === null;
+  $<HTMLButtonElement>('btn-hist-restore').disabled = disabled || s.identical;
+  $<HTMLButtonElement>('btn-hist-clear').disabled = disabled;
+  dialog().setAttribute('closedby', s.busy ? 'none' : 'any');
+  dialog().querySelectorAll<HTMLButtonElement>('[data-close-dialog], .hist-item').forEach(btn => {
+    btn.disabled = s.busy;
+  });
+}
+
+function showTip(container: HTMLElement, message: string): void {
+  const tip = document.createElement('div');
+  tip.className = 'empty-tip';
+  tip.setAttribute('role', 'status');
+  tip.textContent = message;
+  container.replaceChildren(tip);
+}
+
+/** 旧内容红色删除，新内容绿色新增；时光机与外部冲突共用。 */
 export function renderDiffHtml(container: HTMLElement, oldText: string, newText: string): void {
+  if (oldText === newText) {
+    showTip(container, '与当前文档内容完全一致');
+    return;
+  }
   const dmp = new DiffMatchPatch();
+  // 极端情况下改为整段对比，不让逐行匹配占满主线程。
+  dmp.Diff_Timeout = 0.06;
   const { chars1, chars2, lineArray } = dmp.diff_linesToChars_(oldText, newText);
   const diffs = dmp.diff_main(chars1, chars2, false);
   dmp.diff_charsToLines_(diffs, lineArray);
-  container.replaceChildren();
-  let hasRows = false;
-  for (const [op, text] of diffs) {
-    for (const line of text.split('\n')) {
-      if (!line) continue;
-      hasRows = true;
+  let remaining = 0;
+  const chunks = diffs.map(([op, text]) => {
+    const lines = text.split('\n');
+    if (text.endsWith('\n')) lines.pop();
+    remaining += lines.length;
+    return { op, lines };
+  });
+  let chunk = 0, index = 0;
+  const more = document.createElement('button');
+  more.className = 'secondary-btn diff-more';
+  more.type = 'button';
+  const appendBatch = () => {
+    const fragment = document.createDocumentFragment();
+    for (let count = 0; count < 1200 && remaining; count++, remaining--) {
+      const { op, lines } = chunks[chunk];
       const row = document.createElement('div');
       row.className = `dl ${op === 1 ? 'add' : op === -1 ? 'del' : 'same'}`;
-      row.textContent = `${op === 1 ? '+ ' : op === -1 ? '- ' : '  '}${line}`;
-      container.appendChild(row);
+      row.textContent = `${op === 1 ? '+ ' : op === -1 ? '- ' : '  '}${lines[index++] || '␣'}`;
+      fragment.append(row);
+      if (index === lines.length) { chunk++; index = 0; }
     }
-  }
-  if (!hasRows) {
-    const tip = document.createElement('div');
-    tip.className = 'empty-tip';
-    tip.textContent = '与当前文档内容完全一致';
-    container.append(tip);
-  }
+    more.before(fragment);
+    if (remaining) more.textContent = `展开剩余 ${remaining} 行`;
+    else more.remove();
+  };
+  more.addEventListener('click', appendBatch);
+  container.replaceChildren(more);
+  appendBatch();
 }
 
-async function selectHistorySnap(docPath: string, ts: number, itemEl: HTMLElement): Promise<void> {
-  selectedTs = ts;
-  $('hist-list').querySelectorAll('.hist-item').forEach((el) => el.classList.remove('sel'));
-  itemEl.classList.add('sel');
+async function selectHistorySnap(s: Session, ts: number, item: HTMLButtonElement): Promise<void> {
+  if (!current(s) || s.busy) return;
+  const preview = ++s.previewSeq;
+  s.selectedTs = null;
+  updateControls(s);
+  $('hist-list').querySelectorAll<HTMLButtonElement>('.hist-item').forEach(btn => {
+    btn.classList.toggle('sel', btn === item);
+    btn.setAttribute('aria-pressed', String(btn === item));
+    btn.tabIndex = btn === item ? 0 : -1;
+  });
+  const diff = $('hist-diff');
+  showTip(diff, '正在读取快照…');
   try {
-    const snapText = await bridge.historyRead(docPath, ts);
-    renderDiffHtml($('hist-diff'), snapText, d().getMarkdown());
+    const snapText = await bridge.historyRead(s.docPath, ts);
+    if (!current(s) || preview !== s.previewSeq) return;
+    const markdown = deps.getMarkdown();
+    renderDiffHtml(diff, snapText, markdown);
+    s.identical = snapText === markdown;
+    s.selectedTs = ts;
+    updateControls(s);
   } catch (err) {
-    const tip = document.createElement('div');
-    tip.className = 'empty-tip';
-    tip.textContent = `读取快照失败: ${err}`;
-    $('hist-diff').replaceChildren(tip);
+    if (current(s) && preview === s.previewSeq) showTip(diff, `读取快照失败：${err}`);
   }
 }
 
 export async function openHistoryDialog(): Promise<void> {
-  const tab = d().getActiveTab();
+  const tab = deps.getActiveTab();
+  invalidateHistoryDialog();
   if (!tab?.path) {
-    d().showToast('未命名文档暂无版本时光机（保存后自动开始记录）');
+    deps.showToast('未命名文档暂无版本时光机（保存后自动开始记录）');
     return;
   }
-  const dlg = $<HTMLDialogElement>('history-dialog');
-  const listEl = $('hist-list');
-  const diffEl = $('hist-diff');
-  listEl.replaceChildren();
-  diffEl.replaceChildren();
-  selectedTs = null;
-
-  const snaps = await bridge.historyList(tab.path);
-  if (!snaps.length) {
-    const tip = document.createElement('div');
-    tip.className = 'empty-tip';
-    tip.textContent = '还没有历史快照';
-    const hint = document.createElement('small');
-    hint.textContent = '每次保存时，这里都会留下一份记录';
-    tip.append(hint);
-    diffEl.append(tip);
-  } else {
-    snaps.forEach((s, idx) => {
-      const div = document.createElement('div');
-      div.className = 'hist-item';
-      const date = document.createElement('div');
-      date.textContent = new Date(s.ts).toLocaleString();
-      const size = document.createElement('div');
-      size.className = 'muted-tip';
-      size.textContent = `${(s.size / 1024).toFixed(1)} KB${idx === 0 ? ' · 最新' : ''}`;
-      div.append(date, size);
-      div.addEventListener('click', () => void selectHistorySnap(tab.path!, s.ts, div));
-      listEl.appendChild(div);
+  const s: Session = {
+    seq: openSessionSeq, tabId: tab.id, docPath: tab.path, previewSeq: 0,
+    selectedTs: null, identical: false, busy: false,
+  };
+  session = s;
+  const list = $('hist-list');
+  const diff = $('hist-diff');
+  list.replaceChildren();
+  showTip(diff, '正在读取历史记录…');
+  updateControls(s);
+  dialog().showModal();
+  try {
+    const snaps = await bridge.historyList(s.docPath);
+    if (!current(s)) return;
+    if (!snaps.length) {
+      showTip(diff, '还没有历史快照，保存后这里会留下记录');
+      return;
+    }
+    snaps.forEach(({ ts, size }, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hist-item';
+      const date = document.createElement('span');
+      date.textContent = new Date(ts).toLocaleString();
+      const detail = document.createElement('span');
+      detail.className = 'muted-tip';
+      detail.textContent = `${(size / 1024).toFixed(1)} KB${idx === 0 ? ' · 最新' : ''}`;
+      btn.append(date, detail);
+      btn.addEventListener('click', () => void selectHistorySnap(s, ts, btn));
+      btn.addEventListener('keydown', e => {
+        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+        e.preventDefault();
+        const next = (e.key === 'ArrowUp' ? btn.previousElementSibling : btn.nextElementSibling) as HTMLButtonElement | null;
+        next?.focus();
+        next?.click();
+      });
+      list.append(btn);
     });
-    const first = listEl.firstElementChild as HTMLElement | null;
-    if (first) void selectHistorySnap(tab.path, snaps[0].ts, first);
+    await selectHistorySnap(s, snaps[0].ts, list.firstElementChild as HTMLButtonElement);
+  } catch (err) {
+    if (current(s)) showTip(diff, `读取历史记录失败：${err}`);
   }
-  dlg.showModal();
 }
 
-/** 绑定恢复与清空按钮（main 的 bindEvents 调用一次） */
-export function bindHistoryDialogEvents(): void {
-  $('btn-hist-restore').addEventListener('click', async () => {
-    const tab = d().getActiveTab();
-    if (!tab?.path || selectedTs === null) return;
-    const ts = selectedTs;
-    try {
-      await bridge.historySnap(tab.path, d().getMarkdown());
-      const content = await bridge.historyRead(tab.path, ts);
-      d().onRestored(content);
-      $<HTMLDialogElement>('history-dialog').close();
-      d().showToast('已恢复到所选历史版本');
-    } catch (err) {
-      d().showToast(`恢复失败: ${err}`);
+async function runAction(action: 'restore' | 'clear'): Promise<void> {
+  const s = session;
+  if (!s || !current(s) || s.busy || s.selectedTs === null || (action === 'restore' && s.identical)) return;
+  s.busy = true;
+  updateControls(s);
+  let failure = action === 'clear' ? '清空历史失败' : '读取快照失败';
+  try {
+    if (action === 'clear') {
+      const choice = await deps.showConfirmDialog({
+        title: '清空版本历史',
+        message: `确定清空「${deps.getActiveTab()!.title}」的全部历史快照吗？清空后无法恢复。`,
+        primaryText: '确认清空', cancelText: '取消', danger: true,
+      });
+      if (choice !== 'primary' || !current(s)) return;
+      await bridge.historyClear(s.docPath);
+      if (!current(s)) return;
+      invalidateHistoryDialog();
+      deps.showToast('已清空版本历史');
+      return;
     }
+    // 新备份可能挤掉最老的一份，必须先读出所选版本。
+    const content = await bridge.historyRead(s.docPath, s.selectedTs);
+    if (!current(s)) return;
+    const markdown = deps.getMarkdown();
+    if (content === markdown) {
+      s.identical = true;
+      renderDiffHtml($('hist-diff'), content, markdown);
+      return;
+    }
+    failure = '备份当前稿失败，已停止恢复，正文未改动';
+    await bridge.historySnap(s.docPath, markdown);
+    if (!current(s)) return;
+    if (deps.getMarkdown() !== markdown) {
+      showTip($('hist-diff'), '正文已变化，请重新选择快照再恢复');
+      s.selectedTs = null;
+      return;
+    }
+    // 先解除模态限制，源码框才能获得焦点并保留原生撤销记录。
+    invalidateHistoryDialog();
+    failure = '恢复失败';
+    try {
+      deps.onRestored(content, s.tabId, s.docPath);
+      deps.showToast('已恢复到所选历史版本');
+    } catch (err) {
+      deps.showToast(`${failure}：${err}`);
+    }
+  } catch (err) {
+    if (!current(s)) return;
+    const message = `${failure}：${err}`;
+    showTip($('hist-diff'), message);
+    deps.showToast(message);
+  } finally {
+    if (current(s)) {
+      s.busy = false;
+      updateControls(s);
+    }
+  }
+}
+
+export function bindHistoryDialogEvents(): void {
+  const dlg = dialog();
+  dlg.addEventListener('cancel', e => { if (session?.busy) e.preventDefault(); });
+  dlg.addEventListener('close', () => {
+    // 旧弹窗的关闭事件可能晚于下一次打开。
+    if (!dlg.open && session) invalidateHistoryDialog();
   });
-  $('btn-hist-clear').addEventListener('click', async () => {
-    const tab = d().getActiveTab();
-    if (!tab?.path) return;
-    const choice = await d().showConfirmDialog({
-      title: '清空版本历史',
-      message: `确定清空「${tab.title}」的全部历史快照吗？清空后无法恢复。`,
-      primaryText: '确认清空',
-      cancelText: '取消',
-      danger: true,
-    });
-    if (choice !== 'primary') return;
-    await bridge.historyClear(tab.path);
-    $<HTMLDialogElement>('history-dialog').close();
-    d().showToast('已清空版本历史');
-  });
+  $('btn-hist-restore').addEventListener('click', () => void runAction('restore'));
+  $('btn-hist-clear').addEventListener('click', () => void runAction('clear'));
 }

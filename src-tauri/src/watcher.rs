@@ -37,12 +37,25 @@ struct WatchedFile {
     fs_path: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+struct InternalWrite {
+    until: Instant,
+    fingerprint: u64,
+}
+
+// 比对实际写入的字节，包括换行符，避免把相同长度的外部修改误认成自身保存。
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 #[derive(Default)]
 struct Shared {
     /// 父目录键 -> (真实父目录, 文件名键 -> 监听信息)
     dirs: HashMap<String, (PathBuf, HashMap<String, WatchedFile>)>,
-    /// 文件键 -> 内部写入抑制截止时间
-    suppress: HashMap<String, Instant>,
+    /// 文件键 -> 本次写入指纹与截止时间
+    suppress: HashMap<String, InternalWrite>,
 }
 
 impl Shared {
@@ -145,17 +158,18 @@ impl FileWatcherState {
             .clone()
     }
 
-    /// 登记一次内部写入：在短时间内抑制该路径的外部变更事件，防止自己保存触发提示
-    pub fn mark_internal_write(&self, path: &Path) {
+    /// 使用保存时的原始字节，不回读可能已经被其他程序修改的文件。
+    pub fn mark_internal_write(&self, path: &Path, bytes: &[u8]) {
+        let fingerprint = fingerprint(bytes);
         let key = file_key_of(path);
         let shared = self.shared_arc();
         let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        shared.suppress.retain(|_, until| *until > now);
-        shared.suppress.insert(
-            key,
-            now + Duration::from_millis(INTERNAL_WRITE_SUPPRESS_MS),
-        );
+        shared.suppress.retain(|_, write| write.until > now);
+        shared.suppress.insert(key, InternalWrite {
+            until: now + Duration::from_millis(INTERNAL_WRITE_SUPPRESS_MS),
+            fingerprint,
+        });
     }
 
     fn watch_impl(&self, path: &str, sink: Sink) -> Result<(), String> {
@@ -262,15 +276,6 @@ impl FileWatcherState {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn is_suppressed(&self, path: &Path) -> bool {
-        let key = file_key_of(path);
-        let shared = self.shared_arc();
-        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        shared.suppress.retain(|_, until| *until > now);
-        shared.suppress.contains_key(&key)
-    }
 }
 
 impl Inner {
@@ -300,6 +305,8 @@ fn dispatcher_loop(sink: Sink, shared: Arc<Mutex<Shared>>, rx: Receiver<notify::
     let mut pending: HashMap<String, Instant> = HashMap::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(40)) {
+            // 读取文件核对指纹也可能触发访问事件，不能因此反复通知。
+            Ok(Ok(event)) if event.kind.is_access() => {}
             Ok(Ok(event)) => {
                 let now = Instant::now();
                 for key in matching_file_keys(&shared, &event.paths) {
@@ -357,24 +364,29 @@ fn change_kind(result: std::io::Result<fs::Metadata>) -> Option<&'static str> {
 }
 
 fn emit_for_key(sink: &Sink, shared: &Arc<Mutex<Shared>>, key: &str) {
-    let fs_path = {
+    let (fs_path, check_content) = {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        guard.suppress.retain(|_, until| *until > now);
-        if guard.suppress.contains_key(key) {
-            return;
-        }
+        guard.suppress.retain(|_, write| write.until > now);
         let Some(file) = guard.file(key) else { return };
-        file.fs_path.clone()
+        (file.fs_path.clone(), guard.suppress.contains_key(key))
     };
     let Some(kind) = change_kind(fs::metadata(&fs_path)) else {
         return;
+    };
+    // 不持锁读盘。文件删除或暂时无法读取时，不能假定它还是保存时的内容。
+    let current = if check_content && kind == "modified" {
+        fs::read(&fs_path).ok().map(|bytes| fingerprint(&bytes))
+    } else {
+        None
     };
     // 网络查询期间可能有人关闭标签页或保存文件，发送前再检查一次。
     let displays = {
         let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         let Some(file) = guard.file(key) else { return };
-        if guard.suppress.get(key).is_some_and(|until| *until > Instant::now()) {
+        if guard.suppress.get(key).is_some_and(|write| {
+            write.until > Instant::now() && Some(write.fingerprint) == current
+        }) {
             return;
         }
         file.displays.clone()
@@ -501,11 +513,25 @@ mod tests {
         fs::write(&file, "v1").unwrap();
 
         let state = FileWatcherState::default();
-        state.mark_internal_write(&file);
-        assert!(state.is_suppressed(&file), "写盘后应立即抑制自身事件");
-
-        std::thread::sleep(Duration::from_millis(INTERNAL_WRITE_SUPPRESS_MS + 100));
-        assert!(!state.is_suppressed(&file), "抑制窗口过期后应恢复事件");
+        state.watch_impl(file.to_str().unwrap(), Arc::new(|_| {})).unwrap();
+        let shared = state.shared_arc();
+        let key = file_key_of(&file);
+        let (tx, rx) = channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event.kind).unwrap());
+        state.mark_internal_write(&file, b"v1");
+        emit_for_key(&sink, &shared, &key);
+        assert!(rx.try_recv().is_err(), "内容一致时应忽略自身事件");
+        fs::write(&file, "v2").unwrap();
+        emit_for_key(&sink, &shared, &key);
+        assert_eq!(rx.try_recv().unwrap(), "modified");
+        assert!(shared.lock().unwrap().suppress[&key].until > Instant::now());
+        fs::remove_file(&file).unwrap();
+        emit_for_key(&sink, &shared, &key);
+        assert_eq!(rx.try_recv().unwrap(), "removed");
+        fs::write(&file, "v1").unwrap();
+        shared.lock().unwrap().suppress.get_mut(&key).unwrap().until = Instant::now();
+        emit_for_key(&sink, &shared, &key);
+        assert_eq!(rx.try_recv().unwrap(), "modified", "过期后应恢复通知");
     }
 
     #[test]

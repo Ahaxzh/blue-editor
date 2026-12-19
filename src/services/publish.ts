@@ -24,7 +24,7 @@ import CellExtension from '@tiptap/extension-table-cell';
 import HeaderExtension from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
-import { MathInline, MathBlock, Callout } from '../editor/extensions';
+import { MathInline, MathBlock, Callout, RawHtmlBlock } from '../editor/extensions';
 import { markdownToCleanHtml, markdownToEditorHtml } from './markdown';
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
@@ -105,7 +105,31 @@ export function buildPlatformHtml(
   themeKey: PublishThemeKey
 ): { html: string; plain: string; localImgCount: number; refCount: number } {
   const host = document.createElement('div');
-  host.innerHTML = markdownToCleanHtml(markdown);
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true });
+
+  // 发布内容不依赖 KaTeX 样式，只保留一份原生 MathML。
+  host.querySelectorAll<HTMLElement>('[data-latex]').forEach((el) => {
+    const math = el.querySelector('.katex-mathml math');
+    if (!math) {
+      el.replaceWith(el.dataset.latex || el.textContent || '');
+      return;
+    }
+    const block = el.dataset.type === 'math-block';
+    math.querySelectorAll('annotation').forEach((node) => node.remove());
+    math.setAttribute('display', block ? 'block' : 'inline');
+    if (block) math.setAttribute('style', 'font-size:1.12em');
+    const wrap = document.createElement(block ? 'section' : 'span');
+    wrap.setAttribute('style', block
+      ? 'margin:14px 0;padding:10px 12px;text-align:center;overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;box-sizing:border-box'
+      : 'display:inline-block;vertical-align:middle;margin:0 2px');
+    wrap.append(math);
+    el.replaceWith(wrap);
+  });
+
+  // 解开预览专用容器，下面统一添加发布用的滚动区域。
+  host.querySelectorAll('div.table-scroll > table').forEach((table) => {
+    table.parentElement!.replaceWith(table);
+  });
 
   let localImgCount = 0;
   host.querySelectorAll('img').forEach((img) => {
@@ -291,14 +315,14 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     font: '"Inter", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
   },
   dusk: {
-    bg: '#211A25',
-    cardBg: '#322733',
-    border: '#503F50',
-    divider: '#74596B',
-    accent: '#F3A8B4',
-    text: '#EADBD7',
-    muted: '#B597A6',
-    shadow: 'rgba(16, 6, 16, 0.58)',
+    bg: '#161311',
+    cardBg: '#201C18',
+    border: '#3B332B',
+    divider: '#564A3E',
+    accent: '#D4A36A',
+    text: '#E5DCD0',
+    muted: '#9D8F7F',
+    shadow: 'rgba(10, 8, 6, 0.58)',
     radius: 16,
     borderWidth: 2,
     font: '"LXGW WenKai", "Source Han Serif SC", "PingFang SC", "Microsoft YaHei", sans-serif',
@@ -587,7 +611,7 @@ export async function exportDocxBytes(input: JSONContent | string, path: string 
   const docJson = typeof input === 'string' ? generateJSON(markdownToEditorHtml(input), [
     StarterKit, ImageExtension.configure({ inline: true, allowBase64: true }),
     TableExtension, RowExtension, CellExtension, HeaderExtension,
-    TaskList, TaskItem.configure({ nested: true }), MathInline, MathBlock, Callout,
+    TaskList, TaskItem.configure({ nested: true }), MathInline, MathBlock, Callout, RawHtmlBlock,
   ]) : input;
   const images = new Map<JSONContent, ImageRun | TextRun>();
   async function loadImages(node: JSONContent) {
@@ -599,6 +623,42 @@ export async function exportDocxBytes(input: JSONContent | string, path: string 
   const doc = new Document({ sections: [{ children }] });
   const blob = await Packer.toBlob(doc);
   return new Uint8Array(await blob.arrayBuffer());
+}
+
+// 只取离线文档中的文字，不把原始节点或属性插入页面。折叠状态不影响导出。
+function wordHtmlParagraphs(raw: string) {
+  const { body } = new DOMParser().parseFromString(raw, 'text/html');
+  body.querySelectorAll('script, style, iframe, object, embed, template, noscript').forEach(el => el.remove());
+  const paragraphs: { text: string; bold: boolean }[] = [];
+  let buffer = '';
+  function flush(bold: boolean) {
+    // 折叠块也可以直接写多段文字，不一定有 <p> 标签。
+    for (const part of buffer.split(/\n[ \t]*\n/)) {
+      const text = part.trim();
+      if (text) paragraphs.push({ text, bold });
+    }
+    buffer = '';
+  }
+  function visit(parent: Element, bold = false) {
+    for (const node of parent.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        buffer += node.textContent;
+      } else if (node instanceof Element) {
+        const block = node.matches(
+          'details, summary, div, p, br, hr, section, article, header, footer, aside, h1, h2, h3, h4, h5, h6, ' +
+          'blockquote, pre, li, dt, dd, figure, figcaption, caption, tr, th, td'
+        );
+        const title = bold || node.localName === 'summary';
+        if (block) flush(bold);
+        if (node.localName === 'img') buffer += node.getAttribute('alt') || '';
+        else visit(node, title);
+        if (block) flush(title);
+      }
+    }
+  }
+  visit(body);
+  flush(false);
+  return paragraphs;
 }
 
 function wordBlocks(parent: JSONContent, images: Map<JSONContent, ImageRun | TextRun>, depth = 0, prefix = '') {
@@ -625,6 +685,15 @@ function wordBlocks(parent: JSONContent, images: Map<JSONContent, ImageRun | Tex
           spacing: { after: 140, line: 340 },
         })
       );
+    } else if (n.type === 'rawHtmlBlock') {
+      const raw = n.attrs?.raw || n.attrs?.rawHtml || '';
+      for (const [index, paragraph] of wordHtmlParagraphs(raw).entries()) {
+        children.push(new Paragraph({
+          indent,
+          children: [...(index === 0 ? marker : []), new TextRun(paragraph)],
+          spacing: { after: 140, line: 340 },
+        }));
+      }
     } else if (n.type === 'codeBlock') {
       const raw = (n.content || []).map((c) => c.text || '').join('');
       const lines = raw.replace(/\n$/, '').split('\n');

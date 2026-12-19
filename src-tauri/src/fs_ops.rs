@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 use crate::common::{
-    assets_dir_of, has_ext, history_dir, now_ms, DirEntryItem, ImageBase64Resp, ListDirResp,
+    assets_dir_of, has_ext, history_root, now_ms, DirEntryItem, ImageBase64Resp, ListDirResp,
     ReadFileResp, IMG_EXTS, MD_EXTS,
 };
-use crate::snapshots::save_history_snapshot;
+use crate::snapshots::{migrate_history, save_history_snapshot};
 use crate::watcher::FileWatcherState;
 
 /// 按 BOM 与编码特征探测并解码：UTF-8 / UTF-16 / GBK(GB18030 兼容子集)
@@ -51,7 +51,7 @@ fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
     let buf = fs::read(&p).map_err(|e| format!("读取文件失败: {e}"))?;
     let (raw, encoding) = decode_bytes(&buf);
     let eol = if raw.contains("\r\n") { "CRLF" } else { "LF" };
-    let content = raw.replace("\r\n", "\n");
+    let content = normalize_lf(raw);
     let name = p
         .file_name()
         .and_then(|s| s.to_str())
@@ -66,6 +66,14 @@ fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
     })
 }
 
+fn normalize_lf(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
 #[tauri::command]
 pub fn write_text_file(
     app: tauri::AppHandle,
@@ -73,31 +81,50 @@ pub fn write_text_file(
     content: String,
     eol: Option<String>,
 ) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !has_ext(&p, MD_EXTS) {
+    let watcher = app.try_state::<FileWatcherState>();
+    write_with_history(Path::new(&path), content, eol.as_deref(), watcher.as_deref(), |text| {
+        // 自动留档失败不能阻止保存正文。恢复前的显式备份由 history_snap 返回错误。
+        if let Err(e) = save_history_snapshot(&app, &path, text) {
+            eprintln!("保存历史快照失败: {e}");
+        }
+    })
+}
+
+fn write_with_history(
+    p: &Path,
+    content: String,
+    eol: Option<&str>,
+    watcher: Option<&FileWatcherState>,
+    mut snapshot: impl FnMut(&str),
+) -> Result<(), String> {
+    if !has_ext(p, MD_EXTS) {
         return Err("仅支持保存 Markdown / 文本文件".to_string());
     }
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
-    // 保存前为旧磁盘内容留档
-    if let Ok(old) = fs::read_to_string(&p) {
-        save_history_snapshot(&app, &path, &old.replace("\r\n", "\n"));
+    match fs::read(p) {
+        Ok(raw) => snapshot(&normalize_lf(decode_bytes(&raw).0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => eprintln!("无法读取保存前的正文进行留档: {e}"),
     }
-    let out = if eol.as_deref() == Some("CRLF") {
-        content.replace('\n', "\r\n")
+    let content = normalize_lf(content);
+    let crlf;
+    let out = if eol == Some("CRLF") {
+        crlf = content.replace('\n', "\r\n");
+        crlf.as_bytes()
     } else {
-        content.clone()
+        content.as_bytes()
     };
-    // 写盘前后都登记内部写入，避免自己的保存触发外部变更提示
-    if let Some(watcher) = app.try_state::<FileWatcherState>() {
-        watcher.mark_internal_write(&p);
+    // 登记写入磁盘的真实字节，不能只对换行转换前的正文取指纹。
+    if let Some(watcher) = watcher {
+        watcher.mark_internal_write(p, out);
     }
-    fs::write(&p, out.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
-    if let Some(watcher) = app.try_state::<FileWatcherState>() {
-        watcher.mark_internal_write(&p);
+    fs::write(p, out).map_err(|e| format!("写入文件失败: {e}"))?;
+    if let Some(watcher) = watcher {
+        watcher.mark_internal_write(p, out);
     }
-    save_history_snapshot(&app, &path, &content);
+    snapshot(&content);
     Ok(())
 }
 
@@ -187,20 +214,20 @@ pub fn rename_item(app: tauri::AppHandle, from: String, new_name: String) -> Res
     if dst.exists() {
         return Err("目标名称已存在".to_string());
     }
+    let is_dir = src.is_dir();
     fs::rename(&src, &dst).map_err(|e| format!("重命名失败: {e}"))?;
-    if has_ext(&src, MD_EXTS) {
+    if !is_dir && has_ext(&src, MD_EXTS) {
         let old_assets = assets_dir_of(&src);
         if old_assets.exists() {
             let _ = fs::rename(old_assets, assets_dir_of(&dst));
         }
-        let dst_str = dst.to_string_lossy().to_string();
-        if let (Ok(a), Ok(b)) = (history_dir(&app, &from), history_dir(&app, &dst_str)) {
-            if a.exists() {
-                let _ = fs::rename(a, b);
-            }
-        }
     }
-    Ok(dst.to_string_lossy().to_string())
+    let dst_str = dst.to_string_lossy().into_owned();
+    if let Err(e) = history_root(&app).and_then(|root| migrate_history(&root, &from, &dst_str, is_dir)) {
+        // 正文已改名，仍须把新路径交给前端，以免下次保存又写回旧位置。
+        eprintln!("已重命名，但迁移历史失败: {e}");
+    }
+    Ok(dst_str)
 }
 
 #[tauri::command]
@@ -339,6 +366,27 @@ mod drop_classify_tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn preserves_gbk_and_utf16_history_before_rewriting_utf8() {
+        let dir = TempDir(std::env::temp_dir().join(format!("blue-encoding-{}-{}", std::process::id(), now_ms())));
+        fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("旧稿.md");
+        let old = "旧稿\r\n第二行\r末行";
+        let mut le = vec![0xff, 0xfe];
+        le.extend(old.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xfe, 0xff];
+        be.extend(old.encode_utf16().flat_map(u16::to_be_bytes));
+        for bytes in [GBK.encode(old).0.into_owned(), le, be] {
+            fs::write(&path, bytes).unwrap();
+            let mut saved = Vec::new();
+            write_with_history(&path, "新稿\r\n二\r三".into(), Some("CRLF"), None, |s| saved.push(s.to_owned())).unwrap();
+            assert_eq!(saved, ["旧稿\n第二行\n末行", "新稿\n二\n三"]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "新稿\r\n二\r\n三");
+        }
+        write_with_history(&path, "甲\r\n乙\r丙".into(), Some("LF"), None, |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "甲\n乙\n丙");
     }
 
     #[test]

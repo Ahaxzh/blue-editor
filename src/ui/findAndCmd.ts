@@ -46,6 +46,10 @@ export interface FindCmdDeps {
   switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions) => void;
   toggleSplitPane: (force?: boolean) => void;
   toggleSourceMode: () => void;
+  toggleImmersive: () => void;
+  togglePeek: () => void;
+  setImmersiveWing: (wing: 'mist' | 'desk') => void;
+  resetSplitRatio: () => void;
   setFocusMode: (on: boolean) => void;
   isFocusMode: () => boolean;
   setTypewriterMode: (on: boolean) => void;
@@ -85,11 +89,20 @@ export function openFindBar(): void {
   }
 }
 
+export function isFindBarFocused(): boolean {
+  const bar = $('findbar');
+  return !bar.classList.contains('hidden') && bar.contains(document.activeElement);
+}
+
 export function closeFindBar(): void {
   $('findbar').classList.add('hidden');
+  $('find-input').blur();
   findHits = [];
   findIdx = -1;
   showFindMatch(null);
+  // 同步交还焦点，避免下一帧才执行的聚焦打断刚打开的大纲目录。
+  if (d().isSourceMode()) $('source-editor').focus({ preventScroll: true });
+  else d().getEditorHost().editor.view.focus();
 }
 
 export function resetFindHits(): void {
@@ -106,8 +119,7 @@ export function revealSearchHit(term: string, line: number, markdown: string): v
   jumpFind(1 + Math.min(findHits.length - 1, hitIndexForLine(markdown, term, line)));
 }
 
-export function selectSourceRange(from: number, to: number): void {
-  const src = $<HTMLTextAreaElement>('source-editor');
+export function selectSourceRange(from: number, to: number, src = $<HTMLTextAreaElement>('source-editor')): void {
   const input = $('find-input');
   if (document.activeElement !== input) src.focus({ preventScroll: true });
   src.setSelectionRange(from, to);
@@ -261,17 +273,22 @@ function collectCommands(): CmdEntry[] {
     },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
     { title: '中文排版一键修正', sub: '自动加空格/全角标点，支持 Ctrl+Z 撤回', kbd: 'Ctrl+Shift+T', run: () => d().runCnTypography() },
-    { title: '全文件夹毫秒搜索', sub: 'Rust 原生全文检索整个目录', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); } },
+    { title: '搜索整个文件夹', sub: '在当前文件夹中查找文字', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); } },
     { title: '版本时光机', sub: '查看历史快照与红绿对比', run: () => void openHistoryDialog() },
     { title: '切换左右分屏对照', sub: '实时 Markdown 源码或阅读预览', kbd: 'Ctrl+\\', run: () => d().toggleSplitPane() },
     { title: '切换源码视图', sub: '所见即所得 ↔ 纯净源码', kbd: 'Ctrl+/', run: () => d().toggleSourceMode() },
+    { title: '切换沉浸模式', sub: '收起侧栏，居中写作', kbd: 'F11', run: d().toggleImmersive },
+    { title: '大纲目录', sub: '按章节或段落跳转', kbd: 'Ctrl+J', run: d().togglePeek },
+    { title: '沉浸背景：晨雾', sub: '让两侧的柔光融入纸面', run: () => d().setImmersiveWing('mist') },
+    { title: '沉浸背景：书案', sub: '让纸张边缘落下一层浅影', run: () => d().setImmersiveWing('desk') },
+    { title: '重置分屏为左右等宽', sub: '也可以双击分屏中线', run: d().resetSplitRatio },
     { title: '切换专注模式', sub: '高亮当前段落，其余柔化淡出', run: () => d().setFocusMode(!d().isFocusMode()) },
     { title: '切换打字机模式', sub: '当前输入行保持屏幕居中', run: () => d().setTypewriterMode(!d().isTypewriterMode()) },
     { title: '放大正文字号', sub: '也可按住 Ctrl 向上滚动鼠标滚轮', kbd: 'Ctrl++', run: () => d().stepEditorFontSize(1) },
     { title: '缩小正文字号', sub: '也可按住 Ctrl 向下滚动鼠标滚轮', kbd: 'Ctrl+-', run: () => d().stepEditorFontSize(-1) },
-    { title: '重置正文字号为默认', sub: '恢复默认 15.5 px 阅读字号', kbd: 'Ctrl+0', run: () => d().resetEditorFontSize() },
+    { title: '重置正文字号为默认', sub: '将正文字号恢复为 15.5', kbd: 'Ctrl+0', run: () => d().resetEditorFontSize() },
     { title: '切换正文全宽 / 标准版心', sub: '看宽表格或大屏阅读时铺满可用宽度', run: () => d().toggleEditorFullWidth() },
-    { title: '重置侧栏与正文宽度', sub: '侧栏 248 px · 正文 780 px · 退出全宽', run: () => d().resetSidebarAndEditorWidths() },
+    { title: '重置侧栏与正文宽度', sub: '恢复默认侧栏和适中版心，退出全宽', run: () => d().resetSidebarAndEditorWidths() },
     { title: '检查在线更新', sub: '点击底部版本号也可随时检查', run: () => void openUpdateDialog(true) },
     { title: '使用说明与快捷键速查 (F1)', sub: '4 类核心功能大白话说明，关键词秒查', kbd: 'F1', run: () => openHelpDialog() },
     { title: '复制选区为 Markdown', sub: '输出选区的精确 Markdown 源码', kbd: 'Ctrl+Alt+C', run: () => void d().copySelectionAsMarkdown() },
@@ -360,7 +377,7 @@ function renderCmdList(query: string): void {
   const q = query.trim().toLowerCase();
   cmdFiltered = q
     ? all.filter((c) => c.title.toLowerCase().includes(q) || c.sub.toLowerCase().includes(q))
-    : all.slice(0, 32);
+    : all.slice(0, 37);
   cmdSel = Math.min(cmdSel, Math.max(0, cmdFiltered.length - 1));
 
   const ul = $('cmd-list');
@@ -433,7 +450,10 @@ export function bindFindAndCmdEvents(): void {
       e.preventDefault();
       jumpFind(e.shiftKey ? -1 : 1);
     }
-    if (e.key === 'Escape') closeFindBar();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFindBar();
+    }
   });
   $('find-prev').addEventListener('click', () => jumpFind(-1));
   $('find-next').addEventListener('click', () => jumpFind(1));

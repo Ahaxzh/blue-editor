@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bridge } from '../../services/bridge';
 import {
@@ -143,4 +144,84 @@ describe('启动读取', () => {
     expect(shouldSaveAfterRestore(results, false)).toBe(false);
     expect(shouldSaveAfterRestore(results, true)).toBe(true);
   });
+});
+
+it('真实入口：找回两类草稿，保存时继续输入不关标签，排队保存最新正文后才清原草稿', async () => {
+  const html = new DOMParser().parseFromString(readFileSync('index.html', 'utf8'), 'text/html');
+  document.body.replaceChildren(...html.body.childNodes);
+  document.querySelectorAll('dialog').forEach(dlg => {
+    dlg.showModal = () => { dlg.open = true; };
+    dlg.close = () => { dlg.open = false; dlg.dispatchEvent(new Event('close')); };
+  });
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {} }));
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.stubGlobal('requestAnimationFrame', () => 0);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  const path = '/notes/a.md';
+  vi.spyOn(bridge, 'settingsGet').mockResolvedValue({ autoCheckUpdate: false });
+  vi.spyOn(bridge, 'consumeStartupFiles').mockResolvedValue([path]);
+  vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ path, name: 'a.md', content: '磁盘稿', eol: 'CRLF', encoding: 'utf8' });
+  vi.spyOn(bridge, 'draftList').mockResolvedValue([
+    { id: 'blank', path: null, savedAt: 4, content: '  ' },
+    { id: 'same', path, savedAt: 3, content: '磁盘稿' },
+    { id: 'untitled', path: null, savedAt: 2, content: '未命名正文' },
+    { id: 'original', path, savedAt: 1, content: '_原稿_\n\n\n保留空行' },
+  ]);
+  const clear = vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
+  const write = vi.spyOn(bridge, 'writeTextFile').mockResolvedValue(undefined);
+  const el = (id: string) => document.getElementById(id)!;
+  const save = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+  const src = el('source-editor') as HTMLTextAreaElement;
+  const edit = (text: string) => {
+    src.value = text;
+    src.dispatchEvent(new Event('input'));
+  };
+  try {
+    await import('../../main');
+    await vi.waitFor(() => expect(el('confirm-title').textContent).toContain('2 份'));
+    el('confirm-btn-primary').click();
+    await vi.waitFor(() => expect(document.querySelectorAll('.tab-dirty')).toHaveLength(2));
+    expect(clear).not.toHaveBeenCalled();
+    vi.spyOn(bridge, 'historyList').mockResolvedValue([{ ts: 1, size: 10 }]);
+    vi.spyOn(bridge, 'historyRead').mockResolvedValue('_旧版_\n\n\n正文');
+    el('btn-history').click();
+    const restore = el('btn-hist-restore') as HTMLButtonElement;
+    await vi.waitFor(() => expect(restore.disabled).toBe(false));
+    restore.click();
+    await vi.waitFor(() => expect(document.querySelector('.ProseMirror')?.textContent).toContain('旧版'));
+    el('btn-split').click();
+    const split = el('split-source') as HTMLTextAreaElement;
+    expect(split.value).toBe('_旧版_\n\n\n正文');
+    const app = (window as unknown as { __blueV1: { editor: ReturnType<typeof import('../../editor/createEditor').createBlueEditor> } }).__blueV1;
+    // jsdom 不计算文本范围的屏幕坐标，撤销时跳过自动滚动。
+    app.editor.editor.view.setProps({ handleScrollToSelection: () => true });
+    app.editor.editor.commands.undo();
+    expect(split.value).toBe('_原稿_\n\n\n保留空行');
+    el('btn-split').click();
+    el('btn-source').click();
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    el('confirm-btn-primary').click();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    edit('保存期间的新输入');
+    finish();
+    await vi.waitFor(() => expect(el('toast').textContent).toContain('新改动尚未保存'));
+    expect(document.querySelectorAll('.tab-dirty')).toHaveLength(2);
+    expect(clear).not.toHaveBeenCalled();
+    write.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    save();
+    edit('最新正文');
+    save();
+    expect(write).toHaveBeenCalledTimes(2);
+    finish();
+    await vi.waitFor(() => expect(clear).toHaveBeenCalledWith('original'));
+    expect(write.mock.calls.at(-1)).toEqual([path, '最新正文', 'CRLF']);
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll('.tab-dirty')).toHaveLength(1);
+    document.querySelector<HTMLElement>('.tab-item:not(.active)')!.click();
+    expect(src.value).toBe('未命名正文');
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

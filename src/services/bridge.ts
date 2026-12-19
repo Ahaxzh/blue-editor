@@ -1,5 +1,6 @@
 // 桥接层：统一封装 Tauri 2 Rust 命令与系统对话框；纯浏览器调试时自动降级为本地演示存储
 
+import { version } from '../../package.json';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -76,6 +77,8 @@ export interface AppSettings {
   focusMode?: boolean;
   typewriterMode?: boolean;
   splitSyncScroll?: boolean;
+  splitRatio?: number;
+  immersiveWing?: 'mist' | 'desk';
   /** 当前启用的 themes/*.css 主题 ID，空字符串表示仅用内置皮肤 */
   customThemeId?: string;
   /** 设置中心内联编写的附加自定义 CSS */
@@ -91,6 +94,7 @@ export interface AppSettings {
   sidebarPane?: 'files' | 'outline' | 'search';
   /** 正文版心宽度（px，默认 780，范围 560 ~ 1600） */
   editorWidth?: number;
+  editorMaxWidth?: number;
   /** 正文是否铺满可用宽度，默认 false */
   editorFullWidth?: boolean;
   /** 启动后是否自动静默检查在线更新，默认 true */
@@ -104,11 +108,17 @@ export interface AppSettings {
 
 const pendingSettings = new Set<Promise<void>>();
 
-function readLocalSettings(): AppSettings {
+const LS_SETTINGS = 'blue-editor-v1-settings';
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// 缺少设置可正常新建；格式损坏时只用默认值运行，避免自动保存覆盖原文。
+function readLocalSettings(): AppSettings | null {
   try {
-    return JSON.parse(localStorage.getItem('blue-editor-v1-settings') || '{}');
+    const value: unknown = JSON.parse(localStorage.getItem(LS_SETTINGS) ?? '{}');
+    return isPlainObject(value) ? value : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -362,9 +372,9 @@ export const bridge = {
     return invoke<string>('history_read', { docPath, ts });
   },
 
-  async historySnap(docPath: string, content: string): Promise<void> {
-    if (!isTauri()) return;
-    await invoke('history_snap', { docPath, content });
+  async historySnap(docPath: string, content: string): Promise<'saved' | 'unchanged'> {
+    if (!isTauri()) return 'unchanged';
+    return invoke<'saved' | 'unchanged'>('history_snap', { docPath, content });
   },
 
   async historyClear(docPath: string): Promise<void> {
@@ -388,7 +398,7 @@ export const bridge = {
   },
 
   async settingsGet(): Promise<AppSettings> {
-    if (!isTauri()) return readLocalSettings();
+    if (!isTauri()) return readLocalSettings() ?? {};
     try {
       return await invoke<AppSettings>('settings_get');
     } catch (e) {
@@ -401,7 +411,7 @@ export const bridge = {
   async settingsSet(patch: Partial<AppSettings>): Promise<void> {
     if (!isTauri()) {
       const cur = readLocalSettings();
-      localStorage.setItem('blue-editor-v1-settings', JSON.stringify({ ...cur, ...patch }));
+      if (cur) localStorage.setItem(LS_SETTINGS, JSON.stringify({ ...cur, ...patch }));
       return;
     }
     const write = invoke<void>('settings_set', { patch });
@@ -581,9 +591,9 @@ export const bridge = {
     return listen<string[]>('app:open-files', (ev) => cb(ev.payload));
   },
 
-  /** 当前应用版本（来自 Rust Cargo.toml） */
+  /** 桌面端读取原生版本，浏览器预览使用前端包版本。 */
   async getAppVersion(): Promise<string> {
-    if (!isTauri()) return '1.3.0';
+    if (!isTauri()) return version;
     return invoke<string>('get_app_version');
   },
 

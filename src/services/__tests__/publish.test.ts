@@ -17,6 +17,20 @@ import {
 } from '../publish';
 
 describe('buildPlatformHtml', () => {
+  it.each(['wechat', 'zhihu', 'juejin'] as const)('%s：公式只输出一份原生 MathML，块级公式可横向滚动', (platform) => {
+    const md = '$E = mc^2$\n\n$$ \\int_{-\\infty}^{+\\infty} e^{-x^2} dx = \\sqrt{\\pi} $$';
+    const { html, plain } = buildPlatformHtml(md, platform, 'blue');
+    const host = document.createElement('div');
+    host.innerHTML = html;
+    expect(host.querySelectorAll('math')).toHaveLength(2);
+    expect(host.querySelector('span > math[display="inline"] msup')).not.toBeNull();
+    const block = host.querySelector('section > math[display="block"]');
+    expect(block?.querySelector('msqrt')).toBeTruthy();
+    expect(block?.parentElement?.style.overflowX).toBe('auto');
+    expect(html).not.toMatch(/class=|data-latex=|data-type=|<annotation/);
+    expect(html + plain).not.toMatch(/\$|\\int/);
+  });
+
   it('公众号外链转脚注、本地图片移除并注入内联样式', () => {
     const markdown = [
       '# 标题',
@@ -176,6 +190,32 @@ describe('renderQuoteCard', () => {
 });
 
 describe('exportDocxBytes', () => {
+  async function wordParagraphs(input: JSONContent | string) {
+    const files = unzipSync(await exportDocxBytes(input));
+    const xml = strFromU8(files['word/document.xml']);
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    return [...doc.getElementsByTagName('w:p')].map(p => {
+      const bold = p.getElementsByTagName('w:b')[0];
+      return { text: p.textContent, bold: !!bold && bold.getAttribute('w:val') !== 'false' };
+    });
+  }
+
+  it('发布台传入实时 Markdown 时，折叠块标题加粗、正文独立成段，前后文字顺序不变', async () => {
+    const md = '前文FIRST\n\n<details open><summary>QASUMMARY</summary><p>QADETAIL</p></details>\n\n后文LAST';
+    expect(await wordParagraphs(md)).toEqual([
+      { text: '前文FIRST', bold: false }, { text: 'QASUMMARY', bold: true },
+      { text: 'QADETAIL', bold: false }, { text: '后文LAST', bold: false },
+    ]);
+  });
+
+  it('两种原始 HTML 属性都保留可读文字和换行，过滤危险子树', async () => {
+    const paragraphs = await wordParagraphs({ type: 'doc', content: [
+      { type: 'rawHtmlBlock', attrs: { rawHtml: '<details><summary>未展开</summary>甲 <b>乙</b><p>丙<br>丁</p>戊\n\n己</details>' } },
+      { type: 'rawHtmlBlock', attrs: { raw: '<div>开头<script>忽略</script><style>忽略</style><iframe>忽略</iframe><p>A &amp; B</p>结尾</div>' } },
+    ] });
+    expect(paragraphs.map(p => p.text)).toEqual(['未展开', '甲 乙', '丙', '丁', '戊', '己', '开头', 'A & B', '结尾']);
+  });
+
   it('实时 Markdown 保留多段列表、子列表、图片与缺图提示', async () => {
     vi.mocked(bridge.readImageBase64).mockResolvedValue({ mime: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' });
     const md = '- 最新正文\n\n  第二段\n\n  - 子列表\n\n![图](./local.png) ![缺图](missing.png)';

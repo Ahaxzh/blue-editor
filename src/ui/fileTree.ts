@@ -701,6 +701,6 @@ export function bindFileTreeEvents(): void {
   });
 
   $<HTMLInputElement>('ws-search-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') void runWorkspaceSearch();
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void runWorkspaceSearch();
   });
 }

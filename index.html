@@ -15,6 +15,10 @@
         <button id="btn-sidebar" type="button" class="icon-btn" title="切换侧栏 (Ctrl+B)" aria-label="切换侧栏">
           <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
         </button>
+        <button id="btn-peek-chapter" type="button" class="pill-btn" title="大纲目录 (Ctrl+J)" aria-label="大纲目录" aria-haspopup="menu" aria-keyshortcuts="Control+J Meta+J" aria-expanded="false" aria-controls="immersive-peek-host">
+          <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 5h16M4 12h2m4 0h10M4 19h2m4 0h7"/></svg>
+          <span id="chapter-name">大纲目录</span><kbd>Ctrl+J</kbd>
+        </button>
         <div id="tabbar" role="tablist" aria-label="打开的文档"></div>
         <button id="btn-new-tab" type="button" class="icon-btn" title="新建标签页 (Ctrl+N)" aria-label="新建标签页">
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>
@@ -22,13 +26,17 @@
         <div class="topbar-drag" data-tauri-drag-region aria-hidden="true"></div>
       </div>
       <div class="topbar-right">
-        <button id="btn-cmd" type="button" class="pill-btn" aria-label="命令面板" title="万能命令面板 (Ctrl+K)">
+        <button id="btn-cmd" type="button" class="pill-btn" aria-label="命令面板" title="命令面板 (Ctrl+K 或 Ctrl+Shift+P)">
           <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
           <span>命令面板</span>
           <kbd>Ctrl K</kbd>
         </button>
         <button id="btn-split" type="button" class="icon-btn" title="分屏对照：所见即所得配源码，源码模式配预览 (Ctrl+\)" aria-label="左右分屏" aria-pressed="false">
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+        </button>
+        <button id="btn-immersive" type="button" class="pill-btn" title="切换沉浸模式 (F11)" aria-keyshortcuts="F11" aria-label="沉浸">
+          <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/></svg>
+          <span>沉浸</span>
         </button>
         <button id="btn-source" type="button" class="icon-btn" title="切换源码视图 (Ctrl+/)" aria-label="源码视图">
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>
@@ -61,17 +69,21 @@
     <div id="workspace">
       <!-- 左侧栏：文件树 / 大纲 / 全文件夹搜索 -->
       <aside id="sidebar">
-        <span id="workspace-dir" title="">未打开文件夹</span>
-        <div class="sidebar-tabs" role="tablist">
+        <div class="workspace-head">
+          <span id="workspace-dir" title="">未打开文件夹</span>
+          <button id="btn-open-folder" type="button" class="icon-btn" title="打开文件夹" aria-label="打开文件夹">
+            <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8z"/></svg>
+          </button>
+        </div>
+        <div class="sidebar-tabs" role="tablist" aria-label="侧栏内容">
           <button type="button" class="stab active" data-pane="files" role="tab" aria-selected="true">文件</button>
           <button type="button" class="stab" data-pane="outline" role="tab" aria-selected="false">大纲</button>
-          <button type="button" class="stab" data-pane="search" role="tab" aria-selected="false">全搜</button>
+          <button type="button" class="stab" data-pane="search" role="tab" aria-selected="false">搜索</button>
         </div>
 
         <section id="pane-files" class="spane">
           <div class="pane-actions">
             <button id="btn-open-file" type="button" class="mini-btn" title="打开文件 (Ctrl+O)">打开</button>
-            <button id="btn-open-folder" type="button" class="mini-btn" title="打开文件夹">目录</button>
             <button id="btn-new-file" type="button" class="mini-btn" title="在当前目录新建文档">新建</button>
             <button id="btn-new-folder" type="button" class="mini-btn icon-mini-btn" title="在当前目录新建文件夹" aria-label="新建文件夹">
               <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 10v6M9 13h6"/><path d="M20 19a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/></svg>
@@ -86,7 +98,7 @@
 
         <section id="pane-search" class="spane hidden">
           <div class="search-box">
-            <input id="ws-search-input" type="search" placeholder="全文件夹毫秒搜索… (Enter)" aria-label="全文件夹搜索">
+            <input id="ws-search-input" type="search" placeholder="搜索此文件夹，按回车确认" aria-label="全文件夹搜索">
             <div id="ws-search-meta" class="search-meta">输入关键词检索整个目录</div>
           </div>
           <ul id="ws-search-results" class="search-list"></ul>
@@ -97,6 +109,8 @@
 
       <!-- 中央编辑区 + 可选分屏 -->
       <main id="editor-stage">
+        <div id="immersive-backdrop" aria-hidden="true"></div>
+        <div id="immersive-lamp" aria-hidden="true"></div>
         <!-- 外部文件变更：非打扰横幅，不遮挡正文与顶栏 -->
         <div id="external-change-banner" class="hidden" role="status" aria-live="polite">
           <span id="external-change-text"></span>
@@ -126,10 +140,6 @@
             <div id="wysiwyg-scroll" class="editor-scroll">
               <div class="editor-sheet">
                 <div id="editor-canvas" class="editor-canvas">
-                  <header id="article-header" hidden>
-                    <span id="article-location"></span>
-                    <span id="article-reading"></span>
-                  </header>
                   <div id="editor-mount" class="editor-mount"></div>
                 </div>
               </div>
@@ -137,11 +147,14 @@
             <textarea id="source-editor" class="source-editor hidden" spellcheck="false" aria-label="Markdown 源码编辑区"></textarea>
           </div>
 
+          <div id="split-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整左右分屏宽度" aria-controls="primary-pane split-pane" title="拖动或按左右键调整，双击或按回车恢复等宽" hidden></div>
           <div id="split-pane" class="editor-pane split-pane hidden">
             <textarea id="split-source" class="source-editor" spellcheck="false" aria-label="分屏源码"></textarea>
             <div id="split-preview" class="split-preview hidden"></div>
           </div>
         </div>
+
+        <div id="immersive-peek-host"></div>
 
         <!-- 浮动交互层：斜杠菜单、表格悬浮条、选中气泡条、公式原地编辑浮层 -->
         <div id="slash-menu" class="floating-menu hidden" role="listbox" aria-label="插入块命令"></div>
@@ -167,7 +180,7 @@
       <div class="status-left">
         <span id="stat-words">0 字</span>
         <span class="sep" aria-hidden="true">·</span>
-        <span id="stat-read">预计阅读 1 分钟</span>
+        <span id="stat-read"></span>
         <span id="split-status-controls" class="split-status-controls hidden">
           <button id="btn-split-sync" class="status-btn" type="button" aria-label="同步滚动" aria-pressed="true" title="关闭同步滚动">
             <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-4-4 4 4 4-4M17 20V4m-4 4 4-4 4 4"/></svg>
@@ -177,51 +190,51 @@
         <span id="stat-perf" class="hidden" title="文档加载与渲染耗时">就绪</span>
       </div>
       <div class="status-right">
-        <button id="btn-cn-fix" type="button" class="status-btn" title="中文排版管家：一键修正中英文空格与标点，支持 Ctrl+Z 整批撤回 (Ctrl+Shift+T)">
-          <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7V5h16v2M12 5v14M9 19h6"/></svg>
-          <span>中文排版</span>
-        </button>
-        <button id="btn-focus" type="button" class="status-btn" title="专注模式：只高亮正在写的段落，其余柔化淡出，减少干扰">
-          <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>专注</span>
-        </button>
-        <button id="btn-typewriter" type="button" class="status-btn" title="打字机模式：打字时光标所在行始终固定在屏幕中央，写长文不用低头盯底边">
-          <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="6" y="3" width="12" height="7" rx="1"/><path d="M4 10h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z"/><path d="M7 14h2M11 14h2M15 14h2M8 17h8"/></svg>
-          <span>打字机</span>
-        </button>
         <button id="btn-history" type="button" class="status-btn" title="版本时光机：每次保存自动留档，红绿 Diff 对比并可一键恢复">
           <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
           <span>时光机</span>
         </button>
         <div class="width-control">
-          <button id="btn-width-popover" type="button" class="status-btn width-btn" aria-haspopup="true" aria-expanded="false" title="版面排版：版心宽度、字号与行距 · 点击快速调整">
+          <button id="btn-width-popover" type="button" class="status-btn width-btn" aria-haspopup="dialog" aria-controls="width-popover" aria-expanded="false" aria-label="写作偏好" title="写作偏好">
             <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16M16 4v16"/></svg>
-            <span id="btn-width-label">780px</span>
+            <span id="btn-width-label">写作偏好</span>
           </button>
-          <div id="width-popover" class="width-popover hidden" role="dialog" aria-label="版面排版设置">
+          <div id="width-popover" class="width-popover hidden" role="dialog" aria-label="写作偏好">
+            <div class="width-pop-section">
+              <strong>写作偏好</strong>
+              <button id="btn-focus" type="button" class="writing-switch" role="switch" aria-checked="false"><span>专注模式<small>淡化当前段落以外的文字</small></span></button>
+              <button id="btn-typewriter" type="button" class="writing-switch" role="switch" aria-checked="false"><span>打字机模式<small>让输入行保持在屏幕中央</small></span></button>
+            </div>
+            <div class="width-pop-section wing-choice">
+              <span>沉浸两翼</span>
+              <div class="lh-presets" role="group" aria-label="沉浸两翼">
+                <button type="button" data-wing="mist">晨雾</button><button type="button" data-wing="desk">书案</button>
+              </div>
+            </div>
             <div class="width-pop-section">
               <div class="width-pop-head">
                 <span>正文版心</span>
-                <span id="pop-editor-width-val" class="font-val">780 px</span>
+                <span id="pop-editor-width-val" class="font-val">适中</span>
               </div>
               <div class="width-presets">
-                <button type="button" class="width-preset" data-width-preset="780">标准 780</button>
-                <button type="button" class="width-preset" data-width-preset="1080">宽幅 1080</button>
-                <button type="button" class="width-preset" data-width-preset="full">铺满全宽</button>
+                <button type="button" class="width-preset" data-width-preset="680">紧凑</button>
+                <button type="button" class="width-preset" data-width-preset="780">适中</button>
+                <button type="button" class="width-preset" data-width-preset="1080">宽敞</button>
               </div>
               <div class="width-pop-slider">
                 <input id="pop-editor-width" type="range" min="560" max="1600" step="20" aria-label="自定义正文版心宽度">
+                <button id="pop-full-width" type="button" class="mini-btn" aria-pressed="false">铺满全宽</button>
               </div>
             </div>
 
             <div class="width-pop-section">
               <div class="width-pop-head">
                 <span>正文字号</span>
-                <button id="pop-font-reset" type="button" class="mini-btn" title="重置为 15.5px">重置</button>
+                <button id="pop-font-reset" type="button" class="mini-btn" title="恢复默认字号">重置</button>
               </div>
               <div class="font-stepper">
                 <button id="pop-font-dec" type="button" class="mini-btn step-btn" title="减小字号 (Ctrl+-)" aria-label="减小字号">A-</button>
-                <span id="pop-font-val" class="font-val">15.5 px</span>
+                <span id="pop-font-val" class="font-val">15.5</span>
                 <button id="pop-font-inc" type="button" class="mini-btn step-btn" title="增大字号 (Ctrl+=)" aria-label="增大字号">A+</button>
               </div>
             </div>
@@ -236,7 +249,7 @@
                 <button type="button" class="width-preset lh-preset" data-line-height="2.0">宽松</button>
               </div>
             </div>
-            <span class="width-pop-tip">侧栏仍可直接拖动右缘调宽</span>
+            <span class="width-pop-tip">宽屏下按 F11 进入沉浸，单栏留白处可见两翼。</span>
           </div>
         </div>
         <button id="btn-version" type="button" class="status-btn version-badge" title="当前版本 · 点击检查在线更新">v—</button>
@@ -350,11 +363,12 @@
               <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
               <span>桌面</span>
             </button>
-            <button type="button" class="mini-btn" data-pub-width="mobile" title="手机 375px 阅读预览">
+            <button type="button" class="mini-btn" data-pub-width="mobile" title="预览手机阅读效果">
               <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>
               <span>手机</span>
             </button>
           </div>
+          <button id="btn-cn-fix" type="button" class="secondary-btn" title="一键修正中英文空格与全角标点，支持 Ctrl+Z 整批撤回 (Ctrl+Shift+T)">整理中文排版</button>
           <button id="btn-pub-copy" type="button" class="primary-btn">一键复制正文</button>
         </div>
         <div class="pub-preview-stage">
@@ -399,7 +413,7 @@
           <div class="export-item">
             <h2>单文件网页 (.html)</h2>
             <p>内联排版样式与本地图片，发给任何人双击浏览器即可完美阅读。</p>
-            <button id="btn-export-html" type="button" class="secondary-btn">导出单文件 HTML</button>
+            <button id="btn-export-html" type="button" class="primary-btn">导出单文件 HTML</button>
           </div>
           <div class="export-item">
             <h2>导出 PDF (.pdf)</h2>
@@ -420,13 +434,14 @@
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
+      <p class="muted-tip conflict-legend">红色 - 为所选历史快照，绿色 + 为当前文档内容</p>
       <div class="hist-body">
         <div id="hist-list" class="hist-list"></div>
-        <div id="hist-diff" class="hist-diff"></div>
+        <div id="hist-diff" class="hist-diff" tabindex="0" role="region" aria-label="版本差异"></div>
       </div>
       <div class="modal-foot">
-        <button id="btn-hist-clear" type="button" class="secondary-btn">清空历史</button>
-        <button id="btn-hist-restore" type="button" class="primary-btn">恢复此版本（可 Ctrl+Z）</button>
+        <button id="btn-hist-clear" type="button" class="secondary-btn" disabled>清空历史</button>
+        <button id="btn-hist-restore" type="button" class="primary-btn" disabled>恢复此版本（可 Ctrl+Z）</button>
       </div>
     </div>
   </dialog>
@@ -451,27 +466,39 @@
 
   <!-- 原生 <dialog>：在线更新（双保险通道 + 实时下载进度） -->
   <dialog id="update-dialog" closedby="any" aria-labelledby="upd-title">
-    <div class="modal-box modal-md upd-box">
-      <div class="modal-head">
-        <h1 id="upd-title">检查在线更新</h1>
-        <button type="button" class="icon-btn" data-close-dialog="update-dialog" aria-label="关闭">
-          <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        </button>
-      </div>
+    <div class="modal-box upd-box">
+      <button type="button" class="icon-btn upd-close" data-close-dialog="update-dialog" aria-label="关闭更新窗口">
+        <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
       <div class="upd-body">
-        <div class="upd-versions">
-          <div class="upd-ver-item"><span class="upd-ver-label">当前版本</span><span id="upd-current" class="upd-ver-val">—</span></div>
-          <span class="upd-ver-arrow">→</span>
-          <div class="upd-ver-item"><span class="upd-ver-label">最新版本</span><span id="upd-latest" class="upd-ver-val">—</span></div>
-          <span id="upd-channel" class="upd-channel hidden">自动更新</span>
-        </div>
+        <header class="upd-hero">
+          <div class="upd-icon" aria-hidden="true">
+            <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">
+              <path d="M7 25c.6-7.8 3-13.6 8.7-17.8C20.1 4 25.2 3.5 29 3c-.3 3.3-1.1 6.5-2.6 9.4l-6.2 1.9 4.2.7C20 21.4 14 23.6 7 25Z" fill="currentColor" fill-opacity=".12"/>
+              <path d="M4 28c5-6.7 10.3-12.3 16.7-17.2"/>
+            </svg>
+            <svg class="upd-badge" width="22" height="22" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path class="upd-check" d="m5 10 3.2 3.2L15 6.6"/>
+              <path class="upd-up" d="M10 15V5m-4.5 4.5L10 5l4.5 4.5"/>
+              <path class="upd-alert" d="M10 5v5.5m0 4v.1"/>
+              <path class="upd-spinner" d="M10 3.5A6.5 6.5 0 1 1 3.5 10"/>
+            </svg>
+          </div>
+          <div class="upd-summary" aria-live="polite" aria-atomic="true">
+            <h1 id="upd-title">正在检查更新</h1>
+            <div id="upd-status" class="upd-status"></div>
+            <div class="upd-versions">
+              <span class="upd-transition"><span id="upd-current">—</span><span class="upd-ver-arrow">→</span><strong id="upd-latest">—</strong></span>
+              <span id="upd-channel" class="upd-channel">自动更新</span>
+            </div>
+          </div>
+        </header>
         <div id="upd-reason" class="upd-reason hidden"></div>
-        <div id="upd-status" class="upd-status hidden"></div>
         <section id="upd-notes-card" class="upd-notes-card hidden">
-          <h2 class="upd-notes-title">本次更新内容</h2>
-          <div id="upd-notes" class="upd-notes"></div>
+          <h2 id="upd-notes-title" class="upd-notes-title">本次更新内容</h2>
+          <div id="upd-notes" class="upd-notes" tabindex="0" role="region" aria-labelledby="upd-notes-title"></div>
         </section>
-        <div id="upd-progress" class="upd-progress hidden">
+        <div id="upd-progress" class="upd-progress hidden" role="progressbar" aria-labelledby="upd-prog-text" aria-valuenow="0">
           <div class="prog-track"><div class="prog-fill" id="upd-prog-fill"></div></div>
           <div class="upd-prog-meta"><span id="upd-prog-text">准备中…</span><span id="upd-prog-pct">0%</span></div>
         </div>
@@ -480,15 +507,15 @@
           <div class="upd-meta-links">
             <button id="upd-manual" type="button" class="upd-link-btn hidden">手动下载</button>
             <button id="upd-site" type="button" class="upd-link-btn hidden" title="前往 GitHub 发布页查看完整版本说明">发布页</button>
-            <button id="upd-star" type="button" class="upd-link-btn" title="到 GitHub 为项目点个 Star">点个 Star</button>
+            <button id="upd-star" type="button" class="upd-link-btn" title="到 GitHub 为项目点个 Star"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 3.1 6.4 7 1-5 5 1.2 7-6.3-3.3-6.3 3.3 1.2-7-5-5 7-1Z"/></svg>GitHub Star</button>
           </div>
         </div>
       </div>
-      <div class="modal-foot upd-foot">
+      <div class="upd-foot">
         <button id="upd-skip" type="button" class="upd-link-btn hidden">跳过此版本</button>
         <div class="upd-foot-actions">
-          <button id="upd-later" type="button" class="secondary-btn" data-close-dialog="update-dialog">稍后</button>
           <button id="upd-recheck" type="button" class="secondary-btn hidden">重新检查</button>
+          <button id="upd-later" type="button" class="secondary-btn" data-close-dialog="update-dialog" autofocus>取消</button>
           <button id="upd-primary" type="button" class="primary-btn hidden">立即更新</button>
         </div>
       </div>
@@ -588,8 +615,8 @@
                   </span>
                 </span>
                 <span class="skin-card-info">
-                  <span class="skin-card-name">松烟 <small class="skin-card-en">Rosewood</small></span>
-                  <small>烟紫纸页，玫瑰粉墨</small>
+                  <span class="skin-card-name">松烟 <small class="skin-card-en">Pine Ink</small></span>
+                  <small>茶褐暖墨，松脂琥珀</small>
                 </span>
               </button>
             </div>
@@ -618,7 +645,7 @@
                 <select id="set-dark-skin">
                   <option value="midnight">深靛 · Midnight</option>
                   <option value="obsidian">玄石 · Basalt</option>
-                  <option value="dusk">松烟 · Rosewood</option>
+                  <option value="dusk">松烟 · Pine Ink</option>
                 </select>
               </label>
             </div>
@@ -628,8 +655,8 @@
             <h2>编辑区默认字号</h2>
             <div class="font-row">
               <input id="set-font-size" type="range" min="12" max="28" step="0.5" aria-label="编辑区字号">
-              <span id="set-font-size-val" class="font-val">15.5 px</span>
-              <button id="btn-font-size-reset" type="button" class="mini-btn">重置 15.5px</button>
+              <span id="set-font-size-val" class="font-val">15.5</span>
+              <button id="btn-font-size-reset" type="button" class="mini-btn">恢复默认字号</button>
             </div>
           </div>
 
@@ -646,8 +673,8 @@
             <h2>正文版心宽度</h2>
             <div class="font-row">
               <input id="set-editor-width" type="range" min="560" max="1600" step="20" aria-label="正文版心宽度">
-              <span id="set-editor-width-val" class="font-val">780 px</span>
-              <button id="btn-editor-width-reset" type="button" class="mini-btn">重置 780px</button>
+              <span id="set-editor-width-val" class="font-val">适中</span>
+              <button id="btn-editor-width-reset" type="button" class="mini-btn">恢复默认</button>
             </div>
             <label class="set-toggle set-toggle-compact">
               <input id="set-editor-full-width" type="checkbox">
@@ -681,9 +708,9 @@
               <button type="button" class="mini-btn css-snippet-btn" data-css-snippet="minimal-chrome">+ 隐藏顶栏多余按钮</button>
             </div>
             <textarea id="set-custom-css" class="css-editor" spellcheck="false"
-              placeholder=":root { --ui-accent: #1f7a5c; }&#10;.ProseMirror { line-height: 1.9; }&#10;/* 常用变量：--ui-bg / --ui-panel / --ui-text / --ui-accent */"></textarea>
+              placeholder="在这里输入自定义样式，或点击上方按钮插入示例。"></textarea>
             <div class="set-actions">
-              <p id="set-custom-css-status" class="css-status muted-tip" role="status" aria-live="polite">输入后防抖 220ms 实时生效并保存；写坏了可按 Ctrl+Alt+Shift+0 一键重置</p>
+              <p id="set-custom-css-status" class="css-status muted-tip" role="status" aria-live="polite">停止输入后自动应用并保存。按 Ctrl+Alt+Shift+0 可重置自定义外观。</p>
               <div class="set-actions-btns">
                 <button id="btn-custom-css-sample" type="button" class="mini-btn">填入示例</button>
                 <button id="btn-custom-css-clear" type="button" class="mini-btn">清空 CSS</button>
@@ -693,6 +720,12 @@
         </section>
 
         <section id="set-pane-writing" class="set-pane hidden">
+          <div class="set-group wing-choice">
+            <span>沉浸两翼</span>
+            <div class="lh-presets" role="group" aria-label="沉浸两翼">
+              <button type="button" data-wing="mist">晨雾</button><button type="button" data-wing="desk">书案</button>
+            </div>
+          </div>
           <label class="set-toggle">
             <input id="set-show-publish" type="checkbox">
             <span>

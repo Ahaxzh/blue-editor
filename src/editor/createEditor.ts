@@ -1,6 +1,7 @@
 // 编辑器组装工厂：整合 TipTap 真所见即所得内核、图片自动压缩落盘、专注/打字机模式与大纲提取
 
-import { Editor, type Range } from '@tiptap/core';
+import { createDocument, Editor, type Range } from '@tiptap/core';
+import { closeHistory } from '@tiptap/pm/history';
 import { EditorState, Plugin, PluginKey, Selection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
@@ -208,6 +209,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
     ],
     editorProps: {
       handleKeyDown(_view, event) {
+        if (event.isComposing || event.keyCode === 229) return false;
         if (slashCtrl?.handleKeyDown(event)) return true;
         // 代码块内按 Tab 插入两个空格，不再切走焦点
         if (event.key === 'Tab' && editor.isActive('codeBlock')) {
@@ -359,6 +361,15 @@ export function createBlueEditor(opts: EditorHostOptions) {
       });
       return Math.round((performance.now() - t0) * 10) / 10;
     },
+    replaceMarkdownUndoable(md: string): void {
+      const doc = createDocument(markdownToEditorHtml(md), editor.schema);
+      cancelScroll();
+      // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
+      const tr = closeHistory(editor.state.tr).setTime(0);
+      tr.replaceWith(0, tr.doc.content.size, doc.content);
+      tr.setSelection(Selection.atStart(tr.doc));
+      editor.view.dispatch(tr);
+    },
     getMarkdown(): string {
       return editorJsonToMarkdown(editor.getJSON());
     },
@@ -391,6 +402,11 @@ export function createBlueEditor(opts: EditorHostOptions) {
       } catch {
         // 忽略边界定位异常
       }
+    },
+    refreshFloatingTools(): void {
+      tableCtrl.update();
+      if (editor.view.hasFocus()) bubbleCtrl.update();
+      else bubbleCtrl.hide();
     },
     refreshFocusBlock(): void {
       updateFocusBlock(editor);

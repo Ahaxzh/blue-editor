@@ -51,10 +51,45 @@ pub fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn history_dir(app: &tauri::AppHandle, doc_path: &str) -> Result<PathBuf, String> {
-    let base = app_data_dir(app)?;
-    let norm = Path::new(doc_path).to_string_lossy().to_string();
-    Ok(base.join("history").join(path_sha1(&norm)))
+pub fn history_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("history"))
+}
+
+/// 仅用于比较和定位历史目录，不改变实际打开的文件路径。
+pub fn normalize_doc_path_key(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        let mut key = path.replace('/', "\\").to_lowercase();
+        if key.starts_with(r"\\?\unc\") {
+            key.replace_range(..8, r"\\");
+        } else if key.starts_with(r"\\?\") {
+            key.drain(..4);
+        }
+        key.truncate(key.trim_end_matches('\\').len());
+        key
+    }
+    #[cfg(not(windows))]
+    path.trim_end_matches('/').to_owned()
+}
+
+pub fn history_dir(root: &Path, doc_path: &str) -> PathBuf {
+    let key = normalize_doc_path_key(doc_path);
+    let dir = root.join(path_sha1(&key));
+    #[cfg(windows)]
+    if !dir.exists() {
+        // 旧版直接对原路径取哈希。即使这次从不同入口打开，也要找到原目录。
+        let extended = match key.strip_prefix(r"\\") {
+            Some(unc) => format!(r"\\?\UNC\{unc}"),
+            None => format!(r"\\?\{key}"),
+        };
+        for alias in [doc_path, &key.replace('\\', "/"), &extended, &extended.replace('\\', "/")] {
+            let old = root.join(path_sha1(alias));
+            if old != dir && fs::read_dir(&old).is_ok_and(|mut entries| entries.next().is_some()) {
+                return old;
+            }
+        }
+    }
+    dir
 }
 
 pub fn drafts_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -215,6 +250,25 @@ pub fn get_startup_files(state: tauri::State<'_, OpenedFilesState>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_history_keys_and_legacy_aliases() {
+        let root = std::env::temp_dir().join(format!("blue-paths-{}-{}", std::process::id(), now_ms()));
+        let paths = [r"C:\Foo\a.md", "c:/foo/a.md", r"\\?\C:\Foo\a.md\"];
+        for path in paths {
+            assert_eq!(normalize_doc_path_key(path), r"c:\foo\a.md");
+            assert_eq!(history_dir(&root, path), history_dir(&root, paths[0]));
+        }
+        assert_eq!(normalize_doc_path_key(r"\\?\UNC\Server\Share\a.md"), r"\\server\share\a.md");
+        let old = root.join(path_sha1(paths[1]));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("1.md"), "旧版").unwrap();
+        for path in paths {
+            assert_eq!(history_dir(&root, path), old);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

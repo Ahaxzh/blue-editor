@@ -10,6 +10,7 @@ import {
   isMac,
   isTauri,
   isWindows,
+  resolveImageDisplaySrc,
   type AppSettings,
 } from './services/bridge';
 import {
@@ -17,7 +18,9 @@ import {
   type SidebarPane, type SidebarOptions,
 } from './ui/sidebarState';
 import { editorJsonToMarkdown, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
-import { createSplitScroll } from './ui/splitScroll';
+import { attachSplitResizer, createSplitScroll } from './ui/splitScroll';
+import { createImmersivePeek, extractPeekTargets, type PeekTarget } from './ui/immersivePeek';
+import { sourceMirror } from './ui/sourceMirror';
 import { applyCnTypographyToEditor, countDocumentWords } from './services/typography';
 import { iconSvg } from './utils/icons';
 import { showConfirmDialog, showInputDialog } from './ui/dialogs';
@@ -26,6 +29,7 @@ import {
   bindExternalChangeBanner,
   handleExternalFileChange,
   initExternalSync,
+  invalidateExternalReload,
   refreshExternalBanner,
   releaseWatch,
   retainWatch,
@@ -48,6 +52,7 @@ import {
 import {
   bindFindAndCmdEvents,
   initFindAndCmd,
+  isFindBarFocused,
   revealSearchHit,
   openCmdPalette,
   openFindBar,
@@ -63,6 +68,7 @@ import {
 import {
   bindHistoryDialogEvents,
   initHistoryDialog,
+  invalidateHistoryDialog,
   openHistoryDialog,
 } from './ui/historyDialog';
 import {
@@ -100,7 +106,7 @@ import {
 import { initNativeFileDrop } from './ui/nativeFileDrop';
 import { presentToast } from './ui/projectShare';
 import { basename, dirname, isSamePath, resolveLocalPath } from './ui/paths';
-import type { DocTab } from './ui/types';
+import type { DocTab as BaseTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
 import {
@@ -149,10 +155,17 @@ async function flushSessionSave(): Promise<void> {
   await sessionSaver.flush();
 }
 
+type DocTab = BaseTab & {
+  editRevision: number;
+  saveQueue?: Promise<boolean>;
+  draftId?: string;
+  draftQueue?: Promise<void>;
+};
 let tabs: DocTab[] = [];
 let activeTabId = '';
 let sourceMode = false;
 let splitOpen = false;
+let immersiveMode = false;
 let focusMode = false;
 let typewriterMode = false;
 // 草稿防抖按标签独立计时，快速切标签不会互相顶掉未落盘的草稿
@@ -178,6 +191,7 @@ const blueEd = createBlueEditor({
   onChange: () => {
     const tab = getActiveTab();
     if (!tab) return;
+    tab.editRevision++;
     tab.dirty = true;
     markTypingActivity();
     renderTabBar();
@@ -185,9 +199,7 @@ const blueEd = createBlueEditor({
     scheduleDraftSave(tab);
     splitInput(0);
   },
-  onSelectionChange: () => {
-    // 选区变化时按需刷新
-  },
+  onSelectionChange: () => {},
   onOpenCard: (text) => openPublishDialog('card', text),
   onOpenLink: (href) => void handleOpenLink(href),
   onToast: showToast,
@@ -195,6 +207,12 @@ const blueEd = createBlueEditor({
 
 const splitScroll = createSplitScroll(['wysiwyg-scroll', 'source-editor', 'split-source', 'split-preview'].map(id => $(id)), blueEd.cancelScroll);
 let original: { doc: typeof blueEd.editor.state.doc; markdown: string } | undefined;
+// 撤销整篇替换时，编辑器会重建根节点，但会复用原有的段落。
+const restoredSources = new WeakMap<typeof blueEd.editor.state.doc, NonNullable<typeof original>>();
+function rememberSource(markdown: string): void {
+  const doc = blueEd.editor.state.doc;
+  if (doc.firstChild) restoredSources.set(doc.firstChild, { doc, markdown });
+}
 let serialized: ReturnType<typeof serializeWithLines> | undefined;
 let serializedDoc: typeof blueEd.editor.state.doc | undefined;
 function richSnapshot() {
@@ -204,6 +222,187 @@ function richSnapshot() {
     serializedDoc = doc;
   }
   return serialized!;
+}
+
+const panes = $('panes');
+const richScroll = $('wysiwyg-scroll');
+const primarySource = $<HTMLTextAreaElement>('source-editor');
+const splitSource = $<HTMLTextAreaElement>('split-source');
+const peekHost = $('immersive-peek-host');
+const peekTrigger = $('btn-peek-chapter');
+let lastSource: HTMLTextAreaElement | null = null;
+function currentSource() {
+  return sourceMode ? primarySource : splitOpen && lastSource === splitSource ? splitSource : null;
+}
+function capturePlace() {
+  const src = currentSource();
+  const { doc, selection } = blueEd.editor.state;
+  return { id: activeTabId, doc, selection, src, start: src?.selectionStart ?? 0 };
+}
+function lineStarts(text: string) {
+  const starts = [0];
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+  return starts;
+}
+// 无标题时按段落查找。源码切回后按原行号匹配，重复的段落按出现顺序找。
+function resolvePeekIndex(targets: PeekTarget[]) {
+  const src = currentSource();
+  let current = -1;
+  if (src) {
+    const pos = src.selectionDirection === 'backward' ? src.selectionStart : src.selectionEnd;
+    const line = src.value.slice(0, pos).split('\n').length - 1;
+    for (const t of targets) if (t.sourceLine <= line) current = t.index;
+    return current;
+  }
+  const { doc, selection } = blueEd.editor.state;
+  if (targets.some(t => t.headingPos == null)) {
+    const lines = original?.doc === doc ? matchSourceBlocks(original.markdown, blueEd.editor.getJSON()) : richSnapshot().blockLines;
+    const byLine = new Map(lines.map(b => [b.line, b.index]));
+    const positions: number[] = [], candidates: number[] = [];
+    doc.forEach((node, pos, index) => {
+      positions.push(pos);
+      if (node.type.name === targets[0].kind && node.textContent.trim()) candidates.push(index);
+    });
+    for (const t of targets) t.headingPos ??= positions[byLine.get(t.sourceLine) ?? candidates[t.index]];
+  }
+  for (const t of targets) if (t.headingPos != null && t.headingPos <= selection.head) current = t.index;
+  return current;
+}
+function jumpPeek(target: PeekTarget) {
+  const src = currentSource();
+  if (!src) {
+    if (target.headingPos != null) blueEd.scrollToPos(target.headingPos);
+    return;
+  }
+  const pos = lineStarts(src.value)[target.sourceLine] ?? src.value.length;
+  selectSourceRange(pos, pos, src);
+}
+const immersivePeek = createImmersivePeek({
+  container: peekHost, trigger: peekTrigger, getMarkdown: getCurrentMarkdown,
+  getHeadings: () => currentSource() ? [] : blueEd.getHeadings(),
+  getCurrentTargetIndex: resolvePeekIndex, onJump: jumpPeek,
+});
+const togglePeek = () => {
+  if (!composing && !blueEd.editor.view.composing) immersivePeek.toggleQuickMenu();
+};
+
+// 舞台向两侧展开，排版容器保留侧栏占用的宽度。整栏只平移，不逐帧改变折行位置。
+let slide: Animation | undefined;
+function toggleImmersive() {
+  if (composing || blueEd.editor.view.composing) return;
+  const place = capturePlace();
+  const left = panes.getBoundingClientRect().left;
+  slide?.cancel();
+  blueEd.cancelScroll();
+  const anchorY = () => place.src ? sourceMirror(place.src).offset(place.start) - place.src.scrollTop
+    : blueEd.editor.view.coordsAtPos(place.selection.from).top;
+  const y = anchorY();
+  immersiveMode = !immersiveMode;
+  document.body.classList.toggle('immersive-mode', immersiveMode);
+  $('sidebar').inert = immersiveMode;
+  const label = immersiveMode ? '退出沉浸' : '沉浸';
+  $('btn-immersive').querySelector('span')!.textContent = label;
+  $('btn-immersive').setAttribute('aria-label', label);
+  const correct = () => {
+    if (place.id !== activeTabId || place.doc !== blueEd.editor.state.doc || currentSource() !== place.src) return;
+    const delta = anchorY() - y;
+    if (Math.abs(delta) > .01) (place.src ?? richScroll).scrollTop += delta;
+  };
+  correct();
+  const dx = left - panes.getBoundingClientRect().left;
+  syncStage();
+  if (dx && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+    slide = panes.animate([{ transform: `translateX(${dx}px)` }, { transform: 'translateX(0)' }],
+      { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+    slide.onfinish = () => { syncStage(); blueEd.refreshFloatingTools(); };
+  } else blueEd.refreshFloatingTools();
+  const scroll = place.src ?? richScroll;
+  const top = scroll.scrollTop;
+  requestAnimationFrame(() => { if (scroll.scrollTop === top) correct(); });
+}
+function setImmersiveWing(wing: 'mist' | 'desk', persist = true) {
+  settings.immersiveWing = document.documentElement.dataset.immersiveWing = wing;
+  document.querySelectorAll<HTMLElement>('[data-wing]').forEach(btn => {
+    const active = btn.dataset.wing === wing;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  syncStage();
+  if (persist) {
+    void bridge.settingsSet({ immersiveWing: wing });
+    const name = wing === 'desk' ? '书案' : '晨雾';
+    if (!immersiveMode) {
+      showToast(`沉浸两翼已设为「${name}」，进入沉浸模式后生效`);
+    } else if (!$('editor-stage').classList.contains('has-wings')) {
+      const reason = settings.editorFullWidth
+        ? '铺满全宽'
+        : splitOpen
+          ? '双栏分屏'
+          : '当前窗口较窄';
+      showToast(`沉浸两翼已设为「${name}」（${reason}时自动收起两翼）`);
+    }
+  }
+}
+function syncStage() {
+  const stage = $('editor-stage');
+  const text = sourceMode ? primarySource : blueEd.editor.view.dom;
+  const rect = text.getBoundingClientRect();
+  const host = stage.getBoundingClientRect();
+  const padding = sourceMode ? parseFloat(getComputedStyle(text).paddingLeft) : 0;
+  const width = sourceMode ? primarySource.clientWidth - 2 * padding : rect.width;
+  peekHost.style.setProperty('--peek-top', `${panes.offsetTop}px`);
+  // 紧凑/适中版心预留 1048px 舒展开口供宽表与长代码自然舒展；宽敞版心(如 1080px)按实际正文加左右呼吸边距，避免宽屏下两翼被误禁用
+  const opening = width < 980 ? Math.max(1048, Math.ceil(width) + 96) : Math.ceil(width) + 48;
+  const wingWidth = Math.floor((host.width - opening) / 2);
+  stage.style.setProperty('--wing-opening', `${opening}px`);
+  stage.classList.toggle('has-wings', !splitOpen && !settings.editorFullWidth && wingWidth >= 32);
+}
+
+// 只切换外层布局，宽块由 CSS 随正文和字体变化自动调整。
+function updateWideBlocks() {
+  const wide = !splitOpen && !sourceMode && !settings.editorFullWidth && richScroll.clientWidth >= 880
+    && blueEd.editor.view.dom.clientWidth < 980;
+  panes.classList.toggle('wide-blocks', wide);
+  blueEd.refreshFloatingTools();
+}
+function refreshLayout() {
+  syncStage();
+  splitScroll.invalidate();
+  updateWideBlocks();
+}
+let splitResizer: ReturnType<typeof attachSplitResizer>;
+function bindStage() {
+  splitResizer = attachSplitResizer({
+    container: panes, resizer: $('split-resizer'), minRatio: .28, maxRatio: .72, initialRatio: settings.splitRatio ?? .5,
+    onCommit(ratio) {
+      settings.splitRatio = ratio;
+      void bridge.settingsSet({ splitRatio: ratio });
+      refreshLayout();
+    },
+  });
+  const resize = new ResizeObserver(refreshLayout);
+  for (const el of [panes, $('editor-stage'), $('primary-pane'), $('external-change-banner')]) resize.observe(el);
+  window.addEventListener('resize', refreshLayout);
+  document.fonts?.addEventListener('loadingdone', blueEd.refreshFloatingTools);
+  const appearance = new MutationObserver(blueEd.refreshFloatingTools);
+  appearance.observe(document.documentElement, { attributes: true, attributeFilter: ['data-skin', 'style'] });
+  appearance.observe(document.head, { childList: true, subtree: true, characterData: true });
+  richScroll.addEventListener('focusin', () => { lastSource = null; });
+  for (const src of [primarySource, splitSource]) {
+    src.addEventListener('focus', () => { lastSource = src; });
+  }
+  // 沉浸模式下滚动时显现滚动条，停滚 900ms 后自动安静隐去
+  for (const scroller of [richScroll, primarySource, splitSource, $('split-preview')]) {
+    let hideTimer = 0;
+    const markScrolling = () => {
+      if (!immersiveMode) return;
+      scroller.classList.add('is-scrolling');
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => scroller.classList.remove('is-scrolling'), 900);
+    };
+    scroller.addEventListener('scroll', markScrolling, { passive: true });
+    scroller.addEventListener('wheel', markScrolling, { passive: true });
+  }
 }
 
 // 弹窗模块只拿到 getter / 动作，不反向依赖本文件
@@ -226,12 +425,27 @@ initPublishDialog({
 initHistoryDialog({
   getActiveTab: () => getActiveTab(),
   getMarkdown: () => getCurrentMarkdown(),
-  onRestored: (content) => {
+  onRestored: (content, tabId, docPath) => {
     const tab = getActiveTab();
-    if (!tab) return;
+    if (!tab || tab.id !== tabId || tab.path !== docPath) throw new Error('当前文档已切换');
+    const revision = tab.editRevision;
     resetSplit();
-    if (sourceMode) $<HTMLTextAreaElement>('source-editor').value = content;
-    else blueEd.setMarkdown(content);
+    if (sourceMode) {
+      primarySource.focus();
+      primarySource.select();
+      try {
+        document.execCommand?.('insertText', false, content);
+      } catch { /* 部分浏览器不允许脚本插入文字，改用直接赋值。 */ }
+      if (primarySource.value !== content) primarySource.value = content;
+    } else {
+      rememberSource(getCurrentMarkdown());
+      blueEd.replaceMarkdownUndoable(content);
+      original = { doc: blueEd.editor.state.doc, markdown: content };
+      rememberSource(content);
+      blueEd.editor.view.focus();
+    }
+    // 原生插入可能没有触发输入事件，避免漏记或重复计数。
+    if (revision === tab.editRevision) tab.editRevision++;
     tab.content = content;
     tab.dirty = true;
     renderTabBar();
@@ -251,7 +465,7 @@ initUpdateDialog({
 });
 
 initHelpDialog({
-  showToast,
+  showToast, toggleImmersive, togglePeek,
   toggleSourceMode,
   toggleSplitPane,
   openFindBar,
@@ -283,7 +497,17 @@ initExternalSync({
   isSourceMode: () => sourceMode,
   setEditorMarkdown: (md, scrollTop) => {
     resetSplit();
-    return blueEd.setMarkdown(md, scrollTop);
+    const ms = blueEd.setMarkdown(md, scrollTop);
+    original = { doc: blueEd.editor.state.doc, markdown: md };
+    return ms;
+  },
+  onDiskApplied: tab => {
+    const target = tabs.find(t => t === tab);
+    if (target) clearTabDraft(target);
+    if (getActiveTab() === tab) {
+      invalidateHistoryDialog();
+      resetFindHits();
+    }
   },
   refreshWordsAndOutline,
   syncSplitPane: () => {
@@ -317,6 +541,8 @@ initFileTree({
 } satisfies FileTreeDeps);
 
 initFindAndCmd({
+  toggleImmersive, togglePeek, setImmersiveWing,
+  resetSplitRatio: () => splitResizer.reset(true),
   isSourceMode: () => sourceMode,
   getEditorHost: () => sourceMode ? {
     ...blueEd,
@@ -343,6 +569,7 @@ initFindAndCmd({
 } satisfies FindCmdDeps);
 
 initSettingsDialog({
+  setImmersiveWing,
   onRestoreSessionChange,
   getSettings: () => settings,
   showToast,
@@ -472,7 +699,8 @@ function setFocusMode(on: boolean): void {
   focusMode = on;
   document.body.classList.toggle('focus-mode', on);
   if (!on) clearTypingState();
-  $('btn-focus').classList.toggle('active', on);
+  settings.focusMode = on;
+  $('btn-focus').setAttribute('aria-checked', String(on));
   const box = $<HTMLInputElement>('set-focus-mode');
   if (box) box.checked = on;
   blueEd.refreshFocusBlock();
@@ -482,7 +710,8 @@ function setFocusMode(on: boolean): void {
 function setTypewriterMode(on: boolean): void {
   typewriterMode = on;
   document.body.classList.toggle('typewriter-mode', on);
-  $('btn-typewriter').classList.toggle('active', on);
+  settings.typewriterMode = on;
+  $('btn-typewriter').setAttribute('aria-checked', String(on));
   const box = $<HTMLInputElement>('set-typewriter-mode');
   if (box) box.checked = on;
   blueEd.refreshFocusBlock();
@@ -571,7 +800,7 @@ function applyEditorFontSize(
   settings.editorFontSize = next;
   const range = document.getElementById('set-font-size') as HTMLInputElement | null;
   if (range) range.value = String(next);
-  const labelText = `${formatFontSizeLabel(next)} px`;
+  const labelText = formatFontSizeLabel(next);
   const labelEl = document.getElementById('set-font-size-val');
   if (labelEl) labelEl.textContent = labelText;
   const popFontVal = document.getElementById('pop-font-val');
@@ -586,9 +815,8 @@ function applyEditorFontSize(
   }
 
   if (toast) {
-    const label = formatFontSizeLabel(next);
     if (isReset) {
-      showToast(`正文字号已恢复默认（${label} px）`);
+      showToast(`正文字号已恢复默认（${labelText}）`);
     } else {
       const pct = Math.round((next / DEFAULT_EDITOR_FONT_SIZE) * 100);
       const edge = !changed
@@ -598,7 +826,7 @@ function applyEditorFontSize(
             ? ' · 已最小'
             : ''
         : '';
-      showToast(`正文字号：${label} px（${pct}%${edge}）`);
+      showToast(`正文字号：${labelText}（${pct}%${edge}）`);
     }
   }
 }
@@ -636,7 +864,7 @@ function applyEditorWidth(
   const safe = Number.isFinite(px) ? px : DEFAULT_EDITOR_WIDTH;
   const next = Math.round(Math.min(MAX_EDITOR_WIDTH, Math.max(MIN_EDITOR_WIDTH, safe)));
   editorWidth = next;
-  settings.editorWidth = next;
+  settings.editorMaxWidth = settings.editorWidth = next;
   settings.editorFullWidth = fullWidth;
   document.documentElement.style.setProperty('--editor-max-width', `${next}px`);
   document.body.classList.toggle('editor-full-width', fullWidth);
@@ -646,32 +874,28 @@ function applyEditorWidth(
     range.value = String(next);
     range.disabled = fullWidth;
   }
-  const labelEl = document.getElementById('set-editor-width-val');
-  if (labelEl) labelEl.textContent = fullWidth ? '全宽' : `${next} px`;
+  const preset = document.querySelector<HTMLElement>(`.width-preset[data-width-preset="${next}"]`);
+  const label = fullWidth ? '全宽' : preset?.textContent.trim() || '自定义';
+  $('set-editor-width-val').textContent = $('pop-editor-width-val').textContent = label;
+  $('pop-full-width').setAttribute('aria-pressed', String(fullWidth));
   const box = document.getElementById('set-editor-full-width') as HTMLInputElement | null;
   if (box) box.checked = fullWidth;
 
-  // 状态栏宽幅胶囊与上弹浮层同步（只改 #btn-width-label，保留按钮内 SVG 图标）
-  const statusBtn = document.getElementById('btn-width-popover');
-  const statusLabel = document.getElementById('btn-width-label');
-  if (statusLabel) statusLabel.textContent = fullWidth ? '全宽' : `${next}px`;
-  if (statusBtn) statusBtn.classList.toggle('active', fullWidth || next !== DEFAULT_EDITOR_WIDTH);
-  const popVal = document.getElementById('pop-editor-width-val');
-  if (popVal) popVal.textContent = fullWidth ? '全宽' : `${next} px`;
-  const popRange = document.getElementById('pop-editor-width') as HTMLInputElement | null;
-  if (popRange) popRange.value = String(next);
-  const activePreset = fullWidth ? 'full' : next === 780 ? '780' : next === 1080 ? '1080' : '';
+  $<HTMLInputElement>('pop-editor-width').value = String(next);
   document.querySelectorAll<HTMLElement>('.width-preset[data-width-preset]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.widthPreset === activePreset);
+    const active = !fullWidth && btn === preset;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 
-  if (persist) void bridge.settingsSet({ editorWidth: next, editorFullWidth: fullWidth });
+  refreshLayout();
+  if (persist) void bridge.settingsSet({ editorWidth: next, editorMaxWidth: next, editorFullWidth: fullWidth });
 }
 
 function toggleEditorFullWidth(force?: boolean): void {
   const next = force !== undefined ? force : !document.body.classList.contains('editor-full-width');
   applyEditorWidth(editorWidth, { fullWidth: next });
-  showToast(next ? '正文已铺满全宽' : `已恢复自定义版心（${editorWidth} px）`);
+  showToast(next ? '正文已铺满全宽' : '已恢复原来的版心');
 }
 
 function resetSidebarAndEditorWidths(): void {
@@ -715,7 +939,7 @@ function bindWidthResizers(): void {
   });
   sidebarHandle.addEventListener('dblclick', () => {
     applySidebarWidth(DEFAULT_SIDEBAR_WIDTH);
-    showToast(`侧栏宽度已重置为 ${DEFAULT_SIDEBAR_WIDTH} px`);
+    showToast('侧栏已恢复默认宽度');
   });
 }
 
@@ -730,11 +954,10 @@ function bindWidthPopover(): void {
 
   btn.addEventListener('click', () => setOpen(pop.classList.contains('hidden')));
 
+  $('pop-full-width').addEventListener('click', () => toggleEditorFullWidth());
   pop.querySelectorAll<HTMLElement>('[data-width-preset]').forEach((presetBtn) => {
     presetBtn.addEventListener('click', () => {
-      const preset = presetBtn.dataset.widthPreset;
-      if (preset === 'full') applyEditorWidth(editorWidth, { fullWidth: true });
-      else applyEditorWidth(Number(preset), { fullWidth: false });
+      applyEditorWidth(Number(presetBtn.dataset.widthPreset), { fullWidth: false });
     });
   });
 
@@ -763,15 +986,21 @@ function bindWidthPopover(): void {
     if (!pop.contains(target) && !btn.contains(target)) setOpen(false);
   });
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !pop.classList.contains('hidden')) setOpen(false);
+    if (e.key === 'Escape' && !e.isComposing && !document.querySelector('dialog[open]') && !pop.classList.contains('hidden')) {
+      setOpen(false);
+      btn.focus({ preventScroll: true });
+      e.preventDefault();
+    }
   });
 }
 
 function toggleSidebar(force?: boolean, persist = true): void {
   const sb = $('sidebar');
+  if (immersiveMode) toggleImmersive();
   const next = force !== undefined ? force : sb.classList.contains('hidden');
   sb.classList.toggle('hidden', !next);
   $('btn-sidebar').classList.toggle('active', next);
+  refreshLayout();
   const box = $<HTMLInputElement>('set-sidebar');
   if (box) box.checked = next;
   if (persist) {
@@ -790,6 +1019,7 @@ function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
     const active = (btn as HTMLElement).dataset.pane === pane;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', String(active));
+    (btn as HTMLElement).tabIndex = active ? 0 : -1;
   });
   $('pane-files').classList.toggle('hidden', pane !== 'files');
   $('pane-outline').classList.toggle('hidden', pane !== 'outline');
@@ -863,8 +1093,6 @@ function renderTabBar(): void {
   }
   const active = getActiveTab();
   if (active) {
-    const location = active.path ? dirname(active.path) || '/' : active.title.replace(/\.(?:md|markdown|mdown)$/i, '');
-    $('article-location').textContent = location;
     const pending = active.dirty || active.missingOnDisk;
     document.title = `${active.title}${pending ? ' •' : ''} — Blue Editor`;
   }
@@ -874,6 +1102,12 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
   if (activeTabId === id) return;
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return;
+  invalidateHistoryDialog();
+  const previous = getActiveTab();
+  if (previous) invalidateExternalReload(previous);
+  invalidateExternalReload(tab);
+  immersivePeek.closeQuickMenu();
+  lastSource = null;
   if (!opts?.skipSync) syncActiveTabContent();
   resetSplit();
   original = undefined;
@@ -887,6 +1121,7 @@ function activateTab(id: string, opts?: { skipSync?: boolean }): void {
     $('stat-perf').textContent = '源码模式';
   } else {
     const ms = blueEd.setMarkdown(tab.content, targetScroll);
+    original = { doc: blueEd.editor.state.doc, markdown: tab.content };
     $('stat-perf').textContent = `渲染 ${ms} ms`;
   }
   renderTabBar();
@@ -919,6 +1154,7 @@ function appendTab(opts: {
     path: opts.path || null,
     content: opts.content ?? '',
     dirty: Boolean(opts.dirty),
+    editRevision: 0,
     eol: opts.eol || 'LF',
     scrollTop: 0,
   };
@@ -953,14 +1189,12 @@ async function closeTab(id: string): Promise<void> {
     if (choice === 'primary') {
       if (activeTabId !== tab.id) activateTab(tab.id);
       const saved = await saveActiveTab(false);
-      if (!saved) return;
+      if (!saved || tab.dirty || tab.missingOnDisk) return;
     }
   }
   const curIdx = tabs.findIndex((t) => t.id === id);
   if (curIdx === -1) return;
-  window.clearTimeout(draftTimers.get(tab.id));
-  draftTimers.delete(tab.id);
-  void bridge.draftClear(tab.id);
+  clearTabDraft(tab);
   tabs.splice(curIdx, 1);
   void releaseWatch(tab.path);
   if (!tabs.length) {
@@ -1006,7 +1240,29 @@ async function openFileByPath(filePath: string, canOpen?: () => boolean): Promis
 async function saveActiveTab(saveAs = false): Promise<boolean> {
   const tab = getActiveTab();
   if (!tab) return false;
-  syncActiveTabContent();
+  const save = async () => {
+    if (!tabs.includes(tab)) return false;
+    try {
+      return await saveTab(tab, saveAs);
+    } catch (err) {
+      showToast(`保存失败：${err}`);
+      return false;
+    }
+  };
+  const pending = tab.saveQueue ? tab.saveQueue.then(save) : save();
+  tab.saveQueue = pending;
+  try {
+    return await pending;
+  } finally {
+    if (tab.saveQueue === pending) tab.saveQueue = undefined;
+  }
+}
+
+async function saveTab(tab: DocTab, saveAs: boolean): Promise<boolean> {
+  if (getActiveTab() === tab) syncActiveTabContent();
+  const savingRevision = tab.editRevision;
+  const content = tab.content;
+  const oldPath = tab.path;
   let targetPath = saveAs ? null : tab.path;
   if (!targetPath) {
     const picked = await bridge.pickSaveFile(tab.path || tab.title || 'untitled.md', 'Markdown', ['md']);
@@ -1016,6 +1272,7 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
   const duplicate = tabs.find(
     (t) => t !== tab && isSamePath(t.path, targetPath)
   );
+  const duplicateRevision = duplicate?.editRevision;
   if (duplicate?.dirty) {
     const choice = await showConfirmDialog({
       title: `覆盖「${duplicate.title}」？`,
@@ -1024,42 +1281,59 @@ async function saveActiveTab(saveAs = false): Promise<boolean> {
     });
     if (choice !== 'primary') return false;
   }
-  if (getActiveTab() !== tab) return false;
-  const oldPath = tab.path;
-  try {
-    await bridge.writeTextFile(targetPath, tab.content, tab.eol);
-    if (oldPath !== targetPath) {
-      retainWatch(targetPath);
-      await releaseWatch(oldPath);
+  if (!tabs.includes(tab) || oldPath !== tab.path || duplicate?.editRevision !== duplicateRevision) return false;
+  invalidateExternalReload(tab);
+  await bridge.writeTextFile(targetPath, content, tab.eol);
+  if (!tabs.includes(tab) || oldPath !== tab.path) return false;
+  invalidateExternalReload(tab);
+  // 另存为期间另一标签可能又有新输入，不能沿用之前的确认把它关掉。
+  const other = tabs.find(t => t !== tab && isSamePath(t.path, targetPath));
+  if (other) {
+    if (other !== duplicate || other.editRevision !== duplicateRevision || other.saveQueue) {
+      showToast('已写入目标文件，另一标签有新变化，已保留两份文档');
+      return false;
     }
-    tab.path = targetPath;
-    tab.title = basename(targetPath);
-    tab.dirty = false;
-    tab.externalChange = null;
-    tab.missingOnDisk = false;
-    // 另存为覆盖了另一个已打开标签的文件：释放旧标签并清理其草稿，避免两个标签绑定同一路径
-    if (duplicate && tabs.includes(duplicate)) {
-      if (getActiveTab() === duplicate) activateTab(tab.id);
-      window.clearTimeout(draftTimers.get(duplicate.id));
-      draftTimers.delete(duplicate.id);
-      void bridge.draftClear(duplicate.id);
-      void releaseWatch(duplicate.path);
-      tabs = tabs.filter((t) => t.id !== duplicate.id);
-    }
-    window.clearTimeout(draftTimers.get(tab.id));
-    draftTimers.delete(tab.id);
-    void bridge.draftClear(tab.id);
-    renderTabBar();
-    refreshExternalBanner();
-    showToast(`已保存 ${tab.title}`);
-    if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
-    else void refreshFileTree();
-    if (saveAs || oldPath !== targetPath) onSessionChange();
-    return true;
-  } catch (err) {
-    showToast(`保存失败: ${err}`);
-    return false;
+    if (getActiveTab() === other) activateTab(tab.id);
+    clearTabDraft(other);
+    void releaseWatch(other.path);
+    tabs = tabs.filter(t => t !== other);
   }
+  if (oldPath !== targetPath) {
+    if (getActiveTab() === tab) invalidateHistoryDialog();
+    retainWatch(targetPath);
+    void releaseWatch(oldPath);
+  }
+  tab.path = targetPath;
+  tab.title = basename(targetPath);
+  tab.externalChange = null;
+  tab.missingOnDisk = false;
+  if (tab.editRevision === savingRevision) {
+    tab.dirty = false;
+    clearTabDraft(tab);
+  } else {
+    tab.dirty = true;
+    scheduleDraftSave(tab);
+  }
+  renderTabBar();
+  refreshExternalBanner();
+  showToast(tab.dirty ? `已保存「${tab.title}」的上一版，新改动尚未保存` : `已保存 ${tab.title}`);
+  if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
+  else void refreshFileTree();
+  if (saveAs || oldPath !== targetPath) onSessionChange();
+  return !tab.dirty;
+}
+
+// 草稿写入与清理也要按序，避免慢写入在保存成功后又留下旧稿。
+function queueDraft(tab: DocTab, write: (id: string) => Promise<void>): void {
+  const id = tab.draftId ?? tab.id;
+  tab.draftQueue = (tab.draftQueue ?? Promise.resolve()).then(() => write(id))
+    .catch(err => showToast(`处理「${tab.title}」的草稿失败：${err}`));
+}
+
+function clearTabDraft(tab: DocTab): void {
+  window.clearTimeout(draftTimers.get(tab.id));
+  draftTimers.delete(tab.id);
+  queueDraft(tab, bridge.draftClear);
 }
 
 function scheduleDraftSave(tab: DocTab): void {
@@ -1070,7 +1344,8 @@ function scheduleDraftSave(tab: DocTab): void {
     if (!tabs.includes(tab) || !tab.dirty) return;
     // 非激活标签只存自身内容，避免读成当前编辑器里另一篇文档
     const content = tab.id === activeTabId ? getCurrentMarkdown() : tab.content;
-    void bridge.draftSave(tab.id, tab.path, content);
+    const path = tab.path;
+    queueDraft(tab, id => bridge.draftSave(id, path, content));
   }, 1500));
 }
 
@@ -1089,6 +1364,7 @@ async function handleOpenLink(href: string): Promise<void> {
 
 // ---------- 源码模式与左右分屏 ----------
 function toggleSourceMode(): void {
+  lastSource = null;
   const tab = getActiveTab();
   if (!tab) return;
   syncActiveTabContent();
@@ -1117,18 +1393,22 @@ function toggleSourceMode(): void {
   }
   refreshWordsAndOutline();
   syncSplitPane();
+  refreshLayout();
   resetFindHits();
 }
 
 function toggleSplitPane(force?: boolean): void {
   resetSplit();
+  lastSource = null;
   splitOpen = force !== undefined ? force : !splitOpen;
   $('split-pane').classList.toggle('hidden', !splitOpen);
+  $('split-resizer').hidden = !splitOpen;
   $('btn-split').classList.toggle('active', splitOpen);
   $('btn-split').setAttribute('aria-pressed', String(splitOpen));
   $('split-status-controls').classList.toggle('hidden', !splitOpen);
   updateSplitControls();
   syncSplitPane();
+  refreshLayout();
 }
 
 let splitTimer = 0, splitDeadline = 0, composing = false;
@@ -1138,6 +1418,7 @@ function clearSplitTimers() {
   splitTimer = splitDeadline = 0;
 }
 function resetSplit() {
+  immersivePeek.closeQuickMenu();
   clearSplitTimers();
   composing = false;
   splitScroll.stop();
@@ -1151,7 +1432,11 @@ function updateSplitControls() {
   button.title = enabled ? '关闭同步滚动' : '开启同步滚动';
 }
 function splitInput(side: 0 | 1) {
-  if (side === 0) original = undefined;
+  if (side === 0) {
+    const doc = blueEd.editor.state.doc;
+    const saved = !sourceMode && doc.firstChild ? restoredSources.get(doc.firstChild) : undefined;
+    original = saved?.doc.eq(doc) ? { doc, markdown: saved.markdown } : undefined;
+  }
   if (!splitOpen) serialized = serializedDoc = undefined;
   if (!splitOpen) return;
   splitScroll.editing(side);
@@ -1202,15 +1487,16 @@ function refreshWordsAndOutline(): void {
   const plain = sourceMode ? $<HTMLTextAreaElement>('source-editor').value : blueEd.editor.getText();
   const { chars, minutes } = countDocumentWords(plain);
   $('stat-words').textContent = `${chars.toLocaleString()} 字`;
-  $('article-header').hidden = sourceMode || blueEd.editor.isEmpty || !plain.trim();
-  $('article-reading').textContent = $('stat-read').textContent = `预计阅读 ${minutes} 分钟`;
+  $('stat-read').textContent = `预计阅读 ${minutes} 分钟`;
   if (!$('pane-outline').classList.contains('hidden')) {
     renderOutline();
   }
 }
 
 function sourceHeadings() {
-  return Array.from(getCurrentMarkdown().matchAll(/^ {0,3}(#{1,6})[ \t]+(.+)$/gm), (m) => ({ level: m[1].length, text: m[2], pos: m.index! }));
+  const md = getCurrentMarkdown();
+  const starts = lineStarts(md);
+  return extractPeekTargets(md).filter(t => t.kind === 'heading').map(t => ({ level: t.level, text: t.label, pos: starts[t.sourceLine] }));
 }
 
 function renderOutline(): void {
@@ -1310,11 +1596,14 @@ function bindEvents(): void {
         pressedOutside = isOut(e);
       });
       dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOut(e)) dialog.close();
+        if (pressedOutside && isOut(e) && dialog.getAttribute('closedby') === 'any') dialog.close();
       });
     });
   }
 
+  for (const btn of [peekTrigger, $('btn-immersive')]) btn.addEventListener('mousedown', e => e.preventDefault());
+  peekTrigger.addEventListener('click', togglePeek);
+  $('btn-immersive').addEventListener('click', toggleImmersive);
   $('btn-sidebar').addEventListener('click', () => toggleSidebar());
   $('btn-new-tab').addEventListener('click', () => createTab({ title: '未命名.md', content: '' }));
   $('btn-cmd').addEventListener('click', () => openCmdPalette());
@@ -1328,7 +1617,17 @@ function bindEvents(): void {
   $('btn-open-file').addEventListener('click', () => void pickAndOpenFile());
   $('btn-open-folder').addEventListener('click', () => void pickAndOpenFolder());
 
-  document.querySelectorAll<HTMLElement>('.stab').forEach((btn) => {
+  const sidebarTabs = [...document.querySelectorAll<HTMLElement>('.stab')];
+  sidebarTabs.forEach((btn, index) => {
+    btn.setAttribute('aria-controls', `pane-${btn.dataset.pane}`);
+    btn.addEventListener('keydown', e => {
+      if (e.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const count = sidebarTabs.length;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? count - 1 : (index + count + (e.key === 'ArrowLeft' ? -1 : 1)) % count;
+      switchSidebarPane(normalizeSidebarPane(sidebarTabs[next].dataset.pane), { persist: true, autoFocus: false });
+      sidebarTabs[next].focus();
+    });
     btn.addEventListener('click', () =>
       switchSidebarPane(normalizeSidebarPane(btn.dataset.pane), { persist: true, autoFocus: true })
     );
@@ -1337,6 +1636,7 @@ function bindEvents(): void {
   function onSourceInput(right = false): void {
     const tab = getActiveTab();
     if (!tab) return;
+    tab.editRevision++;
     tab.dirty = true;
     markTypingActivity();
     renderTabBar();
@@ -1397,8 +1697,13 @@ function bindEvents(): void {
     onSourceInput(true);
   });
 
-  // 状态栏按钮
-  $('btn-cn-fix').addEventListener('click', runCnTypography);
+  // 发布弹窗内整理中文排版（保留快捷键 Ctrl+Shift+T 与命令面板入口，整理后立即刷新发布预览）
+  $('btn-cn-fix').addEventListener('click', () => {
+    runCnTypography();
+    if ($<HTMLDialogElement>('publish-dialog').open) {
+      $('pub-platform').dispatchEvent(new Event('change'));
+    }
+  });
   $('btn-focus').addEventListener('click', () => setFocusMode(!focusMode));
   $('btn-typewriter').addEventListener('click', () => setTypewriterMode(!typewriterMode));
   $('btn-history').addEventListener('click', () => void openHistoryDialog());
@@ -1449,8 +1754,22 @@ function bindEvents(): void {
 
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
-    if (deferToDialog(e)) return;
+    if (e.isComposing || e.keyCode === 229 || composing || e.defaultPrevented || deferToDialog(e)) return;
     const mod = e.ctrlKey || e.metaKey;
+    if ($('math-popover').classList.contains('hidden') && $('slash-menu').classList.contains('hidden')) {
+      if (mod && e.key.toLowerCase() === 'j' && (isFindBarFocused() || blueEd.editor.view.composing)) return;
+      if (immersivePeek.handleKeyDown(e)) return;
+      if (e.key === 'F11' && !mod && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        if (!e.repeat) toggleImmersive();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        openCmdPalette();
+        return;
+      }
+    }
     if (mod && e.altKey && e.shiftKey && (e.key === '0' || e.code === 'Digit0')) {
       // 盲操急救：无视样式状态，直接清空外部主题和内联 CSS
       e.preventDefault();
@@ -1490,6 +1809,7 @@ function bindEvents(): void {
       void closeTab(activeTabId);
     } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
+      immersivePeek.closeQuickMenu();
       openFindBar();
     } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
@@ -1520,6 +1840,7 @@ function bindEvents(): void {
       !e.altKey &&
       !document.querySelector('dialog[open]') &&
       !document.activeElement?.closest('.ProseMirror, input, textarea, select, [contenteditable="true"]') &&
+      !immersiveMode && !immersivePeek.isQuickMenuOpen() &&
       !$('sidebar').classList.contains('hidden') &&
       !$('pane-files').classList.contains('hidden') &&
       getSelectedTree().path &&
@@ -1579,6 +1900,42 @@ async function restoreStartup(startupFiles: string[]): Promise<void> {
   if (settingRevision || shouldSaveAfterRestore(results, !!external)) onSessionChange();
 }
 
+async function recoverDrafts(): Promise<void> {
+  // 多窗口共用草稿目录，仅由持有会话锁的窗口询问，避免误删其他窗口的草稿。
+  if (!isSessionOwner) return;
+  const drafts = (await bridge.draftList()).filter(draft => {
+    if (!draft.content.trim() || tabs.some(t => (t.draftId ?? t.id) === draft.id)) return false;
+    const open = tabs.find(t => isSamePath(t.path, draft.path));
+    return !open || open.dirty || open.content !== draft.content;
+  }).sort((a, b) => b.savedAt - a.savedAt);
+  if (!drafts.length) return;
+  const titles = drafts.map(draft => draft.path ? basename(draft.path) : `未命名 · ${draft.content.trim().slice(0, 24)}`);
+  const choice = await showConfirmDialog({
+    title: `找到 ${drafts.length} 份未保存的草稿`,
+    message: `${titles.join('\n')}\n\n恢复后不会改动磁盘文件。取消会保留草稿，下次启动再询问。`,
+    primaryText: '恢复未保存草稿', secondaryText: '丢弃这些草稿', cancelText: '取消',
+  });
+  if (choice === 'secondary') {
+    await Promise.all(drafts.map(draft => bridge.draftClear(draft.id)));
+    return;
+  }
+  if (choice !== 'primary') return;
+  for (const draft of drafts) {
+    const existing = tabs.find(t => isSamePath(t.path, draft.path));
+    // 同一文件有多份草稿或已开始编辑时，把额外的版本单独打开。
+    const tab = existing && !existing.dirty && !existing.saveQueue ? existing : appendTab({
+      path: existing ? null : draft.path,
+      title: existing ? `${existing.title}（草稿副本）` : basename(draft.path),
+    });
+    tab.draftId = draft.id;
+    tab.content = draft.content;
+    tab.editRevision++;
+    tab.dirty = true;
+    if (tab === getActiveTab()) activeTabId = '';
+    activateTab(tab.id);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   sessionSaver.pause();
   let externalQueue = Promise.resolve();
@@ -1599,11 +1956,15 @@ async function bootstrap(): Promise<void> {
     const btn = $('btn-cmd');
     const kbd = btn.querySelector('kbd');
     if (kbd) kbd.textContent = '⌘ K';
-    btn.title = '万能命令面板 (⌘K)';
+    btn.title = '命令面板 (⌘K 或 ⌘⇧P)';
+    peekTrigger.querySelector('kbd')!.textContent = '⌘J';
+    peekTrigger.title = '大纲目录 (⌘J)';
     $('btn-settings').title = '设置中心 (⌘,)';
   }
 
   settings = await bridge.settingsGet();
+  setImmersiveWing(settings.immersiveWing === 'desk' ? 'desk' : 'mist', false);
+  bindStage();
   updateSplitControls();
   isSessionOwner = await bridge.sessionIsOwner().catch(() => false);
   const startupFiles = await bridge.consumeStartupFiles();
@@ -1626,12 +1987,13 @@ async function bootstrap(): Promise<void> {
     false
   );
   applyEditorWidth(
-    typeof settings.editorWidth === 'number' ? settings.editorWidth : DEFAULT_EDITOR_WIDTH,
+    settings.editorWidth ?? settings.editorMaxWidth ?? DEFAULT_EDITOR_WIDTH,
     { persist: false, fullWidth: settings.editorFullWidth === true }
   );
 
   await bridge.onExternalFileChanged((ev) => void handleExternalFileChange(ev));
   await restoreStartup(startupFiles);
+  await recoverDrafts().catch(err => showToast(`处理未保存草稿失败：${err}`));
 
   if (isTauri()) {
     void initNativeFileDrop({

@@ -5,8 +5,8 @@
 <h1 align="center">Blue Editor</h1>
 
 <p align="center">
-  A lightweight, fast, fully local WYSIWYG Markdown writing and publishing workspace<br>
-  Tauri 2 + Rust + ProseMirror · <3 MB installer · Windows &amp; macOS
+  A fast, local Markdown editor for WYSIWYG writing and publishing<br>
+  Tauri 2 + Rust + ProseMirror · Installer under 3 MB · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -34,16 +34,32 @@
 
 ## Features
 
-- **Lightweight and instant**: an installer under 3 MB built with Rust and ProseMirror. **100% local and offline-first**, with **zero telemetry** and no bundled browser engine.
-- **Open-Book Workspace (开卷)**: the toolbars sit back at the edges of the desktop while a single rounded page floats in the middle, with the extra divider lines removed across the app, so writing feels like writing on paper again. Opening a document brings up a quiet article header with the title, folder, word count, and estimated reading time — it exists only on screen and never touches the Markdown source.
-- **Redrawn document elements, no more left-hand accent bars**: blockquotes use a serif face with a quote mark that appears on the first line on hover, tables are set as three-line academic tables, display equations drop their boxes and center on the page, code blocks blend softly into the paper, and callouts switch to a light border over a pale fill. One-click Chinese typography (with batch `Ctrl+Z` undo), focus and typewriter modes, and independent `Ctrl+scroll` font zoom are all still here.
-- **Modern WYSIWYG editing**: `/` slash blocks, tables and a selection toolbar, in-place math popovers with live preview, a selection bubble for inline links, a `Ctrl+K` command palette, and `F1` quick reference.
-- **Flexible widths and full-width reading**: the bottom bar gathers page width (Standard / Wide / Full with fine-tuning slider), font size, and three line-spacing presets (Compact / Standard / Relaxed) in one popover, keeping text edges clear and selection free from accidental UI triggers.
-- **Adaptive sidebar and lighter switches**: the sidebar follows the light or dark theme on its own, drags between `180–520px`, and resets on double-click; right-click the file tree to create, rename, or delete files in place. Settings (`Ctrl+,`) now uses rounded capsule switches for titlebar buttons, importing external `.css` themes, and editing inline CSS live — and `Ctrl+Alt+Shift+0` restores a working state if a theme breaks.
-- **Six redrawn book-and-print themes**: Porcelain (青瓷) / Cinnabar (笺纸) / Gazette (刊物) / Midnight (深靛) / Basalt (玄石) / Rosewood (松烟), three light and three dark, each redrawn from scratch. Hover the bottom palette for a live preview, switch light/dark with `Ctrl+Shift+D`, or follow the system theme. Windows gets a frameless single-layer titlebar; macOS uses native overlay integration.
-- **Multi-platform publishing and 2× quote cards**: one-click copy for WeChat Official Accounts (external links become footnotes), Zhihu, and Juejin, with a phone-frame `375px` live preview. Quote cards render at 2× resolution and now match the six new themes.
-- **Professional exports with no dependencies**: no Pandoc or Office required. Export directly to Word `.docx`, single-file HTML, or clean headless PDF without headers or footers.
-- **Local security, version history, and changelog**: millisecond full-text search powered by Rust, automatic draft saving, up to 100 history snapshots with red/green diff restoration, and external file-change watching with silent reload all stay. In-app update checks now show a summary of what's new in plain Chinese before you decide whether to upgrade.
+Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer under 3 MB.
+
+### Two writing modes
+
+**The everyday workspace** keeps a short toolbar and a single row of sidebar controls for the nested file tree, inline workspace search, and collapsible document outline. Search your notes without leaving the sidebar, or click a heading to jump to that section.
+
+Open writing preferences in the bottom right to adjust line spacing, choose a text width (Compact, Medium, or Wide), and toggle focus and typewriter modes independently. Press `Ctrl+\` to view the document and Markdown source side by side. Both panes scroll together. Drag the divider to give the left pane 28–72% of the space, or double-click to return to a 50/50 split.
+
+**Immersive mode** gives you room to write. Press `F11` to toggle immersive mode independently of focus mode. When you enter immersive mode, the sidebar folds away as the page gently moves to the center. Switching either way keeps line breaks intact and the cursor line at the same height on screen. If you’re in split view, both panes stay open at the widths you chose.
+
+On wide screens, choose Morning Mist (晨雾) or Writing Desk (书案) for the margins. The background stays still as you scroll, leaving room for wide tables and long lines of code. Light themes keep the page bright and airy. Dark themes add a soft, steady glow beneath the top bar.
+
+### Look back without losing your place
+
+- **Document outline**: Press `Ctrl+J` (`Cmd+J` on macOS) in any mode, or click **大纲目录** at the top left in immersive mode. Click a heading to jump to it. Notes without headings show the opening words of each paragraph instead. Use `↑` and `↓` to select, `Enter` to jump, or `Esc` to close.
+
+### Six themes inspired by the Chinese study
+
+The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物). The dark themes range from cool to warm: Midnight (深靛) uses deep blues, Basalt (玄石) a neutral matte charcoal, and Pine Ink (松烟) a warm tea-brown ink with amber accents inspired by pine resin. Hover over the palette in the bottom bar to preview a theme, or follow the system appearance.
+
+### From draft to publication
+
+- **Local history**: Blue Editor saves drafts automatically, keeps up to 100 snapshots, and watches for changes made by other apps. Compare edits line by line before restoring a version.
+- **WYSIWYG editing**: Type `/` to insert a block or select text to add a link. Preview equations live with KaTeX and read code with syntax highlighting. Fix Chinese punctuation and spacing in one click, then undo the entire pass with `Ctrl+Z`.
+- **Publish across platforms**: Check the layout in a 375 px mobile preview, then copy formatted text for WeChat Official Accounts, Zhihu, or Juejin in one click. The WeChat format turns external links into footnotes. Turn a selection into a 2× PNG quote card for Xiaohongshu or WeChat Moments.
+- **Export**: Save as Word (`.docx`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required.
 
 ## Screenshots
 
@@ -52,14 +68,14 @@
     <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="Porcelain · Open-Book page with an article header and a frameless single-layer titlebar"><br><sub>Porcelain · Open-Book page with an article header and a frameless single-layer titlebar</sub></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Rosewood with capsule switches in Settings"><br><sub>Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Rosewood with capsule switches in Settings</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink with capsule switches in Settings"><br><sub>Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink with capsule switches in Settings</sub></td>
   </tr>
   <tr>
     <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="Midnight · live side-by-side split view"><br><sub>Midnight · live side-by-side split view</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="Multi-platform publishing · 375px phone-frame live preview and export"><br><sub>Multi-platform publishing · 375px phone-frame live preview and export</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="Rosewood · 2× resolution quote cards in six styles"><br><sub>Rosewood · 2× resolution quote cards in six styles</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="Pine Ink · 2× resolution quote cards in six styles"><br><sub>Pine Ink · 2× resolution quote cards in six styles</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 interactive feature guide"><br><sub><code>F1</code> · interactive feature guide</sub></td>
   </tr>
 </table>
@@ -97,14 +113,19 @@ Get the latest build from [GitHub Releases](https://github.com/betterblueblue/bl
 
 | Shortcut | Action |
 | --- | --- |
-| `/` | Open the slash block menu |
-| `Ctrl+K` | Open the command palette |
+| `F11` | Toggle immersive mode independently of focus mode |
+| `Ctrl+J` / `Cmd+J` | Open the document outline |
+| `Ctrl+B` | Toggle the sidebar outside the rich text editor; toggle bold inside it |
+| `/` | Open the block menu |
+| `Ctrl+K` / `Ctrl+Shift+P` | Open the command palette |
+| `Ctrl+,` | Open Settings to import a CSS theme or edit custom styles |
+| `Ctrl+Alt+Shift+0` | Clear custom themes and styles |
 | `F1` | Open the feature and shortcut guide |
 | `Ctrl+Shift+C` | Open the publishing / export workspace |
 | `Ctrl+Shift+T` | Apply Chinese typography fixes (undo with `Ctrl+Z`) |
 | `Ctrl+/` | Toggle WYSIWYG ↔ Markdown source |
 | `Ctrl+\` | Toggle the side-by-side split view |
-| `Ctrl+Shift+F` | Search all folders in milliseconds |
+| `Ctrl+Shift+F` | Search the entire workspace |
 | `Ctrl+Shift+D` | Toggle light / dark mode |
 | `Ctrl+scroll` | Zoom document text (`Ctrl+0` resets to default) |
 | `Ctrl+N` / `Ctrl+W` | New / close tab |

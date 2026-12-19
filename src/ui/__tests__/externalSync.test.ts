@@ -1,7 +1,8 @@
 // 外部文件先删后建状态机：干净标签不能被 removed 误标成未保存
 
-import { describe, expect, it } from 'vitest';
-import { decideExternalChangeAction } from '../externalSync';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { bridge, type ReadFileResp } from '../../services/bridge';
+import { decideExternalChangeAction, handleExternalFileChange, initExternalSync, invalidateExternalReload, loadDiskVersion } from '../externalSync';
 import type { DocTab } from '../types';
 
 const makeTab = (patch: Partial<DocTab> = {}): DocTab => ({
@@ -96,6 +97,72 @@ describe('decideExternalChangeAction', () => {
     expect(tab.externalChange).toBe('modified');
     expect(tab.dirty).toBe(true);
     expect(tab.content).toBe('未保存的草稿');
+  });
+});
+
+function disk(content: string): ReadFileResp {
+  return { path: 'C:/notes/note.md', name: 'note.md', content, encoding: 'utf8', eol: 'LF' };
+}
+
+function setup(dirty = false) {
+  document.body.innerHTML = '<textarea id="source-editor"></textarea><div id="wysiwyg-scroll"></div><span id="stat-perf"></span>';
+  const tab = { ...makeTab({ dirty }), editRevision: 0 };
+  const showToast = vi.fn();
+  const apply = vi.fn(() => 1);
+  const read = vi.spyOn(bridge, 'readTextFile').mockResolvedValue(disk('磁盘稿'));
+  const snap = vi.spyOn(bridge, 'historySnap').mockResolvedValue('saved');
+  initExternalSync({
+    getTabs: () => [tab], getActiveTab: () => tab, getActiveTabId: () => tab.id,
+    renderTabBar: vi.fn(), getCurrentMarkdown: () => tab.content, isSourceMode: () => false,
+    setEditorMarkdown: apply, refreshWordsAndOutline: vi.fn(), syncSplitPane: vi.fn(), showToast,
+    saveActiveTab: async () => true,
+  });
+  const change = () => handleExternalFileChange({ kind: 'modified', path: tab.path!, timestamp: 1 });
+  return { tab, apply, read, snap, showToast, change };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
+});
+
+describe('加载磁盘稿', () => {
+  it.each([true, false])('备份失败不覆盖当前稿（手动加载：%s）', async manual => {
+    const { tab, apply, snap, showToast, change } = setup(manual);
+    snap.mockRejectedValue('磁盘空间不足');
+    await (manual ? loadDiskVersion() : change());
+    expect(snap).toHaveBeenCalledWith(tab.path, '原文');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('备份当前稿失败'));
+    expect(apply).not.toHaveBeenCalled();
+    expect(tab.content).toBe('原文');
+    expect(tab.dirty).toBe(manual);
+  });
+
+  it('连续刷新时，旧读盘结果不得覆盖新响应', async () => {
+    const { tab, apply, read, change } = setup();
+    let finish!: (file: ReadFileResp) => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const older = change();
+    await change();
+    finish(disk('更早的磁盘稿'));
+    await older;
+    expect(tab.content).toBe('磁盘稿');
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['输入', '切页后返回', '文件被删除'])('备份期间发生%s，不再加载', async kind => {
+    const { tab, apply, snap } = setup(true);
+    let finish!: () => void;
+    snap.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('unchanged'); }));
+    const loading = loadDiskVersion();
+    await vi.waitFor(() => expect(snap).toHaveBeenCalled());
+    if (kind === '输入') tab.editRevision++;
+    if (kind === '切页后返回') invalidateExternalReload(tab);
+    if (kind === '文件被删除') await handleExternalFileChange({ kind: 'removed', path: tab.path!, timestamp: 2 });
+    finish();
+    await loading;
+    expect(apply).not.toHaveBeenCalled();
+    expect(tab.dirty).toBe(true);
   });
 });
 

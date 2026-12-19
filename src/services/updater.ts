@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { check as checkAutoUpdate, type Update, type DownloadEvent } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { bridge, isTauri } from './bridge';
+import { version } from '../../package.json';
 
 /** 后端 check_github_release 返回的发行版信息 */
 export interface GithubReleaseInfo {
@@ -47,6 +48,11 @@ export interface UpdateProgress {
 
 const RELEASES_URL = 'https://github.com/betterblueblue/blue-editor/releases';
 
+/** 原生版本读取失败时，与浏览器预览一样使用本次构建的版本。 */
+export function getUpdateVersion(): Promise<string> {
+  return bridge.getAppVersion().catch(() => version);
+}
+
 /** 只把空白或单独的版本号标题视为占位，不误判带正文的更新说明。 */
 export function isPlaceholderReleaseNotes(notes?: string | null, version?: string | null): boolean {
   const text = notes?.trim();
@@ -86,12 +92,13 @@ function friendlyError(err: unknown): string {
  * 两条通道都不可用时返回 hasUpdate:false 且带离线提示，由弹窗友好展示。
  */
 export async function checkForUpdates(): Promise<UpdateInfo> {
+  const currentVersion = await getUpdateVersion();
   if (!isTauri()) {
     // 纯浏览器调试环境：给一个演示态，方便验收 UI
     return {
       mode: 'manual',
-      currentVersion: '1.0.1',
-      latestVersion: '1.0.1',
+      currentVersion,
+      latestVersion: currentVersion,
       hasUpdate: false,
       releaseName: '本地调试模式',
       releaseNotes: '当前处于浏览器预览环境，在线更新检查在桌面应用中可用。',
@@ -103,7 +110,6 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
     };
   }
 
-  const currentVersion = await bridge.getAppVersion().catch(() => '1.0.1');
   let downgradeReason = '';
   let autoUpdate: Update | null = null;
 
@@ -169,7 +175,7 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
  * 用于用户在弹窗里主动「改用手动更新」或自动安装失败后兜底，避免再次回到自动通道。
  */
 export async function checkGithubOnly(reason: string): Promise<UpdateInfo> {
-  const currentVersion = await bridge.getAppVersion().catch(() => '1.0.1');
+  const currentVersion = await getUpdateVersion();
   try {
     const gh: GithubReleaseInfo = await bridge.checkGithubRelease();
     return {

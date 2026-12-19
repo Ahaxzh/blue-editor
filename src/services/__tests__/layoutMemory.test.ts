@@ -1,8 +1,54 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { bridge } from '../bridge';
 import {
   clampSidebarDragWidth, clampSidebarPreference, normalizeSidebarPane, sidebarDragPreference,
 } from '../../ui/sidebarState';
+
+describe('浏览器预览', () => {
+  it.each(['null', '"不是设置对象"', '[]', '[1]', '42', 'false', '{bad json'])('异常设置 %s 按默认值运行，不覆盖原文', async raw => {
+    const key = 'blue-editor-v1-settings';
+    localStorage.setItem(key, raw);
+    try {
+      expect(await bridge.settingsGet()).toEqual({});
+      expect(localStorage.getItem(key)).toBe(raw);
+      await bridge.settingsSet({ sidebarWidth: 320 });
+      expect(localStorage.getItem(key)).toBe(raw);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('底栏版本与项目版本一致', async () => {
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+    expect(await bridge.getAppVersion()).toBe(pkg.version);
+  });
+
+  it('底栏和设置中心的松烟缩略图与实际主题一致', () => {
+    const style = document.createElement('style');
+    style.textContent = ['themes', 'app'].map(name => readFileSync(`src/styles/${name}.css`, 'utf8')).join('\n');
+    document.head.append(style);
+    document.documentElement.dataset.skin = 'dusk';
+    try {
+      const theme = getComputedStyle(document.documentElement);
+      for (const attr of ['data-skin-card', 'data-skin-opt']) {
+        const button = document.createElement('button');
+        button.setAttribute(attr, 'dusk');
+        document.body.append(button);
+        const thumb = getComputedStyle(button);
+        for (const part of ['bg', 'panel', 'card', 'text', 'accent', 'border']) {
+          const color = theme.getPropertyValue(`--ui-${part}`).trim();
+          expect(color).toMatch(/^#[0-9a-f]{6}$/i);
+          expect(thumb.getPropertyValue(`--thumb-${part}`).trim()).toBe(color);
+        }
+        button.remove();
+      }
+    } finally {
+      style.remove();
+      delete document.documentElement.dataset.skin;
+    }
+  });
+});
 
 describe('侧栏偏好', () => {
   it.each(['files', 'outline', 'search'])('保留合法标签 %s', (pane) => {

@@ -5,6 +5,7 @@ import { bridge, isTauri, type AppSettings } from '../services/bridge';
 import { markdownToCleanHtml } from '../services/markdown';
 import {
   checkForUpdates,
+  getUpdateVersion,
   checkGithubOnly,
   installAutoUpdate,
   onManualDownloadProgress,
@@ -68,6 +69,7 @@ function setUpdateDialogLocked(locked: boolean): void {
 function setUpdateProgress(p: UpdateProgress): void {
   $('upd-progress').classList.remove('hidden');
   const pct = Math.max(0, Math.min(100, Math.round(p.percent)));
+  $('upd-progress').setAttribute('aria-valuenow', String(pct));
   $<HTMLElement>('upd-prog-fill').style.width = `${pct}%`;
   $('upd-prog-text').textContent = p.text || '正在处理…';
   $('upd-prog-pct').textContent = `${pct}%`;
@@ -93,32 +95,22 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
   $('upd-current').textContent = curText;
   $('upd-latest').textContent = latestText;
 
-  const isUpToDate = !checking && !info.hasUpdate && Boolean(normalizeVer(info.latestVersion));
-  $('upd-title').textContent = checking
-    ? '正在检查在线更新'
-    : info.hasUpdate
-      ? '发现新版本'
-      : isUpToDate
-        ? '当前已是最新版本'
-        : '更新检查';
-
-  // 检查状态和离线提示不是发布日志；已是最新时也不展示旧版日志。
-  const status = $('upd-status');
-  const statusText = checking ? '正在检查自动更新与 GitHub Releases…' : !info.hasUpdate && !isUpToDate ? info.releaseNotes : '';
-  status.textContent = statusText;
-  status.classList.toggle('hidden', !statusText);
-  renderUpdateNotes(!checking && info.hasUpdate ? formatUpdateNotesFallback(info) : '');
-
-  const channel = $('upd-channel');
-  channel.classList.toggle('hidden', !info.hasUpdate);
-  channel.textContent = info.mode === 'auto' ? '自动更新' : '手动更新兜底';
+  const dlg = $<HTMLDialogElement>('update-dialog');
+  const state = checking ? 'checking' : info.hasUpdate ? 'available' : normalizeVer(info.latestVersion) ? 'current' : 'offline';
+  dlg.dataset.state = state;
+  const [title, subtitle] = {
+    checking: ['正在检查更新', '正在查询最新正式版本…'],
+    available: ['发现新版本', ''],
+    current: ['已是最新版本', `Blue Editor ${curText} · 当前已是最新正式版`],
+    offline: ['暂时无法连接更新服务', '请检查网络后重试，或前往发布页查看。'],
+  }[state];
+  $('upd-title').textContent = title;
+  $('upd-status').textContent = subtitle;
+  $('upd-channel').textContent = info.mode === 'auto' ? '自动更新' : '手动更新';
+  renderUpdateNotes(info.hasUpdate ? formatUpdateNotesFallback(info) : '');
 
   const reason = $('upd-reason');
-  const reasonText = info.hasUpdate
-    ? info.downgradeReason || ''
-    : isUpToDate
-      ? `当前版本 ${curText} 已是最新（远端最新正式版 ${latestText}），无需更新。`
-      : '';
+  const reasonText = info.hasUpdate ? info.downgradeReason || '' : '';
   reason.classList.toggle('hidden', !reasonText);
   reason.textContent = reasonText;
 
@@ -132,24 +124,23 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
   const primary = $<HTMLButtonElement>('upd-primary');
   const later = $('upd-later');
 
-  if (checking) {
-    show('upd-primary', false);
-    show('upd-skip', false);
-    show('upd-manual', false);
-    show('upd-recheck', false);
-    show('upd-site', false);
-    show('upd-later', true);
-  } else if (info.hasUpdate) {
-    show('upd-later', true);
-    show('upd-site', true);
-    show('upd-recheck', false);
-    show('upd-skip', true);
+  const canInstall = info.mode === 'auto' || Boolean(info.downloadUrl && info.assetName);
+  const showClose = !checking && !info.hasUpdate;
+  later.textContent = checking ? '取消' : showClose ? '关闭' : '稍后提醒';
+  later.classList.toggle('primary-btn', showClose);
+  later.classList.toggle('secondary-btn', !showClose);
+  show('upd-recheck', showClose);
+  show('upd-site', !checking);
+  show('upd-skip', info.hasUpdate);
+  show('upd-manual', info.hasUpdate && info.mode === 'auto');
+  show('upd-primary', info.hasUpdate);
+  site.onclick = () => void bridge.openExternal(info.htmlUrl);
+  recheck.onclick = () => void openUpdateDialog(true);
+  if (info.hasUpdate) {
     skip.textContent = `跳过 ${latestText}`;
     if (info.mode === 'auto') {
       primary.textContent = '立即自动更新';
       primary.onclick = () => void runAutoUpdate();
-      show('upd-primary', true);
-      show('upd-manual', true);
       manual.onclick = () => {
         if (updBusy) return;
         // 强制只走方案 2；切换开始后不再接收自动通道的补充说明。
@@ -160,15 +151,14 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
           }
         });
       };
+    } else if (canInstall) {
+      primary.textContent = '下载并安装';
+      primary.onclick = () => void runManualDownload(info);
     } else {
-      show('upd-primary', Boolean(info.downloadUrl));
-      if (info.downloadUrl) {
-        primary.textContent = `下载并安装${info.assetSize ? ` (${formatAssetSize(info.assetSize)})` : ''}`;
-        primary.onclick = () => void runManualDownload(info);
-      }
-      show('upd-manual', false);
+      primary.textContent = '前往发布页';
+      primary.onclick = site.onclick;
+      show('upd-site', false);
     }
-    site.onclick = () => void bridge.openExternal(info.htmlUrl);
     skip.onclick = () => {
       const normLatest = normalizeVer(info.latestVersion);
       d().setSettings({ skipUpdateVersion: normLatest });
@@ -177,23 +167,10 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
       $<HTMLDialogElement>('update-dialog').close();
       d().showToast(`已跳过 ${latestText}，下次不再提醒`);
     };
-  } else {
-    // 已是最新 / 离线：清爽状态，仍提供发布页与重新检查
-    show('upd-primary', false);
-    show('upd-skip', false);
-    show('upd-manual', false);
-    show('upd-recheck', true);
-    show('upd-site', true);
-    show('upd-later', true);
-    site.onclick = () => void bridge.openExternal(info.htmlUrl);
-    recheck.onclick = () => void openUpdateDialog(true);
   }
-  later.onclick = () => {
-    if (!updBusy) $<HTMLDialogElement>('update-dialog').close();
-  };
+  primary.title = info.mode === 'manual' && canInstall ? formatAssetSize(info.assetSize) : '';
   hideUpdateProgress();
 
-  const dlg = $<HTMLDialogElement>('update-dialog');
   if (!checking && info.hasUpdate && dlg.open && isTauri()
     && isPlaceholderReleaseNotes(info.releaseNotes, info.latestVersion)) {
     void bridge.checkGithubRelease().then((release) => {
@@ -211,15 +188,16 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
 
 /** 启动后纯后台静默检查更新：绝不自动弹出模态框打断写作 */
 export async function checkUpdatesSilently(): Promise<void> {
-  if (updBusy) return;
+  const dlg = $<HTMLDialogElement>('update-dialog');
+  if (updBusy || dlg.open) return;
   try {
     const info = await checkForUpdates();
+    if (updBusy || dlg.open) return;
     const normLatest = normalizeVer(info.latestVersion);
     const normSkip = normalizeVer(d().getSettings().skipUpdateVersion);
     const shouldNotify = info.hasUpdate && (!normSkip || normLatest !== normSkip);
     markVersionBadge(shouldNotify);
     if (shouldNotify) {
-      pendingUpdate = info;
       d().showToast(`发现新版本 ${fmtVer(info.latestVersion)}，点击底部版本号查看`);
     }
   } catch {
@@ -231,13 +209,10 @@ export async function checkUpdatesSilently(): Promise<void> {
 export async function openUpdateDialog(force = true): Promise<void> {
   const dlg = $<HTMLDialogElement>('update-dialog');
   if (updBusy) return;
-  ++notesFetchSeq;
-  updBusy = true;
-  const curVer = await bridge.getAppVersion().catch(() => '1.0.1');
   renderUpdateDialog(
     {
       mode: 'manual',
-      currentVersion: curVer,
+      currentVersion: '',
       latestVersion: '',
       hasUpdate: false,
       releaseName: '',
@@ -248,8 +223,12 @@ export async function openUpdateDialog(force = true): Promise<void> {
     true
   );
   if (!dlg.open) dlg.showModal();
+  else $('upd-later').focus();
+  // 取消后允许立即重开，忽略上次检查迟到的结果。
+  const seq = notesFetchSeq;
   try {
     let info = await checkForUpdates();
+    if (seq !== notesFetchSeq || !dlg.open) return;
     const normLatest = normalizeVer(info.latestVersion);
     const normSkip = normalizeVer(d().getSettings().skipUpdateVersion);
     if (!force && info.hasUpdate && normSkip && normLatest === normSkip) {
@@ -258,10 +237,11 @@ export async function openUpdateDialog(force = true): Promise<void> {
     renderUpdateDialog(info);
     markVersionBadge(info.hasUpdate && (!normSkip || normLatest !== normSkip));
   } catch {
-    // checkForUpdates 内部已做友好降级，这里只兜底
+    const currentVersion = await getUpdateVersion();
+    if (seq !== notesFetchSeq || !dlg.open) return;
     renderUpdateDialog({
       mode: 'manual',
-      currentVersion: curVer,
+      currentVersion,
       latestVersion: '',
       hasUpdate: false,
       releaseName: '',
@@ -269,8 +249,6 @@ export async function openUpdateDialog(force = true): Promise<void> {
       publishedAt: '',
       htmlUrl: `${PROJECT_REPO_URL}/releases`,
     });
-  } finally {
-    updBusy = false;
   }
 }
 
@@ -320,8 +298,12 @@ async function runManualDownload(info: UpdateInfo): Promise<void> {
 /** 绑定更新弹窗事件（main 的 bindEvents 调用一次） */
 export function bindUpdateDialogEvents(): void {
   $('upd-star').addEventListener('click', () => void openProjectRepo());
-  $<HTMLDialogElement>('update-dialog').addEventListener('close', () => {
-    if (!$<HTMLDialogElement>('update-dialog').open) ++notesFetchSeq;
+  const dlg = $<HTMLDialogElement>('update-dialog');
+  dlg.addEventListener('close', () => {
+    if (!dlg.open) ++notesFetchSeq;
+  });
+  dlg.addEventListener('cancel', (event) => {
+    if (updBusy) event.preventDefault();
   });
   $<HTMLInputElement>('upd-auto-check').addEventListener('change', (e) => {
     const on = (e.target as HTMLInputElement).checked;
