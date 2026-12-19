@@ -38,13 +38,15 @@ Blue Editor reads and writes local Markdown files. You can work offline without 
 
 ### Two writing modes
 
-**The everyday workspace** keeps a short toolbar and a single row of sidebar controls for the nested file tree, inline workspace search, and collapsible document outline. Search your notes without leaving the sidebar, or click a heading to jump to that section.
+In a music player, you browse playlists and organize your library in one view. When you just want to listen, you switch to a view of the record spinning on a turntable. The song keeps playing. Blue Editor borrows that idea: the tools you need to sort through your notes can step aside once you get writing.
+
+**The everyday workspace** is your playlist view. A compact toolbar keeps common actions handy. A single row at the top of the sidebar gives you access to a nested file tree, workspace search, and a collapsible outline. Look up a note as you write, or jump between sections as you rework a long draft.
 
 Open writing preferences in the bottom right to adjust line spacing, choose a text width (Compact, Medium, or Wide), and toggle focus and typewriter modes independently. Press `Ctrl+\` to view the document and Markdown source side by side. Both panes scroll together. Drag the divider to give the left pane 28–72% of the space, or double-click to return to a 50/50 split.
 
-**Immersive mode** gives you room to write. Press `F11` to toggle immersive mode independently of focus mode. When you enter immersive mode, the sidebar folds away as the page gently moves to the center. Switching either way keeps line breaks intact and the cursor line at the same height on screen. If you’re in split view, both panes stay open at the widths you chose.
+Press `F11` to enter **immersive mode**, the editor’s version of the turntable view. The sidebar folds away and the page glides to the center. The line you’re typing stays at the same height on screen, so you can keep writing. Switching either way preserves your text width and split ratio and leaves focus mode alone.
 
-On wide screens, choose Morning Mist (晨雾) or Writing Desk (书案) for the margins. The background stays still as you scroll, leaving room for wide tables and long lines of code. Light themes keep the page bright and airy. Dark themes add a soft, steady glow beneath the top bar.
+On wide screens, choose Morning Mist (晨雾) or Writing Desk (书案) for the margins. As you scroll, only the text moves. The scrollbar hides automatically when you stop. Wide tables and long lines of code expand into the margins. Dark themes add a soft, steady glow beneath the top bar.
 
 ### Look back without losing your place
 
