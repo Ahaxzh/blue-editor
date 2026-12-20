@@ -4524,12 +4524,18 @@ dialog::backdrop {
 }
 
 /* 打印 / 导出 PDF */
+#publish-print { display: none; }
 @media print {
+  body.printing-article > :not(#publish-print),
+  body.printing-article #wysiwyg-scroll, #source-editor, #split-pane {
+    display: none !important;
+  }
+  #publish-print, #wysiwyg-scroll { display: block !important; }
   :root {
     --editor-font-size: 15.5px !important;
   }
   #immersive-backdrop, #immersive-lamp, #immersive-peek-host, [class^="peek-"], #split-resizer,
-  #topbar, #sidebar, #sidebar-resizer, #statusbar, #findbar, #split-pane, #external-change-banner, .floating-menu, .floating-bar, .width-popover, .skin-popover, .code-block-head, .raw-html-edit-btn, .raw-html-editor, .toast {
+  #topbar, #sidebar, #sidebar-resizer, #statusbar, #findbar, #external-change-banner, .floating-menu, .floating-bar, .width-popover, .skin-popover, .code-block-head, .raw-html-edit-btn, .raw-html-editor, .toast {
     display: none !important;
   }
   html, body, #shell, #workspace, #editor-stage, #panes, #primary-pane, #wysiwyg-scroll {

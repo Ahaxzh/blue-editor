@@ -1,6 +1,7 @@
 // 中文排版隐形管家：基于 ProseMirror 事务逐文本节点修正，天然绕过代码/公式/链接，原生支持 Ctrl+Z 一步撤销
 
 import type { Editor } from '@tiptap/core';
+import type { Mark } from '@tiptap/pm/model';
 
 const CJK = '[\\u4e00-\\u9fff\\u3400-\\u4dbf\\uf900-\\ufaff]';
 const RE_CJK_EN = new RegExp(`(${CJK})([A-Za-z0-9])`, 'g');
@@ -57,8 +58,10 @@ export function polishCnText(input: string): { text: string; count: number } {
   });
 
   t = t.replace(/[A-Za-z][A-Za-z0-9.+-]*/g, (w) => {
-    const fix = TERMS[w.toLowerCase()];
-    if (fix && fix !== w) {
+    const key = w.toLowerCase();
+    if (!Object.hasOwn(TERMS, key)) return w;
+    const fix = TERMS[key];
+    if (fix !== w) {
       count++;
       return fix;
     }
@@ -91,7 +94,7 @@ export function polishCnText(input: string): { text: string; count: number } {
  */
 export function applyCnTypographyToEditor(editor: Editor): number {
   const { state, view } = editor;
-  const edits: Array<{ from: number; to: number; text: string }> = [];
+  const edits: Array<{ from: number; to: number; text: string; marks: readonly Mark[] }> = [];
   let totalCount = 0;
 
   state.doc.descendants((node, pos, parent) => {
@@ -107,7 +110,7 @@ export function applyCnTypographyToEditor(editor: Editor): number {
     const r = polishCnText(node.text);
     if (r.text !== node.text) {
       totalCount += r.count;
-      edits.push({ from: pos, to: pos + node.text.length, text: r.text });
+      edits.push({ from: pos, to: pos + node.text.length, text: r.text, marks: node.marks });
     }
     return true;
   });
@@ -118,8 +121,7 @@ export function applyCnTypographyToEditor(editor: Editor): number {
   // 从后向前替换，避免位置偏移
   for (let i = edits.length - 1; i >= 0; i--) {
     const e = edits[i];
-    const marks = state.doc.resolve(e.from).marks();
-    tr.replaceWith(e.from, e.to, state.schema.text(e.text, marks));
+    tr.replaceWith(e.from, e.to, state.schema.text(e.text, e.marks));
   }
   view.dispatch(tr);
   return totalCount;

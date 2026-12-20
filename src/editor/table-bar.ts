@@ -2,13 +2,14 @@
 
 import type { Editor } from '@tiptap/core';
 import { TextSelection } from '@tiptap/pm/state';
+import { findTable, type FindNodeResult } from '@tiptap/pm/tables';
 import { iconSvg, type IconName } from '../utils/icons';
 
 export class TableToolbarController {
   private el: HTMLElement;
   private editor: Editor;
   private deleteBtn: HTMLButtonElement | null = null;
-  private confirmDelete = false;
+  private deleteTarget: FindNodeResult | null = null;
   private confirmTimer: number | undefined;
 
   constructor(barEl: HTMLElement, editor: Editor) {
@@ -17,10 +18,21 @@ export class TableToolbarController {
     this.build();
   }
 
+  private selectedTable(): FindNodeResult | null {
+    // 删表命令按锚点找表，跨表选区不允许确认。
+    const { $anchor, $head } = this.editor.state.selection;
+    const table = findTable($anchor);
+    return table && table.pos === findTable($head)?.pos ? table : null;
+  }
+
+  private matchesDeleteTarget(table: FindNodeResult | null): boolean {
+    return !!table && this.deleteTarget?.node === table.node && this.deleteTarget.pos === table.pos;
+  }
+
   private resetDeleteConfirm(): void {
     window.clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
-    this.confirmDelete = false;
+    this.deleteTarget = null;
     if (this.deleteBtn) {
       this.deleteBtn.classList.remove('confirming');
       this.deleteBtn.innerHTML = `${iconSvg('trash', 13)}<span>删表</span>`;
@@ -100,8 +112,13 @@ export class TableToolbarController {
     delTableBtn.innerHTML = `${iconSvg('trash', 13)}<span>删表</span>`;
     delTableBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
-      if (!this.confirmDelete) {
-        this.confirmDelete = true;
+      const target = this.selectedTable();
+      if (!target) {
+        this.hide();
+        return;
+      }
+      if (!this.matchesDeleteTarget(target)) {
+        this.deleteTarget = target;
         delTableBtn.classList.add('confirming');
         delTableBtn.innerHTML = `${iconSvg('trash', 13)}<span>确认删表？</span>`;
         window.clearTimeout(this.confirmTimer);
@@ -122,6 +139,9 @@ export class TableToolbarController {
     if (!this.editor.isActive('table')) {
       this.hide();
       return;
+    }
+    if (this.deleteTarget && !this.matchesDeleteTarget(this.selectedTable())) {
+      this.resetDeleteConfirm();
     }
     const { from } = this.editor.state.selection;
     const domAt = this.editor.view.domAtPos(from);
@@ -364,10 +384,11 @@ export class BubbleToolbarController {
   }
 
   private normalizeUrl(raw: string): string {
-    if (!raw) return '';
-    if (/^(https?:\/\/|mailto:|tel:|\/|#)/i.test(raw)) return raw;
-    if (/^[^\s]+\.[^\s]{2,}/.test(raw)) return `https://${raw}`;
-    return raw;
+    // 先看首段，避免把目录中的文件名当成域名。
+    const host = raw.split(/[/?#]/, 1)[0];
+    if (/\.(?:md|markdown|mdown|txt|html?|pdf|docx?)$/i.test(host)) return raw;
+    const domain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?$/i;
+    return domain.test(host) ? `https://${raw}` : raw;
   }
 
   private applyLink(): void {
@@ -383,11 +404,16 @@ export class BubbleToolbarController {
     }
 
     const href = this.normalizeUrl(raw);
-    const chain = this.editor.chain().focus();
+    const chain = this.editor.chain();
     if (range) {
       chain.setTextSelection(range);
     }
-    chain.setLink({ href }).run();
+    if (!chain.setLink({ href }).run()) {
+      this.linkInput.setCustomValidity('无法应用链接，请检查地址');
+      this.linkInput.reportValidity();
+      this.linkInput.setCustomValidity('');
+      return;
+    }
     this.exitLinkMode(true);
   }
 

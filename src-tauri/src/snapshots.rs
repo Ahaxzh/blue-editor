@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use crate::common::{
-    drafts_dir, history_dir, history_root, lock_deadline, lock_file_until, normalize_doc_path_key,
-    now_ms, wait_for_lock, DraftRecord, HistoryIndex, HistorySnapMeta, HIST_KEEP, HIST_MAX_AGE_MS,
+    drafts_dir, file_fingerprint, history_dir, history_root, ignores_case, lock_deadline, lock_file_until, normalize_doc_path_key,
+    now_ms, same_history_owner, wait_for_lock, DraftRecord, HistoryIndex, HistorySnapMeta, HIST_KEEP, HIST_MAX_AGE_MS,
 };
 
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
@@ -30,7 +30,7 @@ fn lock_history(deadline: Instant) -> Result<MutexGuard<'static, ()>, String> {
     })
 }
 
-// 等其他实例释放文件锁时，不占用进程内的历史锁。只读操作只取后者。
+// 读历史时也可能迁移旧目录，统一先取跨实例文件锁，再取进程内锁。
 fn lock_root(root: &Path, deadline: Instant) -> Result<(fs::File, MutexGuard<'static, ()>), String> {
     fs::create_dir_all(root).map_err(|e| format!("创建历史目录失败: {e}"))?;
     let file = lock_file_until(&root.join(".history.lock"), deadline, "历史记录")?;
@@ -97,6 +97,70 @@ fn scan_snapshots(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(snaps)
 }
 
+// 当前索引用 index.json 的 path，也检查旧目录可能附带的 meta.json。
+fn history_metadata(dir: &Path) -> Result<(Option<String>, Option<serde_json::Value>), String> {
+    let mut owner: Option<String> = None;
+    let mut meta = None;
+    for name in ["index.json", "meta.json"] {
+        let path = dir.join(name);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound || (name == "index.json" && path.is_dir()) => continue,
+            Err(e) => return Err(format!("读取历史索引失败，已保留原件: {e}")),
+        };
+        let data = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(data) => data,
+            Err(_) if name == "index.json" => continue,
+            Err(_) => return Err("无法核对历史目录归属，已保留原件".into()),
+        };
+        for key in ["path", "file_path", "filePath"] {
+            let Some(path) = data[key].as_str() else { continue };
+            if owner.as_ref().is_some_and(|first| !same_history_owner(first, path)) {
+                return Err("历史索引记录的文稿路径不一致，已保留原目录，请核对文件名大小写".into());
+            }
+            owner = Some(path.to_owned());
+        }
+        if name == "meta.json" { meta = Some(data); }
+    }
+    Ok((owner, meta))
+}
+
+fn check_owner(dir: &Path, doc_path: &str) -> Result<Option<serde_json::Value>, String> {
+    let (owner, meta) = history_metadata(dir)?;
+    if owner.is_some_and(|path| !same_history_owner(&path, doc_path)) {
+        return Err("历史记录属于另一份文稿，已保留原目录，请核对文件名大小写".into());
+    }
+    Ok(meta)
+}
+
+// 调用方持有历史根锁。旧版按完整路径的小写形式定位目录，索引里的路径保留原大小写。
+fn resolve_history_dir(root: &Path, doc_path: &str) -> Result<PathBuf, String> {
+    let dir = history_dir(root, doc_path);
+    if ignores_case(doc_path) { return Ok(dir); }
+    let key = normalize_doc_path_key(doc_path);
+    let folded = key.to_lowercase();
+    let legacy = root.join(file_fingerprint(folded.as_bytes()));
+    if dir != legacy && dir.try_exists().map_err(|e| format!("检查历史目录失败: {e}"))? {
+        return Ok(dir);
+    }
+    if !legacy.is_dir() { return Ok(dir); }
+    let Some(path) = history_metadata(&legacy)?.0 else {
+        // 没有明确归属时不搬动原件，原位置仍可按已有规则修复损坏的索引。
+        return Ok(dir);
+    };
+    let owner = normalize_doc_path_key(&path);
+    if owner == folded || owner.to_lowercase() != folded || (dir != legacy && owner != key) {
+        return Ok(dir);
+    }
+    let target = root.join(file_fingerprint(owner.as_bytes()));
+    if target.try_exists().map_err(|e| format!("检查旧历史归属失败: {e}"))? {
+        // 归属文稿已有独立历史，保留两个目录，给小写文稿另开目录。
+        return Ok(dir.with_extension("case"));
+    }
+    fs::rename(&legacy, &target).map_err(|e| format!("迁移旧历史目录失败，已保留原件: {e}"))?;
+    Ok(dir)
+}
+
 fn load_index(dir: &Path, doc_path: &str) -> Result<(HistoryIndex, bool), String> {
     let path = dir.join("index.json");
     let snaps = scan_snapshots(dir).map_err(|e| format!("扫描历史快照失败: {e}"))?;
@@ -142,9 +206,33 @@ pub fn save_snapshot_until(
     now: u64,
     deadline: Instant,
 ) -> Result<String, String> {
+    store_snapshot(root, doc_path, content, kind, None, now, deadline)
+}
+
+pub fn save_backup_until(
+    root: &Path,
+    doc_path: &str,
+    content: &str,
+    raw: Option<&[u8]>,
+    now: u64,
+    deadline: Instant,
+) -> Result<String, String> {
+    store_snapshot(root, doc_path, content, SnapshotKind::Backup, raw, now, deadline)
+}
+
+fn store_snapshot(
+    root: &Path,
+    doc_path: &str,
+    content: &str,
+    kind: SnapshotKind,
+    raw: Option<&[u8]>,
+    now: u64,
+    deadline: Instant,
+) -> Result<String, String> {
     let _lock = lock_root(root, deadline)?;
-    let dir = history_dir(root, doc_path);
+    let dir = resolve_history_dir(root, doc_path)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建快照目录失败: {e}"))?;
+    check_owner(&dir, doc_path)?;
     let (mut idx, repair) = load_index(&dir, doc_path)?;
     if kind == SnapshotKind::AutoDoc
         && idx.last_doc_snap_ts.is_some_and(|last| now.saturating_sub(last) < DOC_INTERVAL_MS)
@@ -160,7 +248,10 @@ pub fn save_snapshot_until(
         // 原版接近过期时重新备份，避免紧随其后的正文快照将唯一的原版清掉。
         let renew = kind == SnapshotKind::Backup
             && now.saturating_sub(last) >= HIST_MAX_AGE_MS - DOC_INTERVAL_MS;
-        if !renew && prev == content.as_bytes() {
+        // 不同的无效字节可能解码成同一段文本，原始字节也相同才可复用。
+        if !renew && prev == content.as_bytes() && raw.is_none_or(|bytes| {
+            fs::read(dir.join(format!("{last}.raw"))).is_ok_and(|saved| saved == bytes)
+        }) {
             let mark_doc = kind == SnapshotKind::Doc && idx.last_doc_snap_ts != Some(last);
             if mark_doc {
                 idx.last_doc_snap_ts = Some(last);
@@ -172,8 +263,18 @@ pub fn save_snapshot_until(
         }
         ts = now.max(last.checked_add(1).ok_or("历史时间戳超出范围")?);
     }
+    while dir.join(format!("{ts}.raw")).try_exists().map_err(|e| format!("检查原件失败: {e}"))? {
+        ts = ts.checked_add(1).ok_or("历史时间戳超出范围")?;
+    }
     let snapshot = dir.join(format!("{ts}.md"));
-    atomic_write_file(&snapshot, content.as_bytes()).map_err(|e| format!("写入历史快照失败: {e}"))?;
+    let raw_path = dir.join(format!("{ts}.raw"));
+    if let Some(bytes) = raw {
+        atomic_write_file(&raw_path, bytes).map_err(|e| format!("写入原始字节失败: {e}"))?;
+    }
+    atomic_write_file(&snapshot, content.as_bytes()).map_err(|e| {
+        if raw.is_some() { let _ = fs::remove_file(&raw_path); }
+        format!("写入历史快照失败: {e}")
+    })?;
     idx.snaps.push(ts);
     let expired = idx.snaps.partition_point(|&t| now.saturating_sub(t) >= HIST_MAX_AGE_MS);
     let remove = expired.max(idx.snaps.len().saturating_sub(HIST_KEEP));
@@ -186,19 +287,23 @@ pub fn save_snapshot_until(
     if let Err(e) = save_index(&dir, &idx) {
         // 只撤销本次新增的文件，不碰任何旧快照。
         let _ = fs::remove_file(snapshot);
+        if raw.is_some() { let _ = fs::remove_file(raw_path); }
         return Err(e);
     }
     for old in obsolete {
         if let Err(e) = fs::remove_file(dir.join(format!("{old}.md"))) {
             eprintln!("清理旧快照 {old} 失败: {e}");
+        } else if let Err(e) = fs::remove_file(dir.join(format!("{old}.raw"))) {
+            if e.kind() != ErrorKind::NotFound { eprintln!("清理旧原件 {old} 失败: {e}"); }
         }
     }
     Ok("saved".to_owned())
 }
 
 fn list_snapshots(root: &Path, doc_path: &str) -> Result<Vec<HistorySnapMeta>, String> {
-    let _guard = lock_history(lock_deadline())?;
-    let dir = history_dir(root, doc_path);
+    let _guard = lock_root(root, lock_deadline())?;
+    let dir = resolve_history_dir(root, doc_path)?;
+    check_owner(&dir, doc_path)?;
     let snaps = scan_snapshots(&dir).map_err(|e| format!("扫描历史快照失败: {e}"))?;
     let mut out = Vec::with_capacity(snaps.len());
     for ts in snaps.into_iter().rev() {
@@ -220,8 +325,13 @@ pub async fn history_list(app: tauri::AppHandle, doc_path: String) -> Result<Vec
 
 #[tauri::command]
 pub fn history_read(app: tauri::AppHandle, doc_path: String, ts: u64) -> Result<String, String> {
-    let _guard = lock_history(lock_deadline())?;
-    let dir = history_dir(&history_root(&app)?, &doc_path);
+    read_snapshot(&history_root(&app)?, &doc_path, ts)
+}
+
+fn read_snapshot(root: &Path, doc_path: &str, ts: u64) -> Result<String, String> {
+    let _guard = lock_root(root, lock_deadline())?;
+    let dir = resolve_history_dir(root, doc_path)?;
+    check_owner(&dir, doc_path)?;
     fs::read_to_string(dir.join(format!("{ts}.md"))).map_err(|e| format!("读取快照失败: {e}"))
 }
 
@@ -247,33 +357,52 @@ pub async fn history_snap(
 
 #[tauri::command]
 pub fn history_clear(app: tauri::AppHandle, doc_path: String) -> Result<(), String> {
-    let root = history_root(&app)?;
-    let _lock = lock_root(&root, lock_deadline())?;
-    let dir = history_dir(&root, &doc_path);
+    clear_snapshots(&history_root(&app)?, &doc_path)
+}
+
+fn clear_snapshots(root: &Path, doc_path: &str) -> Result<(), String> {
+    let _lock = lock_root(root, lock_deadline())?;
+    let dir = resolve_history_dir(root, doc_path)?;
+    check_owner(&dir, doc_path)?;
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("清空历史失败: {e}")),
         _ => Ok(()),
     }
 }
 
-fn move_history(root: &Path, src: &Path, new_path: &str) -> Result<(), String> {
-    let dst = history_dir(root, new_path);
-    let (mut idx, _) = load_index(src, new_path)?;
-    if src == dst {
-        return save_index(src, &idx);
-    }
-    if !dst.exists() {
-        fs::rename(src, &dst).map_err(|e| format!("迁移历史目录失败: {e}"))?;
+fn move_history(root: &Path, src: &Path, old_path: &str, new_path: &str) -> Result<(), String> {
+    let dst = resolve_history_dir(root, new_path)?;
+    let mut meta = check_owner(src, old_path)?;
+    let (mut idx, _) = load_index(src, old_path)?;
+    idx.path = new_path.to_owned();
+    if src == dst || !dst.exists() {
+        if src != dst {
+            fs::rename(src, &dst).map_err(|e| format!("迁移历史目录失败: {e}"))?;
+        }
+        if let Some(data) = &mut meta {
+            for key in ["path", "file_path", "filePath"] {
+                if data[key].is_string() { data[key] = new_path.into(); }
+            }
+            atomic_write_file(&dst.join("meta.json"), data.to_string().as_bytes())
+                .map_err(|e| format!("更新历史目录归属失败: {e}"))?;
+        }
         return save_index(&dst, &idx);
     }
 
     // 目标路径曾有其他文档，先复制并合并，不能覆盖同一毫秒生成的另一份快照。
+    check_owner(&dst, new_path)?;
     let (mut target, _) = load_index(&dst, new_path)?;
     for &old in &idx.snaps {
         let mut ts = old;
         let bytes = fs::read(src.join(format!("{old}.md"))).map_err(|e| format!("读取原快照失败: {e}"))?;
-        while dst.join(format!("{ts}.md")).exists() {
+        while dst.join(format!("{ts}.md")).exists() || dst.join(format!("{ts}.raw")).exists() {
             ts = ts.checked_add(1).ok_or("历史时间戳超出范围")?;
+        }
+        match fs::read(src.join(format!("{old}.raw"))) {
+            Ok(raw) => atomic_write_file(&dst.join(format!("{ts}.raw")), &raw)
+                .map_err(|e| format!("迁移原始字节失败: {e}"))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("读取原始字节失败: {e}")),
         }
         atomic_write_file(&dst.join(format!("{ts}.md")), &bytes).map_err(|e| format!("迁移快照失败: {e}"))?;
         target.snaps.push(ts);
@@ -285,6 +414,7 @@ fn move_history(root: &Path, src: &Path, new_path: &str) -> Result<(), String> {
     save_index(&dst, &target)?;
     for ts in idx.snaps.drain(..) {
         fs::remove_file(src.join(format!("{ts}.md"))).map_err(|e| format!("清理原快照失败: {e}"))?;
+        let _ = fs::remove_file(src.join(format!("{ts}.raw")));
     }
     // 只删除已经迁移的文件，保留损坏索引的备份等其他内容。
     let _ = fs::remove_file(src.join("index.json"));
@@ -298,8 +428,8 @@ pub fn migrate_history(root: &Path, from: &str, to: &str, is_dir: bool) -> Resul
     }
     let _lock = lock_root(root, lock_deadline())?;
     if !is_dir {
-        let src = history_dir(root, from);
-        return if src.is_dir() { move_history(root, &src, to) } else { Ok(()) };
+        let src = resolve_history_dir(root, from)?;
+        return if src.is_dir() { move_history(root, &src, from, to) } else { Ok(()) };
     }
     let prefix = normalize_doc_path_key(from);
     let mut moves = Vec::new();
@@ -319,35 +449,163 @@ pub fn migrate_history(root: &Path, from: &str, to: &str, is_dir: bool) -> Resul
         let suffix = original.components().skip(original.components().count().saturating_sub(n));
         let mut dst = PathBuf::from(to);
         dst.extend(suffix);
-        moves.push((src, dst.to_string_lossy().into_owned()));
+        moves.push((src, idx.path, dst.to_string_lossy().into_owned()));
     }
     let mut errors = Vec::new();
-    for (src, path) in moves {
-        if let Err(e) = move_history(root, &src, &path) {
+    for (src, old_path, path) in moves {
+        if let Err(e) = move_history(root, &src, &old_path, &path) {
             errors.push(format!("{path}: {e}"));
         }
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
 }
 
+pub struct DraftState(Mutex<Result<DraftInstance, String>>);
+
+impl DraftState {
+    pub fn new(app: &tauri::AppHandle) -> Self {
+        Self(Mutex::new(drafts_dir(app).and_then(DraftInstance::open)))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut DraftInstance) -> Result<T, String>) -> Result<T, String> {
+        let mut state = self.0.lock().map_err(|_| "草稿锁异常")?;
+        f(state.as_mut().map_err(|e| e.clone())?)
+    }
+
+    pub fn close(&self) {
+        // Tauri 退出进程前主动释放文件句柄，确保空目录也能清理。
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Err("应用正在退出".into());
+    }
+}
+
+struct DraftInstance {
+    root: PathBuf,
+    dir: PathBuf,
+    lock: Option<fs::File>,
+    listed: std::collections::HashSet<String>,
+}
+
+const DRAFT_LOCK: &str = ".instance.lock";
+
+impl DraftInstance {
+    fn open(root: PathBuf) -> Result<Self, String> {
+        let dir = loop {
+            let candidate = sibling(&root.join(format!("inst-{}", std::process::id())), "draft");
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("创建实例草稿目录失败: {e}")),
+            }
+        };
+        let lock = lock_file_until(&dir.join(DRAFT_LOCK), lock_deadline(), "草稿")?;
+        Ok(Self { root, dir, lock: Some(lock), listed: Default::default() })
+    }
+
+    fn visit_inactive(&self, mut visit: impl FnMut(&Path) -> Result<(), String>) -> Result<(), String> {
+        // 旧版草稿直接放在根目录。子目录只在持有独占锁期间访问。
+        visit(&self.root)?;
+        for entry in fs::read_dir(&self.root).map_err(|e| format!("读取草稿目录失败: {e}"))? {
+            let entry = entry.map_err(|e| format!("读取草稿目录失败: {e}"))?;
+            let dir = entry.path();
+            if dir == self.dir || !entry.file_name().to_string_lossy().starts_with("inst-")
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            let lock = match fs::File::options().read(true).write(true).open(dir.join(DRAFT_LOCK)) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("打开草稿锁失败: {e}")),
+            };
+            match lock.try_lock() {
+                Ok(()) => {
+                    visit(&dir)?;
+                    cleanup_empty_draft_dir(&dir, lock);
+                }
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(e)) => return Err(format!("锁定草稿失败: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn list(&mut self) -> Result<Vec<DraftRecord>, String> {
+        let mut out = Vec::new();
+        self.visit_inactive(|dir| {
+            for ent in fs::read_dir(dir).map_err(|e| format!("读取草稿失败: {e}"))?.flatten() {
+                if ent.path().extension().is_some_and(|ext| ext == "json")
+                    && ent.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    if let Ok(raw) = fs::read(ent.path()) {
+                        if let Ok(rec) = serde_json::from_slice::<DraftRecord>(&raw) {
+                            out.push(rec);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        out.sort_by_key(|d| d.saved_at);
+        self.listed.extend(out.iter().map(|d| d.id.clone()));
+        Ok(out)
+    }
+
+    fn save(&mut self, rec: &DraftRecord) -> Result<(), String> {
+        write_draft(&self.dir, rec)?;
+        // 只有恢复后的新稿成功写入，才清理上次列出的旧副本。
+        if self.listed.contains(&rec.id) { self.remove_draft(&rec.id, false)?; }
+        Ok(())
+    }
+
+    fn remove_draft(&mut self, id: &str, include_current: bool) -> Result<(), String> {
+        let name = format!("{}.json", draft_id(id));
+        let remove = |dir: &Path| match fs::remove_file(dir.join(&name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("删除草稿失败: {e}")),
+            _ => Ok(()),
+        };
+        if include_current { remove(&self.dir)?; }
+        self.visit_inactive(remove)?;
+        self.listed.remove(id);
+        Ok(())
+    }
+}
+
+fn cleanup_empty_draft_dir(dir: &Path, lock: fs::File) {
+    // 持锁检查，连临时文件也不能误删。只移除锁文件，用非递归删除保护新出现的内容。
+    if fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|e| e.file_name() == DRAFT_LOCK))
+    }) {
+        let _ = fs::remove_file(dir.join(DRAFT_LOCK));
+        drop(lock);
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+impl Drop for DraftInstance {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            cleanup_empty_draft_dir(&self.dir, lock);
+        }
+    }
+}
+
+fn draft_id(id: &str) -> String {
+    id.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
 #[tauri::command]
 pub fn draft_save(
-    app: tauri::AppHandle,
+    state: tauri::State<'_, DraftState>,
     id: String,
     path: Option<String>,
     content: String,
     base_fingerprint: Option<String>,
 ) -> Result<(), String> {
-    let dir = drafts_dir(&app)?;
-    let safe_id: String = id.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
     let rec = DraftRecord {
-        id: safe_id.clone(),
+        id: draft_id(&id),
         path,
         content,
         saved_at: now_ms(),
         base_fingerprint,
     };
-    write_draft(&dir, &rec)
+    state.with(|instance| instance.save(&rec))
 }
 
 fn write_draft(dir: &Path, rec: &DraftRecord) -> Result<(), String> {
@@ -356,30 +614,13 @@ fn write_draft(dir: &Path, rec: &DraftRecord) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn draft_clear(app: tauri::AppHandle, id: String) {
-    if let Ok(dir) = drafts_dir(&app) {
-        let safe_id: String = id.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-        let _ = fs::remove_file(dir.join(format!("{safe_id}.json")));
-    }
+pub fn draft_clear(state: tauri::State<'_, DraftState>, id: String) -> Result<(), String> {
+    state.with(|instance| instance.remove_draft(&id, true))
 }
 
 #[tauri::command]
-pub fn draft_list(app: tauri::AppHandle) -> Result<Vec<DraftRecord>, String> {
-    let dir = drafts_dir(&app)?;
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for ent in entries.flatten() {
-            if ent.path().extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(raw) = fs::read_to_string(ent.path()) {
-                    if let Ok(rec) = serde_json::from_str::<DraftRecord>(&raw) {
-                        out.push(rec);
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by_key(|d| d.saved_at);
-    Ok(out)
+pub fn draft_list(state: tauri::State<'_, DraftState>) -> Result<Vec<DraftRecord>, String> {
+    state.with(DraftInstance::list)
 }
 
 #[cfg(test)]
@@ -569,6 +810,171 @@ mod tests {
         let idx = index(&root.dir());
         assert_eq!(idx.snaps.len(), 8);
         assert_eq!(idx.snaps, scan_snapshots(&root.dir()).unwrap());
+    }
+
+    #[test]
+    fn live_drafts_are_private_until_their_instance_exits() {
+        let root = TempDir::new();
+        let start = || DraftInstance::open(root.0.clone()).unwrap();
+        let write = |dir: &Path, id: &str, saved_at| write_draft(dir, &DraftRecord {
+            id: id.into(), path: None, content: id.into(), saved_at, base_fingerprint: None,
+        }).unwrap();
+        let ids = |instance: &mut DraftInstance| instance.list().unwrap().into_iter().map(|d| d.id).collect::<Vec<_>>();
+        let a = start();
+        let b = start();
+        write(&a.dir, "a", 1);
+        write(&b.dir, "b", 2);
+        write(&root.0, "legacy", 3);
+        let old_a = a.dir.clone();
+        let old_b = b.dir.clone();
+        drop(a);
+        let mut c = start();
+        assert_ne!(c.dir, b.dir);
+        write(&c.dir, "own", 4);
+        assert_eq!(ids(&mut c), ["a", "legacy"]);
+        c.save(&DraftRecord { id: "a".into(), path: None, content: "已恢复".into(),
+            saved_at: 5, base_fingerprint: None }).unwrap();
+        assert!(c.dir.join("a.json").is_file());
+        assert!(!old_a.exists());
+        assert!(old_b.join(DRAFT_LOCK).is_file());
+        assert_eq!(ids(&mut c), ["legacy"]);
+        for id in ["a", "legacy", "own", "b"] { c.remove_draft(id, true).unwrap(); }
+        assert!(ids(&mut c).is_empty());
+        assert!(!c.dir.join("own.json").exists());
+        assert!(b.dir.join("b.json").is_file());
+        drop(b);
+        assert_eq!(ids(&mut c), ["b"]);
+        c.remove_draft("b", true).unwrap();
+        assert!(!old_b.exists());
+        assert!(ids(&mut c).is_empty());
+        let empty = c.dir.clone();
+        drop(c);
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn wrong_history_owner_blocks_reads_repair_migration_and_clear() {
+        let root = TempDir::new();
+        root.save("原稿").unwrap();
+        let dir = root.dir();
+        let ts = root.list()[0];
+        let index_path = dir.join("index.json");
+        let original = fs::read(&index_path).unwrap();
+        let other = "notes/other.md";
+        for (file, key) in [("index.json", "path"), ("meta.json", "file_path")] {
+            let owner = serde_json::json!({ (key): other, "snaps": [ts] });
+            let bytes = serde_json::to_vec(&owner).unwrap();
+            fs::write(dir.join(file), &bytes).unwrap();
+            assert!(list_snapshots(&root.0, DOC).is_err());
+            assert!(read_snapshot(&root.0, DOC, ts).is_err());
+            assert!(root.save("新稿").is_err());
+            assert!(clear_snapshots(&root.0, DOC).is_err());
+            assert!(migrate_history(&root.0, DOC, "notes/b.md", false).is_err());
+            assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+            assert_eq!(fs::read_to_string(dir.join(format!("{ts}.md"))).unwrap(), "原稿");
+            fs::write(&index_path, &original).unwrap();
+        }
+    }
+
+    #[test]
+    fn case_sensitive_upgrade_preserves_raw_history_in_either_open_order() {
+        crate::common::CASE_SENSITIVE_VOLUME.set(true);
+        let (upper, lower) = ("/notes/A.md", "/notes/a.md");
+        for lower_first in [false, true] {
+            let root = TempDir::new();
+            let legacy = root.0.join(file_fingerprint(upper.to_lowercase().as_bytes()));
+            let exact = history_dir(&root.0, upper);
+            assert_ne!(exact, legacy);
+            fs::create_dir(&legacy).unwrap();
+            fs::write(legacy.join("100.md"), "旧稿").unwrap();
+            fs::write(legacy.join("100.raw"), b"\xff\xfe").unwrap();
+            let (name, data) = if lower_first {
+                ("index.json", serde_json::json!({"path": upper, "snaps": [100]}))
+            } else {
+                ("meta.json", serde_json::json!({"file_path": upper, "extra": 123}))
+            };
+            fs::write(legacy.join(name), data.to_string()).unwrap();
+            if lower_first {
+                assert!(list_snapshots(&root.0, lower).unwrap().is_empty());
+            }
+            assert_eq!(list_snapshots(&root.0, upper).unwrap()[0].ts, 100);
+            assert!(!legacy.exists());
+            assert_eq!(fs::read_to_string(exact.join(name)).unwrap(), data.to_string());
+            assert_eq!(read_snapshot(&root.0, upper, 100).unwrap(), "旧稿");
+            assert_eq!(save_backup_until(&root.0, lower, "小写原稿", None, 100, lock_deadline()).unwrap(), "saved");
+            assert_eq!(save_snapshot(&root.0, lower, "小写新稿", SnapshotKind::AutoDoc, 101).unwrap(), "saved");
+            assert_eq!(read_snapshot(&root.0, lower, 100).unwrap(), "小写原稿");
+            assert_eq!(list_snapshots(&root.0, lower).unwrap().len(), 2);
+            assert_eq!(list_snapshots(&root.0, upper).unwrap().len(), 1);
+            assert_eq!(fs::read(exact.join("100.raw")).unwrap(), b"\xff\xfe");
+            if lower_first {
+                clear_snapshots(&root.0, upper).unwrap();
+                assert_eq!(read_snapshot(&root.0, lower, 101).unwrap(), "小写新稿");
+            } else {
+                clear_snapshots(&root.0, lower).unwrap();
+                assert_eq!(read_snapshot(&root.0, upper, 100).unwrap(), "旧稿");
+                assert_eq!(fs::read(exact.join("100.raw")).unwrap(), b"\xff\xfe");
+            }
+        }
+        crate::common::CASE_SENSITIVE_VOLUME.set(false);
+    }
+
+    #[test]
+    fn occupied_or_mixed_legacy_history_is_never_overwritten() {
+        crate::common::CASE_SENSITIVE_VOLUME.set(true);
+        let root = TempDir::new();
+        let (upper, lower) = ("/notes/A.md", "/notes/a.md");
+        let legacy = history_dir(&root.0, lower);
+        let exact = history_dir(&root.0, upper);
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("1.md"), "旧稿").unwrap();
+        fs::write(legacy.join("meta.json"), serde_json::json!({"file_path":upper}).to_string()).unwrap();
+        fs::write(legacy.join("index.json"), serde_json::json!({"path":lower,"snaps":[1]}).to_string()).unwrap();
+        assert!(list_snapshots(&root.0, upper).is_err());
+        assert!(clear_snapshots(&root.0, lower).is_err());
+        assert!(!exact.exists());
+        fs::remove_file(legacy.join("index.json")).unwrap();
+        fs::create_dir(&exact).unwrap();
+        fs::write(exact.join("1.md"), "大写新稿").unwrap();
+        save_snapshot(&root.0, lower, "小写稿", SnapshotKind::AutoDoc, 1).unwrap();
+        assert_eq!(read_snapshot(&root.0, lower, 1).unwrap(), "小写稿");
+        assert_eq!(read_snapshot(&root.0, upper, 1).unwrap(), "大写新稿");
+        clear_snapshots(&root.0, lower).unwrap();
+        assert_eq!(fs::read_to_string(legacy.join("1.md")).unwrap(), "旧稿");
+        assert_eq!(fs::read_to_string(exact.join("1.md")).unwrap(), "大写新稿");
+        crate::common::CASE_SENSITIVE_VOLUME.set(false);
+    }
+
+    #[test]
+    fn migration_keeps_legacy_metadata_with_its_document() {
+        let root = TempDir::new();
+        root.save("原文").unwrap();
+        let ts = root.list()[0];
+        let metadata = serde_json::json!({"file_path": DOC, "extra": 1});
+        fs::write(root.dir().join("meta.json"), metadata.to_string()).unwrap();
+        let dst = "notes/renamed.md";
+        migrate_history(&root.0, DOC, dst, false).unwrap();
+        assert_eq!(read_snapshot(&root.0, dst, ts).unwrap(), "原文");
+        let new_meta = check_owner(&history_dir(&root.0, dst), dst).unwrap().unwrap();
+        assert_eq!(new_meta["file_path"], dst);
+        assert_eq!(new_meta["extra"], 1);
+    }
+
+    #[test]
+    fn raw_backups_follow_history_even_for_identical_decoded_text() {
+        let root = TempDir::new();
+        let dst = "notes/b.md";
+        for bytes in [b"\x81", b"\x82", b"\x82"] {
+            save_backup_until(&root.0, DOC, "�", Some(bytes), 100, lock_deadline()).unwrap();
+        }
+        assert_eq!(root.list(), [101, 100]);
+        save_snapshot(&root.0, dst, "已有", SnapshotKind::Doc, 100).unwrap();
+        migrate_history(&root.0, DOC, dst, false).unwrap();
+        let dir = history_dir(&root.0, dst);
+        assert_eq!(fs::read(dir.join("101.raw")).unwrap(), b"\x81");
+        assert_eq!(fs::read(dir.join("102.raw")).unwrap(), b"\x82");
+        save_snapshot(&root.0, dst, "最新", SnapshotKind::Doc, 102 + HIST_MAX_AGE_MS).unwrap();
+        assert!(!dir.join("101.raw").exists() && !dir.join("102.raw").exists());
     }
 
     #[test]

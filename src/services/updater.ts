@@ -7,18 +7,7 @@ import { bridge, isTauri } from './bridge';
 import { version } from '../../package.json';
 
 /** 后端 check_github_release 返回的发行版信息 */
-export interface GithubReleaseInfo {
-  currentVersion: string;
-  latestVersion: string;
-  hasUpdate: boolean;
-  releaseName: string;
-  releaseNotes: string;
-  publishedAt: string;
-  htmlUrl: string;
-  downloadUrl: string | null;
-  assetName: string | null;
-  assetSize: number | null;
-}
+export type GithubReleaseInfo = Awaited<ReturnType<typeof bridge.checkGithubRelease>>;
 
 /** 统一后的更新信息：两种通道共用的呈现模型 */
 export interface UpdateInfo {
@@ -64,12 +53,17 @@ export function isPlaceholderReleaseNotes(notes?: string | null, version?: strin
 }
 
 /** 更新说明暂缺时，不猜测本次版本具体改了什么。 */
-export function formatUpdateNotesFallback(info: Pick<UpdateInfo, 'latestVersion' | 'releaseNotes'>): string {
+export function formatUpdateNotesFallback(info: Pick<UpdateInfo, 'latestVersion' | 'releaseNotes'> & Partial<Pick<UpdateInfo, 'mode' | 'downloadUrl' | 'assetName'>>): string {
   if (!isPlaceholderReleaseNotes(info.releaseNotes, info.latestVersion)) return info.releaseNotes;
+  if (info.mode === 'manual' && !(info.downloadUrl && info.assetName)) return '';
   const ver = info.latestVersion.trim().replace(/^v+/i, '');
   return ver
     ? `已发布 v${ver} 新版本。你可以直接更新，或前往 GitHub 查看完整变更。`
     : '';
+}
+
+export function isVerificationError(err: unknown): boolean {
+  return /签名|公钥|校验|signature|pubkey|public key|minisign|\.sig\b/i.test(String(err));
 }
 
 /** 把英文异常翻译成用户看得懂的中文提示 */
@@ -78,8 +72,8 @@ function friendlyError(err: unknown): string {
   if (s.includes('network') || s.includes('dns') || s.includes('timeout') || s.includes('timed out') || s.includes('connect')) {
     return '当前网络无法连接更新服务器，请检查网络后重试';
   }
-  if (s.includes('signature') || s.includes('pubkey') || s.includes('key')) {
-    return '自动更新签名校验失败（公钥尚未配置），已切换至手动更新';
+  if (isVerificationError(err)) {
+    return '无法确认自动更新包的来源，已切换至手动更新';
   }
   if (s.includes('404') || s.includes('not found') || s.includes('latest.json')) {
     return '自动更新清单尚未发布，已切换至手动更新';
@@ -133,41 +127,7 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
     };
   }
 
-  // 方案 1 无结果或抛错 → 方案 2 兜底核验
-  if (!downgradeReason) downgradeReason = '应用内自动更新暂不可用，已切换至手动更新通道';
-
-  try {
-    const gh: GithubReleaseInfo = await bridge.checkGithubRelease();
-    return {
-      mode: 'manual',
-      currentVersion: gh.currentVersion || currentVersion,
-      latestVersion: gh.latestVersion,
-      hasUpdate: gh.hasUpdate,
-      releaseName: gh.releaseName || gh.latestVersion,
-      releaseNotes: gh.releaseNotes || '',
-      publishedAt: gh.publishedAt || '',
-      htmlUrl: gh.htmlUrl || RELEASES_URL,
-      downgradeReason: gh.hasUpdate ? downgradeReason : undefined,
-      downloadUrl: gh.downloadUrl,
-      assetName: gh.assetName,
-      assetSize: gh.assetSize,
-    };
-  } catch (err) {
-    // 两条通道都不通：友好离线提示，不向用户抛出英文堆栈
-    return {
-      mode: 'manual',
-      currentVersion,
-      latestVersion: '',
-      hasUpdate: false,
-      releaseName: '暂时无法检查更新',
-      releaseNotes: `${friendlyError(err)}。你仍可前往 GitHub 发布页手动查看最新版本。`,
-      publishedAt: '',
-      htmlUrl: RELEASES_URL,
-      downloadUrl: null,
-      assetName: null,
-      assetSize: null,
-    };
-  }
+  return loadGithubRelease(currentVersion, downgradeReason || '应用内自动更新暂不可用，已切换至手动更新');
 }
 
 /**
@@ -175,9 +135,13 @@ export async function checkForUpdates(): Promise<UpdateInfo> {
  * 用于用户在弹窗里主动「改用手动更新」或自动安装失败后兜底，避免再次回到自动通道。
  */
 export async function checkGithubOnly(reason: string): Promise<UpdateInfo> {
-  const currentVersion = await getUpdateVersion();
+  return loadGithubRelease(await getUpdateVersion(), reason);
+}
+
+async function loadGithubRelease(currentVersion: string, reason: string): Promise<UpdateInfo> {
   try {
     const gh: GithubReleaseInfo = await bridge.checkGithubRelease();
+    const canInstall = Boolean(gh.downloadUrl && gh.assetName);
     return {
       mode: 'manual',
       currentVersion: gh.currentVersion || currentVersion,
@@ -187,10 +151,10 @@ export async function checkGithubOnly(reason: string): Promise<UpdateInfo> {
       releaseNotes: gh.releaseNotes || '',
       publishedAt: gh.publishedAt || '',
       htmlUrl: gh.htmlUrl || RELEASES_URL,
-      downgradeReason: gh.hasUpdate ? reason : undefined,
-      downloadUrl: gh.downloadUrl,
-      assetName: gh.assetName,
-      assetSize: gh.assetSize,
+      downgradeReason: gh.hasUpdate && canInstall ? reason : undefined,
+      downloadUrl: canInstall ? gh.downloadUrl : null,
+      assetName: canInstall ? gh.assetName : null,
+      assetSize: canInstall ? gh.assetSize : null,
     };
   } catch (err) {
     return {

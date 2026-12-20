@@ -16,6 +16,19 @@ use common::OpenedFilesState;
 use settings_themes::{apply_window_chrome, resolve_startup_skin, skin_default_chrome};
 use watcher::FileWatcherState;
 
+#[cfg(test)]
+#[test]
+fn only_tag_pushes_require_signing_and_publish() {
+    let workflow = include_str!("../../.github/workflows/release.yml");
+    let guard = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+    let (build, release) = workflow.split_once("\n  release:").unwrap();
+    assert!(build.lines().any(|line| line.trim() == format!("OFFICIAL_RELEASE: ${{{{ {guard} }}}}")));
+    assert!(build.contains("if (!signed && process.env.OFFICIAL_RELEASE === 'true') {"));
+    assert!(release.lines().any(|line| line == format!("    if: {guard}")));
+    assert!(!build.contains("action-gh-release"));
+    assert!(release.contains("softprops/action-gh-release"));
+}
+
 #[cfg(target_os = "macos")]
 use {common::{has_ext, MD_EXTS}, std::path::Path, tauri::Emitter};
 
@@ -33,6 +46,7 @@ pub fn run() {
                 .map(|path| settings_themes::SessionOwnershipState::acquire(&path))
                 .unwrap_or_default();
             app.manage(session);
+            app.manage(snapshots::DraftState::new(app.handle()));
             // macOS 原生菜单栏：让输入框的 Cmd+C/V/X/A/Z 与窗口操作走系统标准菜单
             #[cfg(target_os = "macos")]
             {
@@ -162,6 +176,7 @@ pub fn run() {
         if matches!(event, tauri::RunEvent::Exit) {
             window_state::save(app_handle);
             settings_themes::flush_cached_session_on_exit(app_handle);
+            app_handle.state::<snapshots::DraftState>().close();
         }
         // macOS Finder 双击 .md：冷启动阶段暂存供前端读取，前端就绪后直接事件推送不再堆积
         #[cfg(target_os = "macos")]

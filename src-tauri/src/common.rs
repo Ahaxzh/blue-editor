@@ -61,10 +61,34 @@ pub fn has_ext(p: &Path, exts: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+// 在任意测试宿主上也能模拟区分大小写的文档卷，不影响其他测试线程。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CASE_SENSITIVE_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// 只有卷明确不区分大小写时才折叠路径。其余 Unix 没有通用的查询接口。
+pub(crate) fn ignores_case(_path: &str) -> bool {
+    #[cfg(test)]
+    if CASE_SENSITIVE_VOLUME.get() { return false; }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = Path::new(_path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Ok(dir) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else { return false };
+        // 查询失败返回 -1，保留原大小写。
+        unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    cfg!(windows)
+}
+
 pub fn path_sha1(s: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(s.to_lowercase().as_bytes());
-    format!("{:x}", hasher.finalize())
+    if ignores_case(s) {
+        file_fingerprint(s.to_lowercase().as_bytes())
+    } else {
+        file_fingerprint(s.as_bytes())
+    }
 }
 
 pub fn file_fingerprint(bytes: &[u8]) -> String {
@@ -125,6 +149,8 @@ pub fn history_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub fn normalize_doc_path_key(path: &str) -> String {
     #[cfg(windows)]
     {
+        #[cfg(test)]
+        if CASE_SENSITIVE_VOLUME.get() { return path.trim_end_matches('/').to_owned(); }
         let mut key = path.replace('/', "\\").to_lowercase();
         if key.starts_with(r"\\?\unc\") {
             key.replace_range(..8, r"\\");
@@ -138,11 +164,17 @@ pub fn normalize_doc_path_key(path: &str) -> String {
     path.trim_end_matches('/').to_owned()
 }
 
+pub fn same_history_owner(a: &str, b: &str) -> bool {
+    let a = normalize_doc_path_key(a);
+    let b = normalize_doc_path_key(b);
+    a == b || (ignores_case(&a) && ignores_case(&b) && a.to_lowercase() == b.to_lowercase())
+}
+
 pub fn history_dir(root: &Path, doc_path: &str) -> PathBuf {
     let key = normalize_doc_path_key(doc_path);
     let dir = root.join(path_sha1(&key));
     #[cfg(windows)]
-    if !dir.exists() {
+    if !dir.exists() && ignores_case(doc_path) {
         // 旧版直接对原路径取哈希。即使这次从不同入口打开，也要找到原目录。
         let extended = match key.strip_prefix(r"\\") {
             Some(unc) => format!(r"\\?\UNC\{unc}"),
@@ -154,6 +186,10 @@ pub fn history_dir(root: &Path, doc_path: &str) -> PathBuf {
                 return old;
             }
         }
+    }
+    // 旧目录和它的归属目录都已存在时，小写文稿会使用独立目录。
+    if !ignores_case(doc_path) && dir.with_extension("case").is_dir() {
+        return dir.with_extension("case");
     }
     dir
 }
@@ -183,6 +219,7 @@ pub struct ReadFileResp {
     pub name: String,
     pub content: String,
     pub encoding: String,
+    pub had_errors: bool,
     pub eol: String,
     pub fingerprint: String,
 }
@@ -350,6 +387,21 @@ mod tests {
         let path = canonical_md_file(link.to_str().unwrap()).unwrap();
         assert!(fs::symlink_metadata(path).unwrap().is_symlink());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_keys_follow_the_document_volume() {
+        let root = std::env::temp_dir().join(format!("blue-case-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("A.md");
+        let b = root.join("a.md");
+        fs::write(&a, "A").unwrap();
+        let (upper, lower) = (a.to_str().unwrap(), b.to_str().unwrap());
+        assert_eq!(path_sha1(upper) == path_sha1(lower), b.exists());
+        assert_eq!(same_history_owner(upper, lower), b.exists());
+        fs::remove_dir_all(root).unwrap();
+        assert_ne!(path_sha1(upper), path_sha1(lower));
     }
 
     #[cfg(windows)]

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { formatAssetSize, formatUpdateNotesFallback, isPlaceholderReleaseNotes } from '../updater';
+import { describe, expect, it, vi } from 'vitest';
+import { bridge } from '../bridge';
+import { checkGithubOnly, formatAssetSize, formatUpdateNotesFallback, isPlaceholderReleaseNotes, isVerificationError } from '../updater';
 
 const releaseNotes = '# Blue Editor v1.2.1\n\n- 优化界面布局\n- 修复更新提醒';
 
@@ -31,6 +32,33 @@ describe('formatUpdateNotesFallback', () => {
 
   it('没有正文和版本号时不生成提示', () => {
     expect(formatUpdateNotesFallback({ latestVersion: '', releaseNotes: '' })).toBe('');
+  });
+});
+
+describe('手动更新', () => {
+  it.each([
+    [null, null], [null, 'installer.dmg'], ['https://example.org/installer.dmg', null],
+  ])('附件信息不完整时仅提供发布页，地址 %s，文件名 %s', async (downloadUrl, assetName) => {
+    const htmlUrl = 'https://github.com/betterblueblue/blue-editor/releases/tag/v2.0.0';
+    const release = vi.spyOn(bridge, 'checkGithubRelease').mockResolvedValue({
+      htmlUrl, currentVersion: '1', latestVersion: 'v2.0.0', hasUpdate: true,
+      releaseName: '', releaseNotes: '', publishedAt: '', downloadUrl, assetName, assetSize: 123,
+    });
+    try {
+      const info = await checkGithubOnly('手动更新');
+      expect(info).toMatchObject({ hasUpdate: true, htmlUrl, downloadUrl: null, assetName: null, assetSize: null });
+      expect(info.downgradeReason).toBeUndefined();
+      expect(formatUpdateNotesFallback(info)).toBe('');
+    } finally { release.mockRestore(); }
+  });
+
+  it.each(['安装包签名校验失败，已停止安装', '安装包签名版本与发布版本不一致，已停止安装',
+    '签名校验后安装包发生变化，已停止安装', '更新公钥格式无效', 'invalid signature'])('识别安装验证错误 %s', message => {
+    expect(isVerificationError(new Error(message))).toBe(true);
+  });
+
+  it('普通网络错误保留重试入口', () => {
+    expect(isVerificationError('下载超时')).toBe(false);
   });
 });
 

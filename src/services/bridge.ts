@@ -17,6 +17,7 @@ export interface ReadFileResp {
   name: string;
   content: string;
   encoding: string;
+  hadErrors?: boolean;
   eol: 'LF' | 'CRLF';
   fingerprint?: string;
 }

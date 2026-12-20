@@ -75,12 +75,12 @@ jobs:
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-          GITHUB_REF: ${{ github.ref }}
+          OFFICIAL_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
           node - <<'EOF'
           const fs = require('fs');
           const signed = !!(process.env.TAURI_SIGNING_PRIVATE_KEY || '').trim();
-          if (!signed && process.env.GITHUB_REF.startsWith('refs/tags/v')) {
+          if (!signed && process.env.OFFICIAL_RELEASE === 'true') {
             console.error('错误：正式发版必须配置 TAURI_SIGNING_PRIVATE_KEY，不能跳过更新签名。');
             process.exit(1);
           }
@@ -231,7 +231,7 @@ jobs:
   release:
     name: 发布 GitHub Release
     # 仅推送 v* 标签时执行；手动触发只产出 Artifacts
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     env:

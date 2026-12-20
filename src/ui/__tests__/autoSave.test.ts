@@ -26,7 +26,8 @@ afterEach(() => {
   vi.resetModules();
 });
 
-async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], encoding = 'utf8', content = disk.content) {
+async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], encoding = 'utf8', content = disk.content,
+  options: { hadErrors?: boolean; draftChoice?: 'primary' | 'secondary' | 'cancel' } = {}) {
   const { bridge } = await import('../../services/bridge');
   const html = new DOMParser().parseFromString(readFileSync('index.html', 'utf8'), 'text/html');
   document.body.replaceChildren(...html.body.childNodes);
@@ -48,7 +49,7 @@ async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], enco
   vi.spyOn(bridge, 'settingsGet').mockResolvedValue({ autoCheckUpdate: false, ...settings });
   vi.spyOn(bridge, 'settingsSet').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'consumeStartupFiles').mockResolvedValue([path]);
-  const read = vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ ...disk, encoding, content });
+  const read = vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ ...disk, encoding, content, hadErrors: options.hadErrors });
   vi.spyOn(bridge, 'draftList').mockResolvedValue(drafts);
   const draft = vi.spyOn(bridge, 'draftSave').mockResolvedValue(undefined);
   const clear = vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
@@ -65,7 +66,7 @@ async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], enco
   await import('../../main');
   if (drafts.length) {
     await vi.waitFor(() => expect(el('confirm-title').textContent).toContain('份'));
-    click('confirm-btn-primary');
+    click(`confirm-btn-${options.draftChoice ?? 'primary'}`);
   }
   await vi.waitFor(() => expect(win.__blueV1).toBeTruthy());
   const app = win.__blueV1!;
@@ -74,6 +75,215 @@ async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], enco
   vi.useFakeTimers();
   return { app, bridge, write, read, draft, clear, snap, destroy, exit, preventDefault, external };
 }
+
+function editHtml(text = '<div>未完成</div>') {
+  document.querySelector<HTMLButtonElement>('.raw-html-edit-btn')!.click();
+  const input = document.querySelector<HTMLTextAreaElement>('.raw-html-source')!;
+  input.value = text;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  return input;
+}
+
+it('输入框内保存、停笔自动保存都写入当前 HTML，写入期间的新输入继续保留', async () => {
+  const { app, write } = await boot({}, [], 'utf8', '<div>旧稿</div>');
+  let finish!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(saved); }));
+  const input = editHtml();
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  input.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(write.mock.calls[0][1]).toBe('<div>未完成</div>\n');
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(false);
+  editHtml('<div>第二次</div>');
+  finish();
+  await tick(1999);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  expect(write).toHaveBeenCalledOnce();
+  await tick(1);
+  expect(write).toHaveBeenLastCalledWith(path, '<div>第二次</div>\n', 'LF', expect.objectContaining({ saveMode: 'auto' }));
+  expect(document.querySelector('.tab-dirty')).toBeNull();
+});
+
+it('打开外部文件前提交 HTML，切回后源码、分屏与发布读取同一篇新正文', async () => {
+  const { app, bridge, read } = await boot({ autoSave: false }, [], 'utf8', '<div>旧稿</div>');
+  const next = '/notes/b.md';
+  vi.spyOn(bridge, 'pickOpenFile').mockResolvedValue(next);
+  read.mockResolvedValue({ ...disk, path: next, name: 'b.md', content: '<div>另一篇</div>' });
+  const old = editHtml();
+  click('btn-open-file');
+  await tick();
+  expect(old.isConnected).toBe(false);
+  expect(app.getMarkdown()).toBe('<div>另一篇</div>');
+  editHtml('<div>另一篇改动</div>');
+  document.querySelector<HTMLElement>('.tab-item')!.click();
+  expect(app.getMarkdown()).toBe('<div>未完成</div>\n');
+  editHtml('<div>切源码</div>');
+  click('btn-source');
+  expect(field('source-editor').value).toBe('<div>切源码</div>\n');
+  click('btn-source');
+  click('btn-split');
+  editHtml('<div>切分屏</div>');
+  field('split-source').focus();
+  expect(field('split-source').value).toBe('<div>切分屏</div>\n');
+  editHtml('<div>待发布</div>');
+  click('btn-publish');
+  expect(app.getMarkdown()).toBe('<div>待发布</div>\n');
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(false);
+});
+
+it.each(['单标签', '窗口'])('HTML 未点完成就关闭%s，取消保留输入，再选保存只写一次', async mode => {
+  const { app, exit, destroy, write } = await boot({}, [], 'utf8', '<div>旧稿</div>');
+  const input = editHtml();
+  const close = () => mode === '窗口' ? exit() : input.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'w', ctrlKey: true, bubbles: true, cancelable: true,
+  }));
+  const first = close();
+  await tick();
+  expect(el('confirm-btn-primary').textContent).toBe('保存并关闭');
+  expect(write).not.toHaveBeenCalled();
+  click('confirm-btn-cancel');
+  await first;
+  await tick(2);
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(true);
+  expect(input.value).toBe('<div>未完成</div>');
+  const again = close();
+  await tick();
+  click('confirm-btn-primary');
+  await tick(2);
+  await again;
+  expect(write).toHaveBeenCalledOnce();
+  expect(write.mock.calls[0][1]).toBe('<div>未完成</div>\n');
+  if (mode === '窗口') expect(destroy).toHaveBeenCalledOnce();
+  else expect(el('tabbar').textContent).not.toContain('a.md');
+});
+
+it.each(['单标签', '窗口'])('关闭%s明确放弃 HTML 时清理输入框，不写磁盘', async mode => {
+  const { app, exit, write, destroy } = await boot({}, [], 'utf8', '<div>旧稿</div>');
+  const input = editHtml();
+  const closing = mode === '窗口' ? exit() : document.querySelector<HTMLButtonElement>('.tab-close')!.click();
+  await tick();
+  click('confirm-btn-secondary');
+  await tick(2);
+  await closing;
+  expect(input.value).toBe('');
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+  if (mode === '窗口') expect(destroy).toHaveBeenCalledOnce();
+  else expect(el('tabbar').textContent).not.toContain('a.md');
+});
+
+it('HTML 未提交时拒绝静默重载，主动加载磁盘版本才清除表单', async () => {
+  const { app, external, read, write, draft, snap } = await boot({}, [], 'utf8', '<div>旧稿</div>');
+  const input = editHtml();
+  read.mockResolvedValue({ ...disk, content: '<div>新稿</div>', fingerprint: 'new' });
+  external();
+  await tick(2100);
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(true);
+  expect(draft).toHaveBeenCalledWith(expect.any(String), path, '<div>未完成</div>\n', 'a');
+  expect(app.getMarkdown()).toBe('<div>旧稿</div>');
+  expect(write).not.toHaveBeenCalled();
+  click('ext-btn-primary');
+  await tick();
+  expect(snap).toHaveBeenCalledWith(path, '<div>未完成</div>\n', 'backup');
+  expect(input.value).toBe('');
+  expect(app.getMarkdown()).toBe('<div>新稿</div>');
+  expect(document.querySelector('.tab-dirty')).toBeNull();
+});
+
+it('HTML 提交失败时保留当前编辑器，不切页、不写入、不关闭', async () => {
+  const { app, exit, destroy, write } = await boot({}, [], 'utf8', '<div>旧稿</div>');
+  click('btn-new-tab');
+  document.querySelector<HTMLElement>('.tab-item')!.click();
+  const input = editHtml();
+  vi.spyOn(app.editor, 'commitPendingRawHtmlEdits').mockReturnValue(false);
+  document.querySelectorAll<HTMLElement>('.tab-item')[1].click();
+  click('btn-source');
+  save();
+  await tick();
+  const closing = exit();
+  await tick();
+  click('confirm-btn-primary');
+  await closing;
+  expect(input.isConnected).toBe(true);
+  expect(input.value).toBe('<div>未完成</div>');
+  expect(document.querySelector('.tab-item.active')!.textContent).toContain('a.md');
+  expect(write).not.toHaveBeenCalled();
+  expect(destroy).not.toHaveBeenCalled();
+});
+
+it('原文件有无法识别的字节，打开和手动覆盖都提示，取消不写入', async () => {
+  const { write } = await boot({}, [], 'gbk', '原稿�', { hadErrors: true });
+  expect(el('toast').textContent).toContain('无法完整识别的字节');
+  click('btn-source');
+  edit('修改后');
+  await tick(3000);
+  save();
+  await tick();
+  expect(el('confirm-message').textContent).toMatch(/无法完整识别的字节.*UTF-8.*备份.*另存为新文件/);
+  expect(document.activeElement).toBe(el('confirm-btn-cancel'));
+  click('confirm-btn-cancel');
+  await tick(2);
+  expect(write).not.toHaveBeenCalled();
+  save();
+  await tick();
+  click('confirm-btn-primary');
+  await tick(2);
+  expect(write).toHaveBeenCalledOnce();
+  edit('转换后继续编辑');
+  await tick(2000);
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
+it.each(['另存为', '外部刷新'])('%s时以实际目标的解码结果提示覆盖风险', async mode => {
+  const { read, bridge, external, write } = await boot();
+  const target = mode === '另存为' ? '/notes/b.md' : path;
+  read.mockResolvedValue({ ...disk, path: target, fingerprint: 'new', hadErrors: true, encoding: 'utf-16le' });
+  vi.spyOn(bridge, 'pickSaveFile').mockResolvedValue(target);
+  if (mode === '外部刷新') external();
+  await tick();
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: mode === '另存为' }));
+  await tick();
+  expect(el('confirm-message').textContent).toContain('无法完整识别的字节');
+  expect(write).not.toHaveBeenCalled();
+  click('confirm-btn-cancel');
+});
+
+it.each(['primary', 'secondary', 'cancel'] as const)('处理旧实例的同名草稿选 %s，仅处理最新副本', async draftChoice => {
+  const old = { path, id: 'old-id', content: '旧稿', savedAt: 1, baseFingerprint: 'base' };
+  const { app, draft, clear, write } = await boot({}, [old, { ...old, content: '最新内容', savedAt: 2 }], 'utf8', disk.content, { draftChoice });
+  expect(app.getMarkdown()).toBe(draftChoice === 'primary' ? '最新内容' : disk.content);
+  expect(draft.mock.calls).toEqual(draftChoice === 'primary' ? [['old-id', path, '最新内容', 'base']] : []);
+  expect(clear.mock.calls).toEqual(draftChoice === 'secondary' ? [['old-id']] : []);
+  await tick(3000);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(['无直装包', '验证失败'])('%s时更新弹窗只提供 GitHub 发布页，不显示内部报错', async mode => {
+  const { bridge } = await boot();
+  const updater = await import('../../services/updater');
+  const htmlUrl = 'https://github.com/betterblueblue/blue-editor/releases/tag/v2.0.0';
+  const url = mode === '无直装包' ? null : `${htmlUrl}/setup.exe`;
+  vi.spyOn(updater, 'checkForUpdates').mockResolvedValue({
+    mode: 'manual', hasUpdate: true, currentVersion: '1', latestVersion: '2.0.0', releaseName: '',
+    releaseNotes: 'v2.0.0', publishedAt: '', htmlUrl, downloadUrl: url, assetName: url ? 'setup.exe' : null,
+  });
+  const download = vi.spyOn(bridge, 'downloadAndLaunchInstaller').mockRejectedValue('安装包签名校验失败，已停止安装 minisign .sig pubkey');
+  const open = vi.spyOn(bridge, 'openExternal').mockResolvedValue(undefined);
+  click('btn-version');
+  await tick();
+  if (url) {
+    expect(el('upd-primary').textContent).toBe('下载并安装');
+    click('upd-primary');
+    await tick();
+    expect(el('upd-reason').textContent).toMatch(/安装已中止.*GitHub 发布页.*核对/);
+  } else expect(el('upd-reason').textContent).toContain('手动下载安装');
+  expect(el('upd-primary').textContent).toBe('前往 GitHub 发布页');
+  expect(el('upd-primary').classList.contains('hidden')).toBe(false);
+  expect(el('upd-site').classList.contains('hidden')).toBe(true);
+  expect(el('update-dialog').textContent + el('toast').textContent).not.toMatch(/minisign|\.sig|pubkey|直接更新|下载并安装/);
+  click('upd-primary');
+  expect(open).toHaveBeenCalledWith(htmlUrl);
+  expect(download).toHaveBeenCalledTimes(url ? 1 : 0);
+});
 
 it('撤销回磁盘原稿保留原始 Markdown，分屏源码停笔两秒才保存', async () => {
   const { app, write, draft } = await boot();

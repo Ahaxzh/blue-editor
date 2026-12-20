@@ -5,6 +5,12 @@ use {
     crate::common::now_ms, std::fs, std::path::PathBuf, std::time::Duration, tauri::Emitter,
 };
 
+#[cfg(any(windows, test))]
+fn print_page_url(path: &std::path::Path) -> Result<tauri::Url, String> {
+    tauri::Url::from_file_path(path)
+        .map_err(|_| format!("无法将临时打印页路径转换为本地文件地址：{}", path.display()))
+}
+
 /// 离屏静默导出 PDF：直接调用 Windows WebView2 原生 ICoreWebView2_7::PrintToPdf，
 /// 无需 WPS/Word/Pandoc，自动关闭页眉页脚，支持 A4 与背景色保真，不弹系统打印框。
 #[cfg(windows)]
@@ -43,10 +49,9 @@ async fn render_html_to_pdf(
         let _ = fs::create_dir_all(parent);
     }
 
-    let file_url_str = format!(
-        "file:///{}",
-        tmp_html.to_string_lossy().replace('\\', "/")
-    );
+    let file_url_nav = print_page_url(&tmp_html).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_html);
+    })?;
     let label = format!("pdf-worker-{stamp}");
     let blank_url: tauri::Url = "about:blank"
         .parse()
@@ -71,7 +76,6 @@ async fn render_html_to_pdf(
     let app_cb = app.clone();
     let tmp_marker = tmp_name.clone();
     let out_path_cb = output_path.clone();
-    let file_url_nav = file_url_str.clone();
 
     let setup_res = off.with_webview(move |wv_platform| {
         let controller = wv_platform.controller();
@@ -185,7 +189,7 @@ async fn render_html_to_pdf(
             let _ = tx.send(Err(format!("注册打印加载回调失败: {e}")));
             return;
         }
-        let url_h = HSTRING::from(&file_url_nav);
+        let url_h = HSTRING::from(file_url_nav.as_str());
         if let Err(e) = unsafe { webview.Navigate(&url_h) } {
             let _ = tx.send(Err(format!("加载打印页面失败: {e}")));
         }
@@ -225,4 +229,30 @@ pub async fn export_pdf(
 #[tauri::command]
 pub async fn export_pdf(_html: String, _output_path: String) -> Result<String, String> {
     Err("当前平台暂请使用系统打印另存为 PDF".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::print_page_url;
+    use std::path::Path;
+
+    #[test]
+    fn print_page_url_encodes_special_characters_and_round_trips() {
+        #[cfg(windows)]
+        let path = Path::new(r"C:\Users\中文 #1%20\Temp\blue-editor-pdf-12.html");
+        #[cfg(not(windows))]
+        let path = Path::new("/tmp/中文 #1%20/Temp/blue-editor-pdf-12.html");
+        let url = print_page_url(path).unwrap();
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(url.fragment(), None);
+        assert!(url.path().contains("/%E4%B8%AD%E6%96%87%20%231%2520/"));
+        assert_eq!(url.to_file_path().unwrap(), path);
+    }
+
+    #[test]
+    fn print_page_url_rejects_relative_paths() {
+        let error = print_page_url(Path::new("relative.html")).unwrap_err();
+        assert!(error.contains("临时打印页"));
+        assert!(error.contains("relative.html"));
+    }
 }

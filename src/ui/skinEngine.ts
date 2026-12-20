@@ -188,6 +188,8 @@ const customThemeCssCache = new Map<string, string>();
 const systemDarkMq = window.matchMedia('(prefers-color-scheme: dark)');
 
 let activePreviewToken = 0;
+// 悬停和离开只取消预览，不能中断用户点选的主题。
+let themeSelection = 0;
 let isSkinPreviewing = false;
 let skinPopoverCommittedSnap: AppearanceSnapshot | null = null;
 let skinPopoverOpen = false;
@@ -309,21 +311,21 @@ export function previewBuiltInSkin(skinId: SkinId): void {
   scheduleSyncWindowChrome();
 }
 
-async function readCustomThemeCached(id: string): Promise<string> {
+async function readCustomThemeCached(id: string, token: number): Promise<string> {
   if (customThemeCssCache.has(id)) return customThemeCssCache.get(id)!;
   const css = await bridge.themesRead(id);
-  customThemeCssCache.set(id, css);
+  if (token === activePreviewToken) customThemeCssCache.set(id, css);
   return css;
 }
 
 export async function previewCustomTheme(id: string): Promise<void> {
   const settings = d().getSettings();
   const token = ++activePreviewToken;
+  isSkinPreviewing = true;
   try {
-    const css = await readCustomThemeCached(id);
+    const css = await readCustomThemeCached(id, token);
     if (token !== activePreviewToken) return;
     if (validateCustomCss(css).level === 'error') return;
-    isSkinPreviewing = true;
     document.documentElement.dataset.skin = migrateSkinId(settings.skin);
     setCustomThemeCss(css);
     const theme = customThemes.find((t) => t.id === id);
@@ -338,19 +340,19 @@ export async function restoreAppearanceSnapshot(snap: AppearanceSnapshot): Promi
   const settings = d().getSettings();
   const token = ++activePreviewToken;
   isSkinPreviewing = false;
+  // 预览只改页面。期间若有正式选择，按最新设置恢复，不把旧快照写回设置。
+  if (snap.skin !== settings.skin || snap.customThemeId !== (settings.customThemeId || '')) {
+    snap = captureAppearanceSnapshot();
+  }
   document.documentElement.dataset.skin = snap.skin;
-  settings.skin = snap.skin;
-  settings.customThemeId = snap.customThemeId;
-  currentThemeMode = snap.themeMode;
-  currentLightSkin = snap.lightSkin;
-  currentDarkSkin = snap.darkSkin;
 
   if (snap.customThemeId) {
     try {
-      const css = await readCustomThemeCached(snap.customThemeId);
+      const css = await readCustomThemeCached(snap.customThemeId, token);
       if (token !== activePreviewToken) return;
       setCustomThemeCss(css);
     } catch {
+      if (token !== activePreviewToken) return;
       removeStyleById('blue-custom-theme-style');
     }
   } else {
@@ -507,6 +509,7 @@ export function applySkin(
 
   const clearCustom = opts.clearCustom !== false;
   if (clearCustom) {
+    themeSelection += 1;
     settings.customThemeId = '';
     removeStyleById('blue-custom-theme-style');
     setThemeHint(DEFAULT_THEME_HINT, 'ok');
@@ -527,6 +530,23 @@ export function applySkin(
   syncSkinUi();
   if (settings.customCss?.trim()) setCssStatus(evaluateCustomCssStatus(settings.customCss));
   scheduleSyncWindowChrome();
+}
+
+export function setPreferredSkin(tone: 'light' | 'dark', id: string): void {
+  const next = tone === 'light' ? normalizeLightSkin(id) : normalizeDarkSkin(id);
+  const active = currentThemeMode === 'system' ? getSystemTone() : currentThemeMode;
+  if (tone === active) {
+    applySkin(next, { preserveMode: true });
+    return;
+  }
+  const settings = d().getSettings();
+  if (tone === 'light') {
+    currentLightSkin = settings.lightSkin = next;
+    void bridge.settingsSet({ lightSkin: next });
+  } else {
+    currentDarkSkin = settings.darkSkin = next;
+    void bridge.settingsSet({ darkSkin: next });
+  }
 }
 
 export function setThemeMode(mode: ThemeMode, persist = true): void {
@@ -622,8 +642,10 @@ export function applyCustomCss(css: string, persist = true): void {
 
 export function clearCustomTheme(persist = true): void {
   const settings = d().getSettings();
+  themeSelection += 1;
   activePreviewToken += 1;
   isSkinPreviewing = false;
+  document.documentElement.dataset.skin = migrateSkinId(settings.skin);
   settings.customThemeId = '';
   removeStyleById('blue-custom-theme-style');
   setThemeHint(DEFAULT_THEME_HINT, 'ok');
@@ -636,15 +658,19 @@ export function clearCustomTheme(persist = true): void {
 }
 
 export async function activateCustomTheme(id: string, persist = true): Promise<boolean> {
-  const settings = d().getSettings();
+  const selection = ++themeSelection;
   activePreviewToken += 1;
   isSkinPreviewing = false;
   try {
     const css = await bridge.themesRead(id);
+    if (selection !== themeSelection) return false;
+    const settings = d().getSettings();
+    activePreviewToken += 1;
+    isSkinPreviewing = false;
     customThemeCssCache.set(id, css);
     const check = validateCustomCss(css);
     if (check.level === 'error') {
-      clearCustomTheme(persist);
+      clearCustomTheme(persist || settings.customThemeId === id);
       const msg = `主题「${id}」存在 CSS 语法错误：${check.message}，已跳过注入`;
       setThemeHint(`${msg}。请修正文件后重新选择。`, 'error');
       d().showToast(msg);
@@ -654,15 +680,17 @@ export async function activateCustomTheme(id: string, persist = true): Promise<b
     document.documentElement.dataset.skin = migrateSkinId(settings.skin);
     setCustomThemeCss(css);
     settings.customThemeId = id;
+    if (skinPopoverOpen) skinPopoverCommittedSnap = captureAppearanceSnapshot();
     if (persist) await bridge.settingsSet({ customThemeId: id });
+    if (selection !== themeSelection) return false;
     const sel = document.getElementById('set-theme-select') as HTMLSelectElement | null;
     if (sel) sel.value = id;
-    if (skinPopoverOpen) skinPopoverCommittedSnap = captureAppearanceSnapshot();
     syncSkinUi();
     return true;
   } catch (err) {
+    if (selection !== themeSelection) return false;
     d().showToast(`启用主题失败：${err}`);
-    clearCustomTheme(persist);
+    clearCustomTheme(persist || d().getSettings().customThemeId === id);
     return false;
   }
 }
@@ -670,7 +698,10 @@ export async function activateCustomTheme(id: string, persist = true): Promise<b
 /** 重置全部自定义外观，作为写坏 CSS 的救命入口 */
 export function resetCustomAppearance(): void {
   const settings = d().getSettings();
+  themeSelection += 1;
   activePreviewToken += 1;
+  isSkinPreviewing = false;
+  document.documentElement.dataset.skin = migrateSkinId(settings.skin);
   settings.customThemeId = '';
   settings.customCss = '';
   removeStyleById('blue-custom-theme-style');
@@ -748,14 +779,9 @@ function renderSkinPopoverContents(): void {
         if (!skinPopoverCommittedSnap) skinPopoverCommittedSnap = captureAppearanceSnapshot();
         void previewCustomTheme(theme.id);
       });
-      btn.addEventListener('click', async (e) => {
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const ok = await activateCustomTheme(theme.id);
-        if (ok) {
-          isSkinPreviewing = false;
-          skinPopoverCommittedSnap = captureAppearanceSnapshot();
-          syncSkinUi();
-        }
+        void activateCustomTheme(theme.id);
       });
       customEl.appendChild(btn);
     }
@@ -798,7 +824,6 @@ export function closeSkinPopover(): void {
 }
 
 export function bindSkinControls(): void {
-  const settings = d().getSettings();
   const btn = $('btn-skin-popover');
   const pop = $('skin-popover');
   const grid = $('skin-popover-grid');
@@ -857,7 +882,7 @@ export function bindSkinControls(): void {
   const onSystemThemeChange = (e: MediaQueryListEvent) => {
     if (currentThemeMode !== 'system') return;
     const nextSkin = e.matches ? currentDarkSkin : currentLightSkin;
-    applySkin(nextSkin, { persist: true, clearCustom: !settings.customThemeId, preserveMode: true });
+    applySkin(nextSkin, { persist: true, clearCustom: !d().getSettings().customThemeId, preserveMode: true });
     if (skinPopoverOpen) {
       skinPopoverCommittedSnap = captureAppearanceSnapshot();
       syncSkinUi();
@@ -948,10 +973,7 @@ export async function bootstrapAppearance(): Promise<void> {
   applySkin(initialSkin, { persist: false, clearCustom: false, preserveMode: true });
   applyShowPublishButton(settings.showPublishButton !== false, false);
   applyCustomCss(settings.customCss || '', false);
-  if (settings.customThemeId) {
-    const ok = await activateCustomTheme(settings.customThemeId, false);
-    if (!ok) void bridge.settingsSet({ customThemeId: '' });
-  }
+  if (settings.customThemeId) await activateCustomTheme(settings.customThemeId, false);
   // 主题恢复完成后再兜底同步一次，覆盖外部主题与内联 CSS 的组合结果
   scheduleSyncWindowChrome();
 }

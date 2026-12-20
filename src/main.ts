@@ -12,7 +12,7 @@ import {
   isWindows,
   resolveImageDisplaySrc,
   wasSettingsLoadFailed, type SaveMode, type ReadFileResp,
-  type AppSettings,
+  type AppSettings, type DraftRecord,
 } from './services/bridge';
 import {
   DEFAULT_SIDEBAR_WIDTH, clampSidebarPreference, normalizeSidebarPane, sidebarDragPreference,
@@ -160,6 +160,7 @@ async function flushSessionSave(): Promise<void> {
 type DocTab = SyncTab & {
   editRevision: number;
   savedContent: string;
+  decoding?: Pick<ReadFileResp, 'fingerprint' | 'hadErrors'>;
   savedDoc?: typeof blueEd.editor.state.doc;
   editorLoadedSource?: string;
   editorLoadedDoc?: typeof blueEd.editor.state.doc;
@@ -184,7 +185,7 @@ let immersiveMode = false;
 let focusMode = false;
 let typewriterMode = false;
 // 草稿防抖按标签独立计时，快速切标签不会互相顶掉未落盘的草稿
-const draftTimers = new Map<string, number>();
+const draftTimers = new Map<string, { idle: number; deadline: number }>();
 function showToast(msg: string): void {
   presentToast($('toast'), msg);
 }
@@ -437,7 +438,7 @@ function bindStage() {
 
 // 弹窗模块只拿到 getter / 动作，不反向依赖本文件
 initPublishDialog({
-  getMarkdown: () => getCurrentMarkdown(),
+  getMarkdown: committedMarkdown,
   getActiveTab: () => getActiveTab() ?? { title: '未命名.md', path: null },
   getSelectionText: () => {
     if (sourceMode) return sourceSelectionText();
@@ -454,7 +455,7 @@ initPublishDialog({
 
 initHistoryDialog({
   getActiveTab: () => getActiveTab(),
-  getMarkdown: () => getCurrentMarkdown(),
+  getMarkdown: committedMarkdown,
   onRestored: (content, tabId, docPath) => {
     const tab = getActiveTab();
     if (isClosingWindow || !tab || tab.id !== tabId || tab.path !== docPath) throw new Error('当前文档已切换');
@@ -524,9 +525,10 @@ initExternalSync({
   getActiveTab,
   getActiveTabId: () => activeTabId,
   renderTabBar,
-  getCurrentMarkdown,
+  getCurrentMarkdown: draftMarkdown,
   isSourceMode: () => sourceMode,
   setEditorMarkdown: (md, scrollTop) => {
+    blueEd.cancelPendingRawHtmlEdits();
     resetSplit();
     return loadRichText(md, scrollTop);
   },
@@ -555,6 +557,7 @@ initExternalSync({
 
 initFileTree({
   pauseFileChanges,
+  clearTabDraft,
   onSessionChange,
   getTabs: () => tabs,
   getActiveTab,
@@ -1066,6 +1069,41 @@ function getCurrentMarkdown(): string {
   return splitOpen ? richSnapshot().markdown : blueEd.getMarkdown();
 }
 
+function hasDecodingErrors(tab: DocTab): boolean {
+  return !!tab.decoding?.hadErrors && (tab.decoding.fingerprint ?? null) === tab.diskFingerprint;
+}
+
+function hasPendingHtml(tab: DocTab): boolean {
+  return tab.id === activeTabId && blueEd.hasPendingRawHtmlEdit();
+}
+
+function commitHtml(): boolean {
+  if (blueEd.commitPendingRawHtmlEdits()) return true;
+  showToast('HTML 块已变化，请核对正文后重试');
+  return false;
+}
+
+// 发布、导出和版本对比都需要先把表单内容写回正文。
+function committedMarkdown(): string {
+  if (!commitHtml()) throw new Error('HTML 块已变化，请核对正文后重试');
+  return getCurrentMarkdown();
+}
+
+// 草稿和外部重载前的备份要包含正在输入的 HTML，不能提前关闭表单。
+function draftMarkdown(): string {
+  if (sourceMode || !blueEd.hasPendingRawHtmlEdit()) return getCurrentMarkdown();
+  const { state, view } = blueEd.editor;
+  const copy = state.tr;
+  state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'rawHtmlBlock') return;
+    const block = view.nodeDOM(pos);
+    if (!(block instanceof HTMLElement) || !block.classList.contains('is-editing')) return;
+    const input = block.querySelector<HTMLTextAreaElement>(':scope > .raw-html-editor > textarea.raw-html-source');
+    if (input) copy.setNodeMarkup(pos, undefined, { ...node.attrs, raw: input.value });
+  });
+  return editorJsonToMarkdown(copy.doc.toJSON());
+}
+
 function syncActiveTabContent(): void {
   const active = getActiveTab();
   if (active) active.currentDoc = sourceMode ? undefined : blueEd.editor.state.doc;
@@ -1134,7 +1172,7 @@ function renderTabBar(): void {
 function activateTab(id: string, opts?: { skipSync?: boolean; forExit?: boolean }): void {
   if (activeTabId === id || (isClosingWindow && !opts?.forExit) || composing) return;
   const tab = tabs.find((t) => t.id === id);
-  if (!tab) return;
+  if (!tab || (!opts?.skipSync && getActiveTab() && !commitHtml())) return;
   invalidateHistoryDialog();
   const previous = getActiveTab();
   if (previous) invalidateExternalReload(previous);
@@ -1163,6 +1201,11 @@ function activateTab(id: string, opts?: { skipSync?: boolean; forExit?: boolean 
   refreshExternalBanner();
   resetFindHits();
   if (tab.path) {
+    if (hasDecodingErrors(tab)) {
+      showToast('原文件包含无法完整识别的字节，已暂停自动保存。建议另存为新文件。');
+    } else if (tab.encoding !== 'utf8') {
+      showToast('为保留原文件编码，已暂停自动保存。手动保存时可确认转换。');
+    }
     const dir = dirname(tab.path);
     if (!hasWorkspaceDir()) void setWorkspaceDir(dir);
     else highlightCurrentInTree();
@@ -1177,6 +1220,7 @@ function appendTab(opts: {
   dirty?: boolean;
   fingerprint?: string;
   encoding?: string;
+  hadErrors?: boolean;
   eol?: 'LF' | 'CRLF';
 }): DocTab {
   if (opts.path) {
@@ -1192,6 +1236,7 @@ function appendTab(opts: {
     savedContent: opts.content ?? '',
     diskFingerprint: opts.fingerprint ?? null,
     encoding: opts.encoding ?? 'utf8',
+    decoding: { fingerprint: opts.fingerprint, hadErrors: opts.hadErrors },
     externalEventSeq: 0,
     pendingFinalSnapshot: null,
     editRevision: 0,
@@ -1209,14 +1254,26 @@ function createTab(opts: Parameters<typeof appendTab>[0]): DocTab {
   return tab;
 }
 
+function watchClose(tab: DocTab) {
+  let revision = tab.editRevision;
+  const wasMissing = Boolean(tab.missingOnDisk);
+  const externalSeq = tab.externalEventSeq;
+  return {
+    changed: () => revision !== tab.editRevision || (!wasMissing && !!tab.missingOnDisk) || externalSeq !== tab.externalEventSeq,
+    commit: () => {
+      if (getActiveTab() === tab && !commitHtml()) return false;
+      // 提交表单也会触发编辑回调，只接受这次同步修改。
+      revision = tab.editRevision;
+      return true;
+    },
+  };
+}
+
 async function closeTab(id: string): Promise<void> {
   const tab = tabs.find(t => t.id === id);
   if (!tab || closingTab || isClosingWindow || composing || fileChanges) return;
-  const revision = tab.editRevision;
-  const wasMissing = Boolean(tab.missingOnDisk);
-  const externalSeq = tab.externalEventSeq;
-  const changed = () => revision !== tab.editRevision || (!wasMissing && tab.missingOnDisk) ||
-    externalSeq !== tab.externalEventSeq;
+  const guard = watchClose(tab);
+  const { changed } = guard;
   closingTab = tab;
   stopAuto(tab);
   try {
@@ -1226,13 +1283,14 @@ async function closeTab(id: string): Promise<void> {
     if (!tabs.includes(tab) || changed()) return;
     await saveBeforeClose(tab);
     if (changed()) return;
-    const choice = await confirmClose(tab, changed);
+    const choice = await confirmClose(tab, guard);
     if (choice === 'cancel') return;
     // 只允许丢弃用户明确放弃的那一版，等待保存和留档时的新输入必须保留。
-    if (changed() || (choice !== 'discard' && (tab.dirty || tab.missingOnDisk)) ||
+    if (changed() || (choice !== 'discard' && (tab.dirty || tab.missingOnDisk || hasPendingHtml(tab))) ||
         (getActiveTab() === tab && (composing || blueEd.editor.view.composing))) {
       return showToast('文档刚刚发生变化，已取消关闭');
     }
+    if (choice === 'discard' && tab === getActiveTab()) blueEd.cancelPendingRawHtmlEdits();
     removeTab(tab);
   } catch {
     showToast('没能完成保存，已取消关闭');
@@ -1243,15 +1301,15 @@ async function closeTab(id: string): Promise<void> {
 }
 
 async function saveBeforeClose(tab: DocTab) {
-  if (canAutoSave(tab)) await enqueueSave(tab, 'auto-close');
+  if (!hasPendingHtml(tab) && canAutoSave(tab)) await enqueueSave(tab, 'auto-close');
 }
 
-async function confirmClose(tab: DocTab, invalidated?: () => boolean): Promise<'saved' | 'discard' | 'cancel'> {
-  const revision = tab.editRevision;
-  const changed = invalidated ?? (() => revision !== tab.editRevision);
+async function confirmClose(tab: DocTab, guard = watchClose(tab)): Promise<'saved' | 'discard' | 'cancel'> {
+  const { changed } = guard;
   let discard = false;
-  if (tab.dirty || tab.missingOnDisk) {
-    const removedOnly = !tab.dirty && Boolean(tab.missingOnDisk);
+  const edited = tab.dirty || hasPendingHtml(tab);
+  if (edited || tab.missingOnDisk) {
+    const removedOnly = !edited && Boolean(tab.missingOnDisk);
     const choice = await showConfirmDialog({
       title: removedOnly ? '重新保存已移除的文件？' : '保存未完成的修改？',
       message: removedOnly
@@ -1264,8 +1322,10 @@ async function confirmClose(tab: DocTab, invalidated?: () => boolean): Promise<'
     if (choice === 'cancel' || changed()) return 'cancel';
     discard = choice === 'secondary';
     if (!discard) {
-      activateTab(tab.id, { forExit: true });
-      if (!await enqueueSave(tab, 'manual') || changed() || tab.dirty || tab.missingOnDisk) return 'cancel';
+      if (!guard.commit()) return 'cancel';
+      // 保存后台标签时，保留当前标签尚待确认的表单。
+      if (!blueEd.hasPendingRawHtmlEdit()) activateTab(tab.id, { forExit: true });
+      if (!await enqueueSave(tab, 'manual') || changed() || tab.dirty || tab.missingOnDisk || hasPendingHtml(tab)) return 'cancel';
     }
   }
   while (tab.pendingFinalSnapshot) {
@@ -1314,21 +1374,12 @@ async function openFileByPath(filePath: string, canOpen?: () => boolean): Promis
     const existing = tabs.find(tab => isSamePath(tab.path, filePath));
     if (existing) {
       activateTab(existing.id);
-      return existing;
+      return getActiveTab() === existing ? existing : null;
     }
     const res = await bridge.readTextFile(filePath);
     if (isClosingWindow || composing || (canOpen && !canOpen())) return null;
-    const tab = createTab({
-      title: res.name,
-      path: res.path,
-      content: res.content,
-      dirty: false,
-      eol: res.eol, encoding: res.encoding, fingerprint: res.fingerprint,
-    });
-    if (res.encoding !== 'utf8') {
-      showToast('为保留原文件编码，已暂停自动保存。手动保存时可确认转换。');
-    }
-    return tab;
+    const tab = createTab({ ...res, title: res.name });
+    return getActiveTab() === tab ? tab : null;
   } catch (err) {
     if (!canOpen) showToast(`打开失败: ${err}`);
     return null;
@@ -1343,6 +1394,7 @@ function stopAuto(tab: DocTab) {
 function canAutoSave(tab: DocTab) {
   return tab.dirty && !!tab.path && !tab.fileBusy && !tab.autoFailed && !tab.recoveredFromDraft
     && !tab.externalBlocked && !tab.externalChange && !tab.missingOnDisk && tab.encoding === 'utf8'
+    && !hasDecodingErrors(tab)
     && (!isTauri() || !!tab.diskFingerprint) && !wasSettingsLoadFailed() && settings.autoSave !== false
     && !(tab === getActiveTab() && (composing || blueEd.editor.view.composing))
     && !tabs.some(other => other !== tab && isSamePath(tab.path, other.path));
@@ -1385,7 +1437,7 @@ function reconcileEdit(tab: DocTab, fromSource: boolean) {
   if (!sourceMode && original?.doc === doc) tab.content = original.markdown;
   const equal = fromSource || original?.doc === doc || !tab.savedDoc
     ? getCurrentMarkdown() === tab.savedContent : tab.savedDoc.eq(doc);
-  tab.dirty = !!tab.recoveredFromDraft || !equal;
+  tab.dirty = !!tab.recoveredFromDraft || hasPendingHtml(tab) || !equal;
   if (!tab.dirty) {
     tab.content = tab.savedContent;
     if (!sourceMode) original = { doc, markdown: tab.savedContent };
@@ -1463,11 +1515,14 @@ async function prepareExit(install?: () => Promise<void>): Promise<void> {
       if (choice === 'cancel') return;
       if (choice === 'discard') discarded.push(tab);
     }
-    if (tabs.some(tab => (tab.dirty || tab.missingOnDisk) && !discarded.includes(tab))) {
+    if (tabs.some(tab => (tab.dirty || tab.missingOnDisk || hasPendingHtml(tab)) && !discarded.includes(tab))) {
       return showToast('有文档刚刚发生变化，请检查后重试');
     }
     cleared = true;
-    for (const tab of discarded) clearTabDraft(tab);
+    for (const tab of discarded) {
+      if (tab === getActiveTab()) blueEd.cancelPendingRawHtmlEdits();
+      clearTabDraft(tab);
+    }
     await Promise.all(draftWrites);
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
@@ -1552,6 +1607,7 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
   let expected = tab.diskFingerprint;
   let allowCreate = false;
   let encoding = tab.encoding;
+  let hadErrors = tab.decoding?.hadErrors;
   let eol = tab.eol;
   if (mode === 'manual' && isSamePath(targetPath, oldPath) &&
       (tab.recoveredFromDraft || tab.externalBlocked || tab.externalChange || tab.missingOnDisk || !expected)) {
@@ -1576,19 +1632,26 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     }
     expected = disk?.fingerprint ?? null;
     allowCreate = !disk;
-    encoding = disk?.encoding ?? encoding;
+    encoding = disk?.encoding ?? 'utf8';
+    hadErrors = disk?.hadErrors;
     eol = disk?.eol ?? eol;
+  } else if (mode === 'manual' && isSamePath(targetPath, oldPath) && tab.decoding?.fingerprint !== expected) {
+    // 外部刷新可能只改变编码。旧的解码结果不能用于新版本。
+    hadErrors = encoding !== 'utf8' && (await readSaveTarget(targetPath))?.hadErrors;
   }
   if (!isSamePath(targetPath, oldPath)) {
     const target = await readSaveTarget(targetPath);
     expected = target?.fingerprint ?? null;
     allowCreate = !target;
     encoding = target?.encoding ?? 'utf8';
+    hadErrors = target?.hadErrors;
   }
-  if (mode === 'manual' && encoding !== 'utf8') {
+  if (mode === 'manual' && (encoding !== 'utf8' || hadErrors)) {
     const choice = await showConfirmDialog({ title: '转换文件编码？',
-      message: `保存会将「${basename(targetPath)}」从 ${encoding === 'utf8-bom' ? '带签名的 UTF-8' : encoding?.toUpperCase()} 转为普通 UTF-8。`,
-      primaryText: '转换并保存', cancelText: '取消' });
+      message: hadErrors
+        ? `「${basename(targetPath)}」原文件包含无法完整识别的字节，直接覆盖会按当前显示内容保存为 UTF-8（系统会先备份一份原始文件），更建议另存为新文件。`
+        : `保存会将「${basename(targetPath)}」从 ${encoding === 'utf8-bom' ? '带签名的 UTF-8' : encoding?.toUpperCase()} 转为普通 UTF-8。`,
+      primaryText: '转换并保存', cancelText: '取消', danger: hadErrors });
     if (choice !== 'primary') return false;
   }
   if (!allowCreate && isTauri() && !expected) throw new Error('无法核对磁盘版本，请另存为新文件');
@@ -1598,7 +1661,10 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     showToast('目标文件已在另一标签打开，请先关闭它或换个文件名');
     return false;
   }
-  if (getActiveTab() === tab) syncActiveTabContent();
+  if (getActiveTab() === tab) {
+    if (!commitHtml()) return false;
+    syncActiveTabContent();
+  }
   const { editRevision, content, currentDoc } = tab;
   const sameFile = isSamePath(targetPath, oldPath);
   const oldSnapshot = sameFile ? null : tab.pendingFinalSnapshot;
@@ -1623,6 +1689,7 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     ? { path: targetPath, content, fingerprint: result.fingerprint } : null;
   tab.eol = eol;
   tab.encoding = 'utf8';
+  tab.decoding = undefined;
   tab.recoveredFromDraft = false;
   tab.autoFailed = false;
   if (oldPath !== targetPath) {
@@ -1641,7 +1708,7 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     if (tab.editRevision !== editRevision) syncActiveTabContent();
     if (!sourceMode && tab.content === content) tab.savedDoc = blueEd.editor.state.doc;
   }
-  tab.dirty = tab.editRevision !== editRevision && tab.content !== content;
+  tab.dirty = hasPendingHtml(tab) || (tab.editRevision !== editRevision && tab.content !== content);
   if (tab.dirty) scheduleDraftSave(tab);
   else clearTabDraft(tab);
   scheduleAuto(tab);
@@ -1659,7 +1726,7 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
   else if (result?.snapshotStatus === 'failed') showToast(`「${tab.title}」正文已保存，时光机留档失败，关闭时会重试`);
   else showToast(tab.dirty ? `已保存「${tab.title}」的上一版，新改动尚未保存` : `已保存 ${tab.title}`);
   if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
-  else void refreshFileTree();
+  else void refreshFileTree(targetPath);
   if (trigger === 'save-as' || oldPath !== targetPath) onSessionChange();
   return !tab.dirty;
 }
@@ -1674,25 +1741,38 @@ function queueDraft(tab: DocTab, write: (id: string) => Promise<void>): void {
   void pending.finally(() => draftWrites.delete(pending));
 }
 
+function stopDraftTimers(tab: DocTab): void {
+  const timers = draftTimers.get(tab.id);
+  if (!timers) return;
+  window.clearTimeout(timers.idle);
+  window.clearTimeout(timers.deadline);
+  draftTimers.delete(tab.id);
+}
+
 function clearTabDraft(tab: DocTab): void {
+  stopDraftTimers(tab);
   // 单标签关闭时，正文写完后还可能等待补存快照，等确定移除标签再清草稿。
   if (closingTab === tab && tabs.includes(tab)) return;
-  window.clearTimeout(draftTimers.get(tab.id));
-  draftTimers.delete(tab.id);
   queueDraft(tab, bridge.draftClear);
 }
 
 function saveDraftNow(tab: DocTab): void {
-  draftTimers.delete(tab.id);
+  stopDraftTimers(tab);
   if (!tabs.includes(tab) || !tab.dirty) return;
-  const content = tab.id === activeTabId ? getCurrentMarkdown() : tab.content;
+  const content = tab.id === activeTabId ? draftMarkdown() : tab.content;
   const { path, diskFingerprint } = tab;
   queueDraft(tab, id => bridge.draftSave(id, path, content, diskFingerprint));
 }
 
 function scheduleDraftSave(tab: DocTab): void {
-  window.clearTimeout(draftTimers.get(tab.id));
-  draftTimers.set(tab.id, window.setTimeout(() => saveDraftNow(tab), 1500));
+  const timers = draftTimers.get(tab.id);
+  window.clearTimeout(timers?.idle);
+  // 连续输入只推迟停笔保存，首次改动起最多等十秒。
+  const save = () => saveDraftNow(tab);
+  draftTimers.set(tab.id, {
+    idle: window.setTimeout(save, 1500),
+    deadline: timers?.deadline ?? window.setTimeout(save, 10_000),
+  });
 }
 
 async function handleOpenLink(href: string): Promise<void> {
@@ -1710,7 +1790,7 @@ async function handleOpenLink(href: string): Promise<void> {
 
 // ---------- 源码模式与左右分屏 ----------
 function toggleSourceMode(): void {
-  if (isClosingWindow || composing) return;
+  if (isClosingWindow || composing || !commitHtml()) return;
   blueEd.invalidateImages();
   lastSource = null;
   const tab = getActiveTab();
@@ -1745,6 +1825,7 @@ function toggleSourceMode(): void {
 }
 
 function toggleSplitPane(force?: boolean): void {
+  if (composing || !commitHtml()) return;
   resetSplit();
   lastSource = null;
   splitOpen = force !== undefined ? force : !splitOpen;
@@ -2030,6 +2111,9 @@ function bindEvents(): void {
     resetSplit();
     if (settings.splitSyncScroll || sourceMode) syncSplitPane();
   });
+  splitSource.addEventListener('focus', () => {
+    if (splitOpen && !sourceMode && !commitHtml()) splitSource.blur();
+  });
   $<HTMLTextAreaElement>('split-source').addEventListener('input', (e) => {
     if (!splitOpen || sourceMode) return;
     const val = (e.target as HTMLTextAreaElement).value;
@@ -2090,11 +2174,23 @@ function bindEvents(): void {
     if (isClosingWindow) return;
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
-    if (tabs.some((t) => t.dirty || t.missingOnDisk)) {
+    if (tabs.some((t) => t.dirty || t.missingOnDisk || hasPendingHtml(t))) {
       e.preventDefault();
       e.returnValue = '';
     }
   });
+
+  // HTML 输入框会拦截冒泡，只在捕获阶段接管文档快捷键。
+  richScroll.addEventListener('keydown', e => {
+    if (!(e.target instanceof HTMLTextAreaElement) || !e.target.matches('.raw-html-source') ||
+        !(e.ctrlKey || e.metaKey) || e.altKey || composing || e.isComposing || e.keyCode === 229 || isClosingWindow) return;
+    const key = e.key.toLowerCase();
+    if (key !== 's' && (e.shiftKey || !['w', '/'].includes(key))) return;
+    e.preventDefault();
+    if (key === 's') void saveActiveTab(e.shiftKey);
+    else if (key === 'w') void closeTab(activeTabId);
+    else toggleSourceMode();
+  }, true);
 
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
@@ -2245,9 +2341,13 @@ async function restoreStartup(startupFiles: string[]): Promise<void> {
 }
 
 async function recoverDrafts(): Promise<void> {
-  // 多窗口共用草稿目录，仅由持有会话锁的窗口询问，避免误删其他窗口的草稿。
+  // 仅由会话主窗口询问，后端会跳过仍在运行的实例。
   if (!isSessionOwner) return;
-  const drafts = (await bridge.draftList()).filter(draft => {
+  const latest = new Map<string, DraftRecord>();
+  for (const draft of await bridge.draftList()) {
+    if ((latest.get(draft.id)?.savedAt ?? -1) < draft.savedAt) latest.set(draft.id, draft);
+  }
+  const drafts = [...latest.values()].filter(draft => {
     if (!draft.content.trim() || tabs.some(t => (t.draftId ?? t.id) === draft.id)) return false;
     const open = tabs.find(t => isSamePath(t.path, draft.path));
     return !open || open.dirty || open.content !== draft.content;
@@ -2263,7 +2363,8 @@ async function recoverDrafts(): Promise<void> {
     await Promise.all(drafts.map(draft => bridge.draftClear(draft.id)));
     return;
   }
-  if (choice !== 'primary') return;
+  if (choice !== 'primary' || !commitHtml()) return;
+  const writes: Promise<void>[] = [];
   for (const draft of drafts) {
     const existing = tabs.find(t => isSamePath(t.path, draft.path));
     // 同一文件有多份草稿或已开始编辑时，把额外的版本单独打开。
@@ -2279,7 +2380,11 @@ async function recoverDrafts(): Promise<void> {
     tab.dirty = true;
     if (tab === getActiveTab()) activeTabId = '';
     activateTab(tab.id);
+    // 沿用原 ID，后端会在本实例写入成功后再清理旧副本。
+    saveDraftNow(tab);
+    if (tab.draftQueue) writes.push(tab.draftQueue);
   }
+  await Promise.all(writes);
 }
 
 async function bootstrap(): Promise<void> {

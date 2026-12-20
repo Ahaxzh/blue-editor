@@ -19,7 +19,7 @@ export type PublishTab = 'wechat' | 'card' | 'export';
 
 export interface PublishDialogDeps {
   getMarkdown: () => string;
-  getActiveTab: () => { title: string; path: string | null };
+  getActiveTab: () => { id?: string; title: string; path: string | null };
   getSelectionText: () => string;
   getEditorText: () => string;
   getEditorJson: () => Parameters<typeof exportDocxBytes>[0];
@@ -80,11 +80,27 @@ export function switchPublishTab(name: PublishTab): void {
   $('pub-pane-export').classList.toggle('hidden', name !== 'export');
 }
 
+function captureDocument(includeDom = false) {
+  const { id, title, path } = d().getActiveTab();
+  const markdown = d().getMarkdown();
+  // 富文本打印需要保留公式和代码高亮，不能在选择保存位置后再读编辑器。
+  const editorDom = includeDom && !d().isSourceMode() ? d().getEditorDom()?.cloneNode(true) as HTMLElement : null;
+  return { tabId: id, title, filePath: path, markdown, editorDom };
+}
+
+type PublishDocument = ReturnType<typeof captureDocument>;
+let preview: (PublishDocument & { article: ReturnType<typeof platformArticle> }) | null = null;
+
+function exportDocument(includeDom = false): PublishDocument {
+  // 命令面板也能直接导出，关闭发布窗口后不能继续用上一次预览。
+  return $<HTMLDialogElement>('publish-dialog').open && preview ? preview : captureDocument(includeDom);
+}
+
 // 发布预览和富文本复制使用同一份内联样式，避免平台过滤伪元素后丢失引号。
-function platformArticle() {
+function platformArticle(markdown: string) {
   const platform = $<HTMLSelectElement>('pub-platform').value as PublishPlatform;
   const themeKey = $<HTMLSelectElement>('pub-theme').value as PublishThemeKey;
-  const result = buildPlatformHtml(d().getMarkdown(), platform, themeKey);
+  const result = buildPlatformHtml(markdown, platform, themeKey);
   const tpl = document.createElement('template');
   tpl.innerHTML = result.html;
   tpl.content.querySelectorAll<HTMLElement>('h2, blockquote').forEach((el) => {
@@ -100,9 +116,10 @@ function platformArticle() {
   return { ...result, html: tpl.innerHTML };
 }
 
-function refreshPublishPreview(): void {
-  const { html } = platformArticle();
-  $('pub-preview').innerHTML = html;
+function refreshPublishPreview(doc: PublishDocument): void {
+  const article = platformArticle(doc.markdown);
+  $('pub-preview').innerHTML = article.html;
+  preview = { ...doc, article };
 }
 
 function refreshCardCanvas(): void {
@@ -126,14 +143,15 @@ function refreshCardCanvas(): void {
 export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: string): void {
   const dlg = $<HTMLDialogElement>('publish-dialog');
   switchPublishTab(initialTab);
-  refreshPublishPreview();
+  const doc = captureDocument(true);
+  refreshPublishPreview(doc);
 
   const cardTextEl = $<HTMLTextAreaElement>('card-text');
   const cardAuthorEl = $<HTMLInputElement>('card-author');
   const selected = seedText || d().getSelectionText();
   const fallback = d().getEditorText().split('\n').find((l) => l.trim().length > 8) || '';
   cardTextEl.value = (selected || fallback).trim();
-  cardAuthorEl.value = `《${d().getActiveTab().title.replace(/\.[^.]+$/, '')}》`;
+  cardAuthorEl.value = `《${doc.title.replace(/\.[^.]+$/, '')}》`;
   renderCardSkinPicker(migrateSkinId(document.documentElement.dataset.skin || d().getFallbackSkin()));
   refreshCardCanvas();
 
@@ -141,12 +159,12 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
 }
 
 export async function handleExportDocx(): Promise<void> {
-  const tab = d().getActiveTab();
+  const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.docx';
   const picked = await bridge.pickSaveFile(defName, 'Word 文档', ['docx']);
   if (!picked && isTauri()) return;
   try {
-    const bytes = await exportDocxBytes(d().getMarkdown(), tab.path);
+    const bytes = await exportDocxBytes(tab.markdown, tab.filePath);
     await bridge.writeBinaryFile(picked || defName, bytes);
     d().showToast('Word (.docx) 导出完成，无需 Pandoc！');
   } catch (err) {
@@ -169,52 +187,90 @@ export function hideExportProgress(): void {
   if (dlg.open) dlg.close();
 }
 
+let cleanupPrint: (() => void) | null = null;
+
+// 系统打印读取整个页面。打印期间只显示快照，编辑器仍可正常切换标签。
+async function printSnapshot(tab: PublishDocument): Promise<void> {
+  const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom);
+  const page = new DOMParser().parseFromString(html, 'text/html');
+  const sheet = document.createElement('section');
+  sheet.id = 'publish-print';
+  const style = document.createElement('style');
+  style.media = 'print';
+  style.textContent = page.head.querySelector('style')?.textContent ?? '';
+  sheet.append(style, ...page.body.childNodes);
+  cleanupPrint?.();
+  document.body.append(sheet);
+  document.body.classList.add('printing-article');
+  const cleanup = () => {
+    window.clearTimeout(timeout);
+    window.removeEventListener('afterprint', cleanup);
+    sheet.remove();
+    document.body.classList.remove('printing-article');
+    cleanupPrint = null;
+  };
+  cleanupPrint = cleanup;
+  // 部分系统打印窗口取消后不会发出结束事件。
+  const timeout = window.setTimeout(cleanup, 120_000);
+  window.addEventListener('afterprint', cleanup, { once: true });
+  try {
+    await Promise.all([...sheet.querySelectorAll('img')].map(img => img.decode?.().catch(() => {})));
+    if (sheet.isConnected) window.print();
+  } catch (err) {
+    if (cleanupPrint === cleanup) cleanup();
+    throw err;
+  }
+}
+
 export async function handleExportPdf(): Promise<void> {
+  const tab = exportDocument(true);
   const pubDlg = $<HTMLDialogElement>('publish-dialog');
   if (pubDlg.open) pubDlg.close();
 
   // macOS 无 Windows 专属的离屏 WebView2 打印能力，改走系统打印面板另存 PDF
-  if (isMac()) {
-    d().showToast('请在打印窗口左下角选择「PDF → 存储为 PDF」（建议取消页眉页脚）');
-    window.setTimeout(() => window.print(), 80);
+  if (isMac() || !isTauri()) {
+    if (isMac()) d().showToast('请在打印窗口左下角选择「PDF → 存储为 PDF」（建议取消页眉页脚）');
+    try {
+      await printSnapshot(tab);
+    } catch (err) {
+      d().showToast(`PDF 导出失败: ${err}`);
+    }
     return;
   }
 
-  const tab = d().getActiveTab();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.pdf';
   // 先选保存路径，再开进度框：取消时不闪进度条，保存框也不遮挡进度框
   const picked = await bridge.pickSaveFile(defName, 'PDF 文档', ['pdf']);
   if (!picked && isTauri()) return;
 
   showExportProgress('正在导出 PDF', 12, '正在整理正文、代码高亮与公式…');
-  const unlisten = await bridge.onExportProgress((p) => {
-    showExportProgress('正在导出 PDF', p.percent, p.text);
-  });
+  let unlisten: (() => void) | null = null;
   try {
+    unlisten = await bridge.onExportProgress((p) => {
+      showExportProgress('正在导出 PDF', p.percent, p.text);
+    });
     await new Promise((r) => setTimeout(r, 40));
-    const editorDom = d().isSourceMode() ? null : d().getEditorDom();
-    const html = await buildPrintHtml(tab.title, d().getMarkdown(), tab.path, editorDom);
+    const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom);
     await bridge.exportPdf(html, picked || defName);
     showExportProgress('正在导出 PDF', 100, 'PDF 导出完成');
     await new Promise((r) => setTimeout(r, 260));
-    hideExportProgress();
     const name = (picked || defName).replace(/\\/g, '/').split('/').pop() || defName;
     d().showToast(`无页眉页脚 PDF 已保存：${name}`);
   } catch (err) {
-    hideExportProgress();
     d().showToast(`PDF 导出失败: ${err}`);
   } finally {
-    unlisten();
+    hideExportProgress();
+    unlisten?.();
   }
 }
 
 export async function handleExportHtml(): Promise<void> {
-  const tab = d().getActiveTab();
+  const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.html';
   const picked = await bridge.pickSaveFile(defName, 'HTML 网页', ['html']);
   if (!picked && isTauri()) return;
   try {
-    const html = await buildStandaloneHtml(tab.title, d().getMarkdown(), tab.path);
+    const html = await buildStandaloneHtml(tab.title, tab.markdown, tab.filePath);
     await bridge.writeBinaryFile(picked || defName, new TextEncoder().encode(html));
     d().showToast('单文件 HTML 导出完成');
   } catch (err) {
@@ -236,10 +292,31 @@ export function bindPublishDialogEvents(): void {
       $('pub-preview').classList.toggle('is-mobile', mode === 'mobile');
     });
   });
-  $<HTMLSelectElement>('pub-platform').addEventListener('change', refreshPublishPreview);
-  $<HTMLSelectElement>('pub-theme').addEventListener('change', refreshPublishPreview);
+  const dialog = $<HTMLDialogElement>('publish-dialog');
+  dialog.addEventListener('close', () => {
+    if (!dialog.open) preview = null;
+  });
+  const sameTab = () => {
+    if (!preview) return false;
+    const active = d().getActiveTab();
+    return preview.tabId != null ? preview.tabId === active.id
+      : active.id == null && preview.filePath === active.path && preview.title === active.title;
+  };
+  // main.ts 在排版后触发平台 change。切换标签后不能让排版按钮改到另一篇。
+  $('btn-cn-fix')?.addEventListener('click', (event) => {
+    if (sameTab()) return;
+    event.stopImmediatePropagation();
+    d().showToast('当前文档已切换，请重新打开发布窗口后再整理排版');
+  }, true);
+  $('pub-platform').addEventListener('change', () => {
+    if (preview) refreshPublishPreview(sameTab() ? captureDocument(true) : preview);
+  });
+  $('pub-theme').addEventListener('change', () => {
+    if (preview) refreshPublishPreview(preview);
+  });
   $('btn-pub-copy').addEventListener('click', async () => {
-    const res = platformArticle();
+    if (!preview) return;
+    const res = preview.article;
     const ok = await copyRichHtml(res.html, res.plain);
     if (!ok) {
       d().showToast('复制失败，请重试');
@@ -266,10 +343,11 @@ export function bindPublishDialogEvents(): void {
     }
   });
   $('btn-card-save').addEventListener('click', async () => {
+    if (!preview) return;
+    const defName = `${preview.title.replace(/\.[^.]+$/, '')}-金句卡片.png`;
     const canvas = $<HTMLCanvasElement>('card-canvas');
     const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
     if (!blob) return;
-    const defName = `${d().getActiveTab().title.replace(/\.[^.]+$/, '')}-金句卡片.png`;
     const picked = await bridge.pickSaveFile(defName, 'PNG 图片', ['png']);
     if (!picked && isTauri()) return;
     await bridge.writeBinaryFile(picked || defName, new Uint8Array(await blob.arrayBuffer()));

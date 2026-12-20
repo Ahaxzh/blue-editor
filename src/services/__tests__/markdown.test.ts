@@ -113,6 +113,41 @@ describe('markdownToEditorHtml', () => {
     expect(root.querySelector('[data-type="math-block"]')).toBeNull();
   });
 
+  it.each([
+    ['价格 $5，执行 `$HOME`', 'code', '$HOME'],
+    ['价格 $5，执行 ``a`$HOME``', 'code', 'a`$HOME'],
+    ['价格 $5 和 [链接](docs/$x$.md)', 'a', '链接'],
+    ['价格 $5 和 [链接](a.md "$标题$")', 'a', '链接'],
+    ['价格 $5 和 <https://example.org/$x$.md>', 'a', 'https://example.org/$x$.md'],
+    ['价格 $5 和 ![图片](images/$x$.png)', 'img', ''],
+    ['价格 $5，执行 `echo`，再看 $a+b$', 'code', 'echo'],
+  ])('价格不能越过代码、链接或图片与其他美元符号配对 %s', (source, tag, text) => {
+    const root = parseFragment(markdownToEditorHtml(source));
+    expect(root.textContent).toContain('价格 $5');
+    expect(root.querySelector(tag)?.textContent).toBe(text);
+    if (tag === 'img') expect(root.querySelector('img')?.getAttribute('src')).toBe('images/$x$.png');
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex')))
+      .toEqual(source.includes('$a+b$') ? ['a+b'] : []);
+  });
+
+  it('链接内的价格不与地址配对，普通方括号不影响公式', () => {
+    const root = parseFragment(markdownToEditorHtml('[$5](docs/$x$.md) 和 $a[0]+b$'));
+    expect(root.querySelector('a')?.textContent).toBe('$5');
+    expect(root.querySelector('a')?.getAttribute('href')).toBe('docs/$x$.md');
+    expect(root.querySelector('[data-latex]')?.getAttribute('data-latex')).toBe('a[0]+b');
+  });
+
+  it('HTML 块里的多行美元符号、图片地址和说明都按原文保留', () => {
+    const raw = '<div>\n$$\n价格 $x$\n$$\n</div>';
+    const markdown = `${raw}\n\n![价格 $a_b$](img/$x$.png)\n\n[链接](docs/$x$.md)\n\n$z_1 < z_2$`;
+    const root = parseFragment(markdownToEditorHtml(markdown));
+    expect(decodeRawHtmlB64(root.querySelector('[data-raw-b64]')!.getAttribute('data-raw-b64')!).trimEnd()).toBe(raw);
+    expect(root.querySelector('img')?.alt).toBe('价格 $a_b$');
+    expect(root.querySelector('img')?.getAttribute('src')).toBe('img/$x$.png');
+    expect(root.querySelector('a')?.getAttribute('href')).toBe('docs/$x$.md');
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex'))).toEqual(['z_1 < z_2']);
+  });
+
   it('行内原始 HTML 被转义，空串保持为空', () => {
     expect(markdownToEditorHtml('')).toBe('');
 
@@ -200,6 +235,51 @@ describe('editorJsonToMarkdown', () => {
     expect(root.querySelector('strong')?.textContent).toBe('加粗');
     expect(root.querySelector('a')?.getAttribute('href')).toBe('https://example.com/guide');
     expect(root.querySelector('table')?.textContent).toContain('名称');
+  });
+
+  it('换行后的行首和相邻的格式符号单独判断，普通变量和乘法保持原样', () => {
+    const saved = editorJsonToMarkdown({ content: [{ type: 'paragraph', content: [
+      { type: 'text', text: '*' },
+      { type: 'text', text: '粗体', marks: [{ type: 'bold' }] },
+      { type: 'text', text: '，foo_bar_baz 和 2 * 3' },
+      { type: 'hardBreak' },
+      { type: 'text', text: '# 正文，_foo_bar_，C:\\work\\doc' },
+    ] }] });
+    expect(saved).toBe('\\***粗体**，foo_bar_baz 和 2 * 3  \n\\# 正文，\\_foo_bar\\_，C:\\work\\doc\n');
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect(root.querySelector('strong')?.textContent).toBe('粗体');
+    expect(root.querySelector('h1,em')).toBeNull();
+  });
+
+  it('旧节点的数字和布尔属性仍能按原值写出', () => {
+    const saved = editorJsonToMarkdown({ content: [
+      { type: 'image', attrs: { alt: 0, src: false, title: true } },
+      { type: 'image', attrs: { alt: false, src: 123, title: 0 } },
+      { type: 'paragraph', content: [
+        { type: 'text', text: '链接', marks: [{ type: 'link', attrs: { href: 0, title: false } }] },
+      ] },
+    ] });
+    expect(saved).toBe('![0](false "true")\n\n![false](123 "0")\n\n[链接](0 "false")\n');
+  });
+
+  it('带空格和括号的原始链接及图片地址都能重新解析', () => {
+    const saved = editorJsonToMarkdown({ content: [
+      { type: 'paragraph', content: [{ type: 'text', text: '文档', marks: [{ type: 'link', attrs: { href: 'docs/a b(.md' } }] }] },
+      { type: 'image', attrs: { alt: '图', src: 'img/a b).png' } },
+    ] });
+    expect(saved).toBe('[文档](<docs/a b(.md>)\n\n![图](<img/a b).png>)\n');
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect(root.querySelector('a')!.getAttribute('href')).toBe('docs/a b(.md');
+    expect(root.querySelector('img')!.getAttribute('src')).toBe('img/a b).png');
+  });
+
+  it('任务前缀后保留数字和井号', () => {
+    const saved = editorJsonToMarkdown({ content: [{ type: 'taskList', content: ['1. 测试', '# 文档'].map(text => ({
+      type: 'taskItem', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }],
+    })) }] });
+    expect(saved).toBe('- [ ] 1. 测试\n- [ ] # 文档\n');
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect([...root.querySelectorAll('li')].map(item => item.textContent)).toEqual(['1. 测试', '# 文档']);
   });
 
   it('空文档返回空串，图片宽度属性不影响 Markdown 输出', () => {

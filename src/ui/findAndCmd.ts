@@ -5,7 +5,7 @@ import { sourceMirror } from './sourceMirror';
 import { wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
-import { hitIndexForLine, matchesTerm } from './tabSafety';
+import { hitIndexForLine } from './tabSafety';
 import type { SidebarPane, SidebarOptions } from './sidebarState';
 import { closeTreeContextMenu, getWorkspaceFilesFlat } from './fileTree';
 import { openHelpDialog } from './helpDialog';
@@ -75,7 +75,8 @@ export function initFindAndCmd(next: FindCmdDeps): void {
 }
 
 // ---------- 页内查找替换 ----------
-let findHits: Array<{ from: number; to: number }> = [];
+let findHits: Array<{ from: number; to: number; text: string }> = [];
+let findTerm = '';
 let findIdx = -1;
 
 export function openFindBar(): void {
@@ -137,16 +138,18 @@ function showFindMatch(range: { from: number; to: number } | null): void {
 export function rebuildFindHits(term: string): void {
   findHits = [];
   findIdx = -1;
-  const q = term.toLowerCase();
-  if (!q) {
+  findTerm = term;
+  if (!term) {
     $('find-count').textContent = '0/0';
     showFindMatch(null);
     return;
   }
+  // 直接在原文上匹配，避免 İ 等字符转小写后改变后续位置。
+  const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
   const collect = (text: string, pos: number) => {
-    const low = text.toLowerCase();
-    for (let i = low.indexOf(q); i !== -1; i = low.indexOf(q, i + q.length)) {
-      findHits.push({ from: pos + i, to: pos + i + q.length });
+    for (const match of text.matchAll(pattern)) {
+      const from = pos + match.index;
+      findHits.push({ from, to: from + match[0].length, text: match[0] });
     }
   };
   if (d().isSourceMode()) collect($<HTMLTextAreaElement>('source-editor').value, 0);
@@ -163,7 +166,8 @@ export function jumpFind(step: number): void {
   if (!findHits.length) rebuildFindHits(term);
   if (!findHits.length) return;
   findIdx = ((findIdx + step) % findHits.length + findHits.length) % findHits.length;
-  showFindMatch(findHits[findIdx]);
+  const { from, to } = findHits[findIdx];
+  showFindMatch({ from, to });
   $('find-count').textContent = `${findIdx + 1}/${findHits.length}`;
 }
 
@@ -176,7 +180,7 @@ function replaceCurrentHit(): void {
   const { state, view } = d().getEditorHost().editor;
   const text = src ? src.value.slice(hit.from, hit.to)
     : hit.to <= state.doc.content.size ? state.doc.textBetween(hit.from, hit.to, '\n') : '';
-  if (!matchesTerm(text, term)) {
+  if (findTerm !== term || text !== hit.text) {
     resetFindHits();
     return;
   }
@@ -197,16 +201,29 @@ function replaceAllHits(): void {
     d().showToast('未找到匹配项');
     return;
   }
-  const { state, view } = d().getEditorHost().editor;
   const src = d().isSourceMode() ? $<HTMLTextAreaElement>('source-editor') : null;
-  const tr = state.tr;
+  const editor = src ? null : d().getEditorHost().editor;
+  const state = editor?.state;
+  const doc = state?.doc;
+  const value = src?.value;
+  // 源码框逐处写入，先核对整批，避免只改了一半才发现位置失效。
+  for (const { from, to, text } of findHits) {
+    const current = src ? value.slice(from, to)
+      : to <= doc.content.size ? doc.textBetween(from, to, '\n') : '';
+    if (current !== text) {
+      d().showToast('正文已变化，请重新查找后再替换');
+      resetFindHits();
+      return;
+    }
+  }
+  const tr = state?.tr;
   for (let i = findHits.length - 1; i >= 0; i--) {
     const { from, to } = findHits[i];
     if (src) src.setRangeText(rep, from, to);
     else tr.insertText(rep, from, to);
   }
   if (src) src.dispatchEvent(new Event('input', { bubbles: true }));
-  else view.dispatch(tr);
+  else editor.view.dispatch(tr);
   d().showToast(`已替换 ${findHits.length} 处${src ? '' : '（可按 Ctrl+Z 撤销）'}`);
   rebuildFindHits(term);
 }

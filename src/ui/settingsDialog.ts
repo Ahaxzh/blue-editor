@@ -11,13 +11,10 @@ import {
   clearCustomTheme,
   evaluateCustomCssStatus,
   getCustomThemes,
-  getSystemTone,
-  getThemeMode,
-  normalizeDarkSkin,
-  normalizeLightSkin,
   refreshCustomThemes,
   renderSettingsThemeOptions,
   setCssStatus,
+  setPreferredSkin,
   setThemeMode,
   syncSkinUi,
 } from './skinEngine';
@@ -224,22 +221,10 @@ export function bindSettingsDialogEvents(): void {
       setThemeMode(tone);
     }
   });
-  $<HTMLSelectElement>('set-light-skin').addEventListener('change', (e) => {
-    const next = normalizeLightSkin((e.target as HTMLSelectElement).value);
-    d().getSettings().lightSkin = next;
-    void bridge.settingsSet({ lightSkin: next });
-    if (getThemeMode() === 'light' || (getThemeMode() === 'system' && getSystemTone() === 'light')) {
-      applySkin(next, { persist: true, clearCustom: true, preserveMode: true });
-    }
-  });
-  $<HTMLSelectElement>('set-dark-skin').addEventListener('change', (e) => {
-    const next = normalizeDarkSkin((e.target as HTMLSelectElement).value);
-    d().getSettings().darkSkin = next;
-    void bridge.settingsSet({ darkSkin: next });
-    if (getThemeMode() === 'dark' || (getThemeMode() === 'system' && getSystemTone() === 'dark')) {
-      applySkin(next, { persist: true, clearCustom: true, preserveMode: true });
-    }
-  });
+  for (const tone of ['light', 'dark'] as const) {
+    const select = $<HTMLSelectElement>(`set-${tone}-skin`);
+    select.addEventListener('change', () => setPreferredSkin(tone, select.value));
+  }
   $<HTMLInputElement>('set-font-size').addEventListener('input', (e) => {
     d().applyEditorFontSize(Number((e.target as HTMLInputElement).value), { toast: false });
   });

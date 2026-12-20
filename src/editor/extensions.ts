@@ -1,9 +1,10 @@
 // 定制 ProseMirror / TipTap 扩展：KaTeX 行内/块级公式、Callout 提示框、增强代码块、可拖拽缩放图片、专业多格式剪贴板
 
-import { Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
+import { type Command, Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Image, { type ImageOptions } from '@tiptap/extension-image';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { closeHistory, redo, undo } from '@tiptap/pm/history';
+import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
 import { DOMSerializer } from '@tiptap/pm/model';
 import { common, createLowlight } from 'lowlight';
 import katex from 'katex';
@@ -821,7 +822,18 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
   },
 });
 
+export interface RawHtmlEdit {
+  hasChanges(): boolean;
+  affectedBy(tr: Transaction): boolean;
+  commit(): boolean;
+  cancel(): void;
+}
+
 export interface RawHtmlBlockOptions {
+  getTabId?: () => string;
+  getGeneration?: () => number;
+  edits?: Set<RawHtmlEdit>;
+  onEditChange?: () => void;
   getDocPath?: () => string | null;
   onOpenLink?: (href: string) => void;
 }
@@ -866,6 +878,22 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
     })];
   },
 
+  addCommands() {
+    const { edits } = this.options;
+    const history = (command: typeof undo): Command => ({ editor, state, tr, dispatch, view }) => {
+      if (!dispatch || !edits?.size) return command(state, dispatch);
+      // 先看历史操作会替换哪些块，其他段落的撤销不打断源码编辑。
+      tr.setMeta('preventDispatch', true);
+      return command(editor.state, change => {
+        const affected = [...edits].filter(edit => edit.hasChanges() && edit.affectedBy(change));
+        if (!affected.length) return view.dispatch(change);
+        // 提交会改变历史，旧事务不能再用。新输入会取代原来的重做分支。
+        if (affected.every(edit => edit.commit()) && command === undo) undo(editor.state, view.dispatch);
+      });
+    };
+    return { undo: () => history(undo), redo: () => history(redo) };
+  },
+
   addNodeView() {
     const nodeOptions = this.options;
     return ({ node, editor, getPos }) => {
@@ -889,23 +917,8 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
       editWrap.className = 'raw-html-editor';
       editWrap.hidden = true;
 
-      const textarea = document.createElement('textarea');
-      textarea.className = 'raw-html-source';
-      textarea.spellcheck = false;
-      textarea.setAttribute('aria-label', 'HTML 源码');
-
-      const actions = document.createElement('div');
-      actions.className = 'raw-html-actions';
-      const saveBtn = document.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'raw-html-save';
-      saveBtn.textContent = '完成';
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'raw-html-cancel';
-      cancelBtn.textContent = '取消';
-      actions.append(saveBtn, cancelBtn);
-      editWrap.append(textarea, actions);
+      let active: (RawHtmlEdit & { isCurrent(): boolean }) | undefined;
+      let destroyed = false;
       dom.append(preview, editBtn, editWrap);
 
       const renderPreview = () => {
@@ -919,29 +932,88 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
       renderPreview();
 
       const enterEdit = () => {
-        textarea.value = String(currentNode.attrs.raw || '');
+        if (active || destroyed) return;
+        const owner = nodeOptions.getTabId?.() ?? nodeOptions.getDocPath?.();
+        const generation = nodeOptions.getGeneration?.();
+        const original = currentNode;
+        const textarea = document.createElement('textarea');
+        textarea.className = 'raw-html-source';
+        textarea.spellcheck = false;
+        textarea.setAttribute('aria-label', 'HTML 源码');
+        textarea.value = String(original.attrs.raw || '');
+        const initial = textarea.value;
+
+        // 每次打开都用新控件，旧按钮和延迟到达的输入事件不能操作下一次编辑。
+        const isCurrent = () => active === edit && original === currentNode &&
+          generation === nodeOptions.getGeneration?.() && owner === (nodeOptions.getTabId?.() ?? nodeOptions.getDocPath?.());
+        const cancel = () => {
+          if (active !== edit) return;
+          active = undefined;
+          nodeOptions.edits?.delete(edit);
+          textarea.value = '';
+          editWrap.replaceChildren();
+          dom.classList.remove('is-editing');
+          editWrap.hidden = true;
+          preview.hidden = false;
+          editBtn.hidden = false;
+        };
+        const hasChanges = () => isCurrent() && textarea.value !== initial;
+        const affectedBy = (tr: Transaction) => {
+          const pos = typeof getPos === 'function' ? getPos() : null;
+          if (pos == null) return true;
+          const mapped = tr.mapping.mapResult(pos);
+          return mapped.deleted || tr.doc.nodeAt(mapped.pos) !== tr.before.nodeAt(pos);
+        };
+        const commit = () => {
+          const pos = isCurrent() && typeof getPos === 'function' ? getPos() : null;
+          if (pos == null || !editor.state.doc.nodeAt(pos)?.eq(original)) {
+            cancel();
+            return false;
+          }
+          const raw = textarea.value;
+          cancel();
+          if (raw !== initial) {
+            const tr = closeHistory(editor.state.tr).setTime(0);
+            editor.view.dispatch(tr.setNodeMarkup(pos, undefined, { ...original.attrs, raw }));
+          }
+          return true;
+        };
+        const edit = { isCurrent, hasChanges, affectedBy, commit, cancel };
+        active = edit;
+        nodeOptions.edits?.add(edit);
+        const discard = () => {
+          const changed = hasChanges();
+          cancel();
+          if (changed) nodeOptions.onEditChange?.();
+        };
+        textarea.addEventListener('input', () => {
+          if (isCurrent()) nodeOptions.onEditChange?.();
+        });
+        textarea.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Escape' || ((e.ctrlKey || e.metaKey) && e.key === 'Enter')) {
+            e.preventDefault();
+            if (e.key === 'Escape') discard();
+            else commit();
+          }
+        });
+        const actions = document.createElement('div');
+        actions.className = 'raw-html-actions';
+        for (const [name, label, action] of [['save', '完成', commit], ['cancel', '取消', discard]] as const) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = `raw-html-${name}`;
+          button.textContent = label;
+          button.addEventListener('mousedown', e => e.preventDefault());
+          button.addEventListener('click', action);
+          actions.append(button);
+        }
+        editWrap.append(textarea, actions);
         dom.classList.add('is-editing');
         editWrap.hidden = false;
         preview.hidden = true;
         editBtn.hidden = true;
         textarea.focus();
-      };
-
-      const exitEdit = () => {
-        dom.classList.remove('is-editing');
-        editWrap.hidden = true;
-        preview.hidden = false;
-        editBtn.hidden = false;
-        renderPreview();
-      };
-
-      const save = () => {
-        const pos = typeof getPos === 'function' ? getPos() : null;
-        if (pos === null) return;
-        editor.view.dispatch(
-          editor.state.tr.setNodeMarkup(pos, undefined, { ...currentNode.attrs, raw: textarea.value })
-        );
-        exitEdit();
       };
 
       editBtn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -950,27 +1022,6 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
         e.stopPropagation();
         enterEdit();
       });
-      saveBtn.addEventListener('mousedown', (e) => e.preventDefault());
-      saveBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        save();
-      });
-      cancelBtn.addEventListener('mousedown', (e) => e.preventDefault());
-      cancelBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        exitEdit();
-      });
-      textarea.addEventListener('keydown', (e) => {
-        e.stopPropagation();
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          exitEdit();
-        } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-          e.preventDefault();
-          save();
-        }
-      });
-
       const scrollToAnchor = (id: string) => {
         let decoded = id;
         try {
@@ -1024,9 +1075,14 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
         update(updatedNode) {
           if (updatedNode.type.name !== 'rawHtmlBlock') return false;
           currentNode = updatedNode;
-          if (dom.classList.contains('is-editing')) return true;
+          if (active?.isCurrent()) return true;
+          active?.cancel();
           renderPreview();
           return true;
+        },
+        destroy() {
+          destroyed = true;
+          active?.cancel();
         },
       };
     };

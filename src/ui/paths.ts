@@ -28,7 +28,11 @@ export function normalizeLegacyDriveRoot(dir: string): string {
   return /^[a-z]:$/i.test(dir) ? `${dir}\\` : dir;
 }
 
-export const normPath = (p: string): string => slash(trimEndSlash(p)).toLowerCase();
+export function normPath(p: string): string {
+  const path = slash(trimEndSlash(p));
+  // 只对 Windows 盘符和共享路径忽略大小写。
+  return /^(?:[a-z]:\/|\/\/[^/])/i.test(path) ? path.toLowerCase() : path;
+}
 
 export function isSamePath(a?: string | null, b?: string | null): boolean {
   return Boolean(a && b && normPath(a) === normPath(b));

@@ -1,7 +1,7 @@
 // 文件读写、目录浏览与图片资源
 
 use base64::Engine;
-use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+use encoding_rs::{GBK, UTF_16BE, UTF_16LE, UTF_8};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -16,29 +16,30 @@ use crate::common::{
     lock_deadline, lock_file_until, normalize_doc_path_key, now_ms, validate_shared_asset_dir_name,
     DirEntryItem, ImageBase64Resp, ListDirResp, ReadFileResp, WriteFileResp, IMG_EXTS, MD_EXTS,
 };
-use crate::snapshots::{migrate_history, save_snapshot_until, SnapshotKind};
+use crate::snapshots::{migrate_history, save_backup_until, save_snapshot_until, SnapshotKind};
 use crate::watcher::FileWatcherState;
 
 /// 按 BOM 与编码特征探测并解码：UTF-8 / UTF-16 / GBK(GB18030 兼容子集)
 pub fn decode_bytes(buf: &[u8]) -> (String, &'static str) {
-    if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
-        let (cow, _, _) = UTF_16LE.decode(&buf[2..]);
-        return (cow.into_owned(), "utf-16le");
-    }
-    if buf.len() >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
-        let (cow, _, _) = UTF_16BE.decode(&buf[2..]);
-        return (cow.into_owned(), "utf-16be");
-    }
-    if buf.len() >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
-        return (String::from_utf8_lossy(&buf[3..]).into_owned(), "utf8-bom");
-    }
-    match std::str::from_utf8(buf) {
-        Ok(s) => (s.to_string(), "utf8"),
-        Err(_) => {
-            let (cow, _, _) = GBK.decode(buf);
-            (cow.into_owned(), "gbk")
-        }
-    }
+    let (text, encoding, _) = decode_with_status(buf);
+    (text, encoding)
+}
+
+fn decode_with_status(buf: &[u8]) -> (String, &'static str, bool) {
+    let (decoder, bytes, label) = if let Some(body) = buf.strip_prefix(b"\xff\xfe") {
+        (UTF_16LE, body, "utf-16le")
+    } else if let Some(body) = buf.strip_prefix(b"\xfe\xff") {
+        (UTF_16BE, body, "utf-16be")
+    } else if let Some(body) = buf.strip_prefix(b"\xef\xbb\xbf") {
+        (UTF_8, body, "utf8-bom")
+    } else if let Ok(text) = std::str::from_utf8(buf) {
+        return (text.to_owned(), "utf8", false);
+    } else {
+        (GBK, buf, "gbk")
+    };
+    // 已经去掉文件头，正文开头的 U+FEFF 要保留。
+    let (text, had_errors) = decoder.decode_without_bom_handling(bytes);
+    (text.into_owned(), label, had_errors)
 }
 
 #[tauri::command]
@@ -57,7 +58,7 @@ fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
         ErrorKind::NotFound => "[MISSING] 原文件已不存在".to_owned(),
         _ => format!("读取文件失败: {e}"),
     })?;
-    let (raw, encoding) = decode_bytes(&buf);
+    let (raw, encoding, had_errors) = decode_with_status(&buf);
     let eol = if raw.contains("\r\n") { "CRLF" } else { "LF" };
     let content = normalize_lf(raw);
     let name = p
@@ -73,6 +74,7 @@ fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
         name,
         content,
         encoding: encoding.to_string(),
+        had_errors,
         eol: eol.to_string(),
     })
 }
@@ -189,7 +191,9 @@ fn wide_sibling_paths(path: &Path) -> io::Result<impl Fn(&Path) -> io::Result<Ve
     let parent = fs::canonicalize(absolute.parent().ok_or(ErrorKind::InvalidInput)?)?;
     Ok(move |sibling: &Path| {
         let full = parent.join(sibling.file_name().ok_or(ErrorKind::InvalidInput)?);
-        Ok(full.as_os_str().encode_wide().chain([0]).collect())
+        let name: Vec<u16> = full.as_os_str().encode_wide().chain([0]).collect();
+        if name[..name.len() - 1].contains(&0) { return Err(ErrorKind::InvalidInput.into()); }
+        Ok(name)
     })
 }
 
@@ -209,11 +213,122 @@ fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn prepare_unix_move(src: &Path, dst: &Path, swap: bool) -> io::Result<impl FnOnce() -> io::Result<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    let src = std::ffi::CString::new(src.as_os_str().as_bytes())?;
+    let dst = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+    Ok(move || {
+        // 两个路径在调用期间都有效。文件系统不支持时拒绝操作，避免回退到覆盖式改名。
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::renamex_np(src.as_ptr(), dst.as_ptr(), if swap { libc::RENAME_SWAP } else { libc::RENAME_EXCL })
+        };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(),
+                if swap { libc::RENAME_EXCHANGE } else { libc::RENAME_NOREPLACE })
+        };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
+    prepare_unix_move(src, dst, false)?()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
     fs::hard_link(src, dst)?;
-    let _ = fs::remove_file(src);
+    fs::remove_file(src)
+}
+
+fn confirm_original(p: &Path, tmp: &Path, old: &[u8]) -> Result<(), String> {
+    let result = match target_bytes(p, false, false) {
+        Ok(Some(bytes)) if bytes == old => return Ok(()),
+        Ok(_) => "[CONFLICT] 保存期间磁盘文件已变化，已取消覆盖".into(),
+        Err(e) => e,
+    };
+    let _ = fs::remove_file(tmp);
+    Err(result)
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn check_replaced(backup: &Path, old: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    let conflict = || format!("[CONFLICT] 新稿已写入，但原文件仍在使用、内容变化或无法核对，请检查外部版本备份 {}", backup.display());
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 同时取得读取和删除权限。只共享读，已有写句柄会让打开失败。
+        const GENERIC_READ_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.access_mode(GENERIC_READ_DELETE).share_mode(1).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(backup).map_err(|_| conflict())?;
+    let meta = file.metadata().map_err(|_| conflict())?;
+    if !meta.is_file() || is_link(&meta) || meta.len() != old.len() as u64 { return Err(conflict()); }
+    #[cfg(unix)]
+    file.try_lock().map_err(|_| conflict())?;
+    // old 已通过指纹核对，直接从受保护的句柄逐字节核对，失败时不标记删除。
+    let mut bytes = Vec::new();
+    Read::take(&mut file, meta.len() + 1).read_to_end(&mut bytes).map_err(|_| conflict())?;
+    if bytes != old { return Err(conflict()); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(handle: *mut std::ffi::c_void, class: i32,
+                info: *const std::ffi::c_void, size: u32) -> i32;
+        }
+        // 只在核对成功后标记当前句柄指向的文件，关句柄时由系统删除。
+        const FILE_DISPOSITION_INFO: i32 = 4;
+        let delete: u8 = 1;
+        let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle(), FILE_DISPOSITION_INFO,
+            std::ptr::from_ref(&delete).cast(), 1) };
+        if ok == 0 { return Err(conflict()); }
+    }
+    #[cfg(unix)]
+    {
+        if !same_backup_metadata(backup, &meta) { return Err(conflict()); }
+        // Unix 文件锁只能约束配合加锁的程序，给仍持有旧句柄的写入者留出时间。
+        let path = backup.to_owned();
+        let fingerprint = file_fingerprint(old);
+        let _ = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            cleanup_swapped_backup(&path, &mut file, &meta, &fingerprint);
+        });
+    }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cleanup_swapped_backup(path: &Path, file: &mut fs::File, before: &fs::Metadata, expected: &str) {
+    use std::io::{Read, Seek};
+    // 同一时钟刻度内等长改写可能不改变时间戳，删除前仍要从原句柄复核内容。
+    let mut bytes = Vec::new();
+    if same_backup_metadata(path, before) && file.rewind().is_ok()
+        && Read::take(file, before.len() + 1).read_to_end(&mut bytes).is_ok()
+        && file_fingerprint(&bytes) == expected && same_backup_metadata(path, before)
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn same_backup_metadata(path: &Path, before: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    fs::symlink_metadata(path).is_ok_and(|now| stamp(&now) == stamp(before))
 }
 
 #[cfg(windows)]
@@ -239,7 +354,7 @@ fn replacement_error(p: &Path, tmp: &Path, backup: &Path, old: &[u8], err: io::E
 }
 
 #[cfg(windows)]
-fn replace_existing(tmp: &Path, p: &Path, old: &[u8]) -> Result<(), String> {
+fn replace_existing(tmp: &Path, p: &Path, old: &[u8], after_check: impl FnOnce()) -> Result<(), String> {
     use std::ptr::null;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -263,22 +378,35 @@ fn replace_existing(tmp: &Path, p: &Path, old: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
         format!("准备替换正文失败: {e}")
     })?;
+    confirm_original(p, tmp, old)?;
+    after_check();
     // 三个路径均以 NUL 结尾并存活到调用结束，让系统在替换时备份原件。
     let ok = unsafe { ReplaceFileW(original.as_ptr(), replacement.as_ptr(), backup_name.as_ptr(), 0, null(), null()) };
     if ok == 0 {
         let err = io::Error::last_os_error();
         return Err(replacement_error(p, tmp, &backup, old, err));
     }
-    let _ = fs::remove_file(backup);
-    Ok(())
+    check_replaced(&backup, old)
 }
 
-#[cfg(not(windows))]
-fn replace_existing(tmp: &Path, p: &Path, _old: &[u8]) -> Result<(), String> {
-    fs::rename(tmp, p).map_err(|e| {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn replace_existing(tmp: &Path, p: &Path, old: &[u8], after_check: impl FnOnce()) -> Result<(), String> {
+    let fail = |e| {
         let _ = fs::remove_file(tmp);
-        format!("替换正文失败: {e}")
-    })
+        format!("无法安全交换正文，已取消替换: {e}")
+    };
+    let swap = prepare_unix_move(tmp, p, true).map_err(fail)?;
+    confirm_original(p, tmp, old)?;
+    after_check();
+    swap().map_err(fail)?;
+    // 交换后临时路径指向刚被换出的版本。
+    check_replaced(tmp, old)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn replace_existing(tmp: &Path, _: &Path, _: &[u8], _: impl FnOnce()) -> Result<(), String> {
+    let _ = fs::remove_file(tmp);
+    Err("当前系统不支持安全交换正文，请另存为新文件".into())
 }
 
 fn atomic_write_doc(
@@ -299,11 +427,10 @@ fn atomic_write_doc(
         }
         file.write_all(out).and_then(|_| file.sync_all()).map_err(|e| format!("写入正文临时文件失败: {e}"))?;
         drop(file);
-        // 写快照或同步临时文件期间，其他编辑器仍可能改写、删除或新建目标。
-        if target_bytes(p, old.is_none(), old.is_none())?.as_deref() != old {
-            return Err("[CONFLICT] 保存期间磁盘文件已变化，已取消覆盖".into());
+        if old.is_none() {
+            target_bytes(p, true, true)?;
         }
-        Ok(())
+        Ok::<(), String>(())
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(tmp);
@@ -314,7 +441,7 @@ fn atomic_write_doc(
     }
     // 从这里起由替换函数决定是否清理临时文件，避免误删 Windows 恢复所需的副本。
     if let Some(old) = old {
-        replace_existing(&tmp, p, old)?;
+        replace_existing(&tmp, p, old, || {})?;
     } else if let Err(e) = move_new(&tmp, p) {
         let _ = fs::remove_file(tmp);
         return Err(if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(p).is_ok() {
@@ -357,7 +484,8 @@ fn write_with_history(
         if auto && raw.contains(&0) {
             return Err("[ENCODING] 原文件含空字节，已取消自动保存，请确认编码后手动保存".into());
         }
-        let (decoded, encoding) = decode_bytes(raw);
+        let (decoded, encoding, had_errors) = decode_with_status(raw);
+        let preserve_raw = encoding != "utf8" || had_errors || raw.contains(&0);
         if auto && encoding != "utf8" {
             return Err(format!("[ENCODING] 原文件编码为 {encoding}，自动保存仅支持无 BOM 的 UTF-8，请手动保存"));
         }
@@ -367,9 +495,13 @@ fn write_with_history(
         }
         let intermediate = pending_auto().get(&key) == Some(&current)
             && history_dir(&root, path).join("index.json").is_file();
-        if !intermediate {
+        if !intermediate || preserve_raw {
             let original = normalize_lf(decoded);
-            if let Err(e) = save_snapshot_until(&root, path, &original, SnapshotKind::Backup, clock(), deadline) {
+            let bytes = preserve_raw.then_some(raw.as_slice());
+            if let Err(e) = save_backup_until(&root, path, &original, bytes, clock(), deadline) {
+                if preserve_raw {
+                    return Err(format!("原始字节备份失败，已取消覆盖，请另存为新文件: {e}"));
+                }
                 if opts.mode != SaveMode::Manual {
                     return Err(format!("保存原版备份失败，已取消自动保存: {e}"));
                 }
@@ -388,8 +520,8 @@ fn write_with_history(
     } else {
         content.as_bytes()
     };
-    atomic_write_doc(p, old.as_deref(), out, watcher)?;
     let fingerprint = file_fingerprint(out);
+    atomic_write_doc(p, old.as_deref(), out, watcher)?;
     let kind = if opts.mode == SaveMode::Auto { SnapshotKind::AutoDoc } else { SnapshotKind::Doc };
     let status = match save_snapshot_until(&root, path, &content, kind, clock(), deadline) {
         Ok(status) => status,
@@ -469,10 +601,13 @@ pub fn create_file(dir: String, name: String) -> Result<String, String> {
         format!("{name}.md")
     };
     let p = PathBuf::from(&dir).join(&safe_name);
-    if p.exists() {
-        return Err("已存在同名文件".to_string());
-    }
-    fs::write(&p, "").map_err(|e| format!("创建文件失败: {e}"))?;
+    fs::OpenOptions::new().write(true).create_new(true).open(&p).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(&p).is_ok() {
+            "已存在同名文件，请换个名称".to_owned()
+        } else {
+            format!("创建文件失败: {e}")
+        }
+    })?;
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -501,18 +636,19 @@ fn rename_on_disk(from: &str, new_name: &str) -> Result<(String, bool), String> 
     let Some(parent) = src.parent() else {
         return Err("无效路径".to_string());
     };
+    if Path::new(new_name).file_name() != Some(std::ffi::OsStr::new(new_name)) {
+        return Err("请输入有效的文件名".into());
+    }
     let dst = parent.join(new_name);
-    if dst.exists() {
-        return Err("目标名称已存在".to_string());
-    }
     let is_dir = src.is_dir();
-    fs::rename(&src, &dst).map_err(|e| format!("重命名失败: {e}"))?;
-    if !is_dir && has_ext(&src, MD_EXTS) {
-        let old_assets = assets_dir_of(&src);
-        if old_assets.exists() {
-            let _ = fs::rename(old_assets, assets_dir_of(&dst));
+    move_new(&src, &dst).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(&dst).is_ok() {
+            "目标名称已存在，请换个名称".to_owned()
+        } else {
+            format!("重命名失败: {e}")
         }
-    }
+    })?;
+    // 正文和其他文档可能仍引用原图片目录，改名时保留它。
     Ok((dst.to_string_lossy().into_owned(), is_dir))
 }
 
@@ -746,6 +882,43 @@ mod drop_classify_tests {
     }
 
     #[test]
+    fn decoding_keeps_a_second_bom_and_reports_only_real_errors() {
+        let dir = TempDir::new();
+        for bytes in [
+            &b"\xff\xfe\xff\xfeA\x00"[..], b"\xfe\xff\xfe\xff\x00A", b"\xef\xbb\xbf\xef\xbb\xbfA",
+        ] {
+            let (text, _, errors) = decode_with_status(bytes);
+            assert_eq!(text, "\u{feff}A");
+            assert!(!errors);
+        }
+        assert!(!decode_with_status("\u{fffd}".as_bytes()).2);
+        for bytes in [&b"\xef\xbb\xbfA\xffB"[..], b"\xff\xfeA", b"\xfe\xff\xd8\x00", b"\x81"] {
+            fs::write(dir.path(), bytes).unwrap();
+            let read = read_text_file_sync(dir.path().to_string_lossy().into_owned()).unwrap();
+            assert!(read.had_errors && read.content.contains('\u{fffd}'));
+            assert_eq!(serde_json::to_value(read).unwrap()["hadErrors"], true);
+        }
+    }
+
+    #[test]
+    fn conversion_saves_exact_bytes_or_stops_before_overwrite() {
+        for bytes in [&b"\xef\xbb\xbfA\xffB"[..], b"\xff\xfeA\x00", b"\xd6\xd0", b"\x81", b"A\x00B", b"\xef\xbb\xbfA"] {
+            let dir = TempDir::new();
+            fs::write(dir.path(), bytes).unwrap();
+            let root = dir.0.join("history");
+            fs::write(&root, "非目录").unwrap();
+            assert!(dir.save("新稿", SaveMode::Manual, None, 10).unwrap_err().contains("原始字节备份失败"));
+            assert_eq!(fs::read(dir.path()).unwrap(), bytes);
+            fs::remove_file(&root).unwrap();
+            dir.save("新稿", SaveMode::Manual, Some(&file_fingerprint(bytes)), 10).unwrap();
+            let history = history_dir(&root, dir.path().to_str().unwrap());
+            assert_eq!(fs::read(history.join("10.raw")).unwrap(), bytes);
+            assert_eq!(dir.history(&dir.path()), [decode_bytes(bytes).0, "新稿".to_owned()]);
+            assert_eq!(fs::read_to_string(dir.path()).unwrap(), "新稿");
+        }
+    }
+
+    #[test]
     fn preserves_gbk_and_utf16_history_before_rewriting_utf8() {
         let dir = TempDir(std::env::temp_dir().join(format!("blue-encoding-{}-{}", std::process::id(), now_ms())));
         fs::create_dir(&dir.0).unwrap();
@@ -877,6 +1050,70 @@ mod drop_classify_tests {
     }
 
     #[test]
+    fn external_write_after_final_check_preserves_both_versions() {
+        let dir = TempDir::new();
+        let path = dir.path();
+        let tmp = dir.0.join("new.tmp");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&tmp, b"mine").unwrap();
+        let err = replace_existing(&tmp, &path, b"original", || {
+            // 在最终检查与系统替换之间让另一写入者完成更新。
+            std::thread::scope(|scope| {
+                scope.spawn(|| fs::write(&path, b"external\xff").unwrap());
+            });
+        }).unwrap_err();
+        let backup = if cfg!(windows) { tmp.with_extension("bak") } else { tmp };
+        assert!(err.starts_with("[CONFLICT]") && err.contains(backup.to_str().unwrap()), "{err}");
+        assert_eq!(fs::read(path).unwrap(), b"mine");
+        assert_eq!(fs::read(backup).unwrap(), b"external\xff");
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn late_write_through_original_handle_keeps_the_external_version() {
+        let dir = TempDir::new();
+        let path = dir.path();
+        let tmp = dir.0.join("new.tmp");
+        let backup = if cfg!(windows) { tmp.with_extension("bak") } else { tmp.clone() };
+        fs::write(&path, b"original").unwrap();
+        fs::write(&tmp, b"mine").unwrap();
+        let mut writer = None;
+        let result = replace_existing(&tmp, &path, b"original", || {
+            // 最终检查之后打开，允许系统替换，但先不写任何字节。
+            let mut options = fs::File::options();
+            options.write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(1 | 2 | 4);
+            }
+            writer = Some(options.open(&path).unwrap());
+        });
+        #[cfg(windows)]
+        {
+            let err = result.unwrap_err();
+            assert!(err.starts_with("[CONFLICT]") && err.contains(backup.to_str().unwrap()), "{err}");
+        }
+        #[cfg(unix)]
+        result.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        let mut writer = writer.unwrap();
+        writer.write_all(b"external").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        #[cfg(unix)]
+        {
+            // 用写入后的时间戳模拟文件系统未能区分两次写入的情况。
+            let mut file = fs::File::open(&backup).unwrap();
+            let meta = file.metadata().unwrap();
+            cleanup_swapped_backup(&backup, &mut file, &meta, &file_fingerprint(b"original"));
+        }
+        assert_eq!(fs::read(&backup).unwrap(), b"external");
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+    }
+
+    #[test]
     fn atomic_write_rechecks_disk_and_cleans_temp_on_failure() {
         let dir = TempDir::new();
         fs::write(dir.path(), b"external").unwrap();
@@ -994,6 +1231,34 @@ mod drop_classify_tests {
     }
 
     #[test]
+    fn auto_save_does_not_claim_a_case_variants_legacy_history() {
+        crate::common::CASE_SENSITIVE_VOLUME.set(true);
+        let dir = TempDir::new();
+        let root = dir.0.join("history");
+        let lower = dir.0.join("a.md").to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let lower = lower.to_lowercase();
+        let upper = Path::new(&lower).with_file_name("A.md").to_string_lossy().into_owned();
+        let legacy = root.join(file_fingerprint(upper.to_lowercase().as_bytes()));
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("1.md"), b"old A").unwrap();
+        fs::write(legacy.join("1.raw"), b"\xff").unwrap();
+        fs::write(legacy.join("meta.json"), serde_json::json!({"file_path": upper}).to_string()).unwrap();
+        fs::write(&lower, b"before").unwrap();
+        let expected = file_fingerprint(b"before");
+        let opts = SaveOptions { mode: SaveMode::Auto, expected: Some(&expected), allow_create: false,
+            create_only: false, eol: None };
+        let result = write_with_history(&dir.0, &lower, "after".into(), opts, None, || 2).unwrap();
+        assert_eq!(result.snapshot_status, "saved");
+        assert_eq!(fs::read(&lower).unwrap(), b"after");
+        assert_eq!(dir.history(Path::new(&lower)), ["before", "after"]);
+        let original = if history_dir(&root, &lower) == legacy { history_dir(&root, &upper) } else { legacy };
+        assert_eq!(fs::read(original.join("1.raw")).unwrap(), b"\xff");
+        assert_eq!(fs::read(original.join("1.md")).unwrap(), b"old A");
+        crate::common::CASE_SENSITIVE_VOLUME.set(false);
+    }
+
+    #[test]
     fn auto_protects_original_and_limits_intermediate_versions() {
         use SaveMode::*;
         let dir = TempDir::new();
@@ -1059,12 +1324,51 @@ mod drop_classify_tests {
     }
 
     #[test]
-    fn asset_paths_and_rename_keep_shared_folder_separate() {
+    fn competing_tree_operations_never_replace_the_winner() {
+        let dir = TempDir::new();
+        let root = dir.0.to_str().unwrap();
+        let create = || create_file(root.to_owned(), "同名".into());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(create);
+            let second = scope.spawn(create);
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+            assert!(results.into_iter().find_map(Result::err).unwrap().contains("同名"));
+        });
+        let dest = dir.0.join("同名.md");
+        fs::write(&dest, "已有正文").unwrap();
+        assert!(create().is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "已有正文");
+        for is_dir in [false, true] {
+            let name = if is_dir { "目标目录" } else { "目标.md" };
+            let target = dir.0.join(name);
+            let sources = ["甲", "乙"].map(|text| {
+                let src = dir.0.join(format!("{name}-{text}"));
+                if is_dir { fs::create_dir(&src).unwrap(); }
+                fs::write(if is_dir { src.join("file") } else { src.clone() }, text).unwrap();
+                src
+            });
+            let results = std::thread::scope(|scope| {
+                let handles = sources.each_ref().map(|src| scope.spawn(move || rename_on_disk(src.to_str().unwrap(), name)));
+                handles.map(|h| h.join().unwrap())
+            });
+            let winner = results.iter().position(Result::is_ok).unwrap();
+            assert!(results[1 - winner].as_ref().unwrap_err().contains("已存在"));
+            for (path, i) in [(&target, winner), (&sources[1 - winner], 1 - winner)] {
+                let path = if is_dir { path.join("file") } else { path.clone() };
+                assert_eq!(fs::read_to_string(path).unwrap(), ["甲", "乙"][i]);
+            }
+        }
+    }
+
+    #[test]
+    fn rename_keeps_original_image_links_and_shared_folders() {
         let dir = TempDir::new();
         let path = dir.path().to_str().unwrap().to_owned();
-        fs::write(&path, "A").unwrap();
-        let save = |mode, name| save_asset(path.clone(), "a.png".into(), vec![1], mode, name);
+        let save = |mode, name| save_asset(path.clone(), "图.png".into(), vec![1], mode, name);
         let private = save(None, None).unwrap();
+        let content = format!("![]({private})");
+        fs::write(&path, &content).unwrap();
         let shared = save(Some("shared".into()), None).unwrap();
         let custom = save(Some("shared".into()), Some("共用 图片".into())).unwrap();
         assert!(private.starts_with("文档.assets/"));
@@ -1073,10 +1377,15 @@ mod drop_classify_tests {
         assert!(save(Some("shared".into()), Some("../图库".into())).is_err());
         fs::write(dir.0.join("不是目录"), "x").unwrap();
         assert!(save(Some("shared".into()), Some("不是目录".into())).is_err());
-        rename_on_disk(&path, "新名.md").unwrap();
-        assert!(dir.0.join(private.replace("文档.assets", "新名.assets")).is_file());
-        assert!(dir.0.join(shared).is_file());
-        assert!(dir.0.join(custom).is_file());
+        let (renamed, _) = rename_on_disk(&path, "新名.md").unwrap();
+        let doc = read_text_file_sync(renamed).unwrap();
+        assert_eq!(doc.content, content);
+        let link = doc.content.strip_prefix("![](").unwrap().strip_suffix(')').unwrap();
+        let parent = Path::new(&doc.path).parent().unwrap();
+        assert_eq!(fs::read(parent.join(link)).unwrap(), [1]);
+        assert!(!parent.join("新名.assets").exists());
+        assert_eq!(fs::read(parent.join(shared)).unwrap(), [1]);
+        assert_eq!(fs::read(parent.join(custom)).unwrap(), [1]);
         let list = list_dir_sync(dir.0.to_str().unwrap().into()).unwrap();
         assert!(list.dirs.iter().any(|d| d.name == "assets"));
         assert!(!list.dirs.iter().any(|d| d.name.ends_with(".assets")));

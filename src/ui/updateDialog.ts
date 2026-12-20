@@ -13,6 +13,7 @@ import {
   formatAssetSize,
   formatUpdateNotesFallback,
   isPlaceholderReleaseNotes,
+  isVerificationError,
   type UpdateInfo,
   type UpdateProgress,
 } from '../services/updater';
@@ -110,8 +111,9 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
   $('upd-channel').textContent = info.mode === 'auto' ? '自动更新' : '手动更新';
   renderUpdateNotes(info.hasUpdate ? formatUpdateNotesFallback(info) : '');
 
+  const canInstall = info.mode === 'auto' || Boolean(info.downloadUrl && info.assetName);
   const reason = $('upd-reason');
-  const reasonText = info.hasUpdate ? info.downgradeReason || '' : '';
+  const reasonText = info.hasUpdate ? info.downgradeReason || (canInstall ? '' : '此版本需要前往 GitHub 发布页手动下载安装。') : '';
   reason.classList.toggle('hidden', !reasonText);
   reason.textContent = reasonText;
 
@@ -125,7 +127,6 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
   const primary = $<HTMLButtonElement>('upd-primary');
   const later = $('upd-later');
 
-  const canInstall = info.mode === 'auto' || Boolean(info.downloadUrl && info.assetName);
   const showClose = !checking && !info.hasUpdate;
   later.textContent = checking ? '取消' : showClose ? '关闭' : '稍后提醒';
   later.classList.toggle('primary-btn', showClose);
@@ -156,8 +157,8 @@ function renderUpdateDialog(info: UpdateInfo, checking = false): void {
       primary.textContent = '下载并安装';
       primary.onclick = () => void runManualDownload(info);
     } else {
-      primary.textContent = '前往发布页';
-      primary.onclick = site.onclick;
+      primary.textContent = '前往 GitHub 发布页';
+      primary.onclick = () => site.click();
       show('upd-site', false);
     }
     skip.onclick = () => {
@@ -253,6 +254,16 @@ export async function openUpdateDialog(force = true): Promise<void> {
   }
 }
 
+function showVerificationFailure(info: UpdateInfo): void {
+  const message = '安装包未通过验证，安装已中止。请前往 GitHub 发布页核对版本和下载文件。';
+  renderUpdateDialog({
+    ...info, mode: 'manual', autoUpdate: undefined, downloadUrl: null, assetName: null, assetSize: null,
+    downgradeReason: message,
+  });
+  $('upd-title').textContent = '安装已中止';
+  d().showToast(message);
+}
+
 /** 自动更新通道：下载安装 + 重启 */
 async function runAutoUpdate(): Promise<void> {
   if (!pendingUpdate?.autoUpdate || updBusy) return;
@@ -267,9 +278,9 @@ async function runAutoUpdate(): Promise<void> {
       await relaunchApp();
     });
   } catch (err) {
-    // 安装失败：保留弹窗并自动切到方案 2 手动兜底
+    if (isVerificationError(err)) return showVerificationFailure(pendingUpdate);
     setUpdateProgress({ percent: 0, text: '自动更新安装失败' });
-    d().showToast(`自动更新失败：${err}`);
+    d().showToast('自动更新失败，请尝试手动更新');
     const fallback = await checkGithubOnly('自动更新安装失败，已为你切换至手动更新通道');
     renderUpdateDialog(fallback);
   } finally {
@@ -294,8 +305,9 @@ async function runManualDownload(info: UpdateInfo): Promise<void> {
       } finally { unlisten(); }
     });
   } catch (err) {
-    setUpdateProgress({ percent: 0, text: '下载失败' });
-    d().showToast(`下载失败：${err}`);
+    if (isVerificationError(err)) return showVerificationFailure(info);
+    setUpdateProgress({ percent: 0, text: '下载失败，请重试或前往 GitHub 发布页手动下载' });
+    d().showToast('未能下载安装包，请重试或前往 GitHub 发布页手动下载');
   } finally {
     updBusy = false;
     setUpdateDialogLocked(false);

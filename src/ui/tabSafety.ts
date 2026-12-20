@@ -44,6 +44,8 @@ export function hitIndexForLine(markdown: string, term: string, line: number): n
 
 export function deferToDialog(e: KeyboardEvent): boolean {
   if (!document.querySelector('dialog[open]')) return false;
+  if (!e.isComposing && e.keyCode !== 229 && (e.ctrlKey || e.metaKey) && e.altKey && e.shiftKey &&
+      (e.code === 'Digit0' || e.key === '0') && document.querySelector('#settings-dialog[open]')) return false;
   if (e.key === 'F1' || ((e.ctrlKey || e.metaKey) && ['s', 'w', 'o', 'n', 'f', 'k', '/', '\\'].includes(e.key.toLowerCase()))) {
     e.preventDefault();
   }

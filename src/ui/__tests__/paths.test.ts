@@ -24,6 +24,16 @@ describe('根目录与文件名', () => {
     expect(basename('')).toBe('未命名.md');
   });
 
+  it('Windows 盘符和共享路径忽略大小写，POSIX 路径保留大小写', () => {
+    expect(isSamePath('C:\\M\\A.md', 'c:/m/a.md')).toBe(true);
+    expect(isSamePath(share + '\\A.md', '//SERVER/SHARE/a.md')).toBe(true);
+    expect(normPath('/M/A.md')).toBe('/M/A.md');
+    expect(isSamePath('/M/A.md', '/M/a.md')).toBe(false);
+    expect(isPathInside('/M/A.md', '/m')).toBe(false);
+    expect(replacePathPrefix('/M/A.md', '/m', '/new')).toBe('/M/A.md');
+    expect(replacePathPrefix('/M/A.md', '/M', '/new')).toBe('/new/A.md');
+  });
+
   it('保留根目录，只有旧设置里的纯盘符需要补全', () => {
     expect(normPath('Z:\\')).toBe('z:/');
     expect(normPath(share + '\\a.md')).toBe('//server/share/a.md');

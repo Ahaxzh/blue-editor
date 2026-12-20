@@ -18,6 +18,7 @@ import {
   EnhancedCodeBlock,
   MathBlock,
   MathInline,
+  type RawHtmlEdit,
   RawHtmlBlock,
   ResizableImage,
   refreshEditorImages,
@@ -28,7 +29,33 @@ import { BubbleToolbarController, TableToolbarController } from './table-bar';
 import { bridge, type AppSettings } from '../services/bridge';
 import { isAllowedImage, editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
 
+// 按原文读取图片属性和标题，避免把 001、false 等内容转成数字或布尔值。
+function textAttribute(name: string) {
+  return { default: null, parseHTML: (element: HTMLElement) => element.getAttribute(name) };
+}
+
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
+const imageAnchorKey = new PluginKey<Map<symbol, number>>('imageAnchors');
+
+// 锚点只存在于插件状态里，不改动正文、选区和撤销历史。
+const imageAnchors = new Plugin({
+  key: imageAnchorKey,
+  state: {
+    init: () => new Map<symbol, number>(),
+    apply(tr, previous: Map<symbol, number>) {
+      const change: { id: symbol; pos?: number } | undefined = tr.getMeta(imageAnchorKey);
+      if (!change && (!tr.docChanged || !previous.size)) return previous;
+      const next = new Map<symbol, number>();
+      for (const [id, pos] of previous) {
+        if (change?.id === id) continue;
+        const mapped = tr.mapping.mapResult(pos);
+        if (!mapped.deleted) next.set(id, mapped.pos);
+      }
+      if (change?.pos !== undefined) next.set(change.id, change.pos);
+      return next;
+    },
+  },
+});
 
 export interface HeadingItem {
   level: number;
@@ -151,8 +178,19 @@ export function createBlueEditor(opts: EditorHostOptions) {
   };
 
   let generation = 0;
+  let documentGeneration = 0;
+  const rawHtmlEdits = new Set<RawHtmlEdit>();
+  function cancelPendingRawHtmlEdits() {
+    for (const edit of rawHtmlEdits) edit.cancel();
+  }
+  function beginDocumentLoad() {
+    cancelPendingRawHtmlEdits();
+    documentGeneration++;
+    generation++;
+  }
+
   const imageTasks = new Set<Promise<boolean>>();
-  async function insertImages(editor: Editor, files: File[]) {
+  async function insertImages(editor: Editor, files: File[], id: symbol) {
     const docPath = opts.getDocPath();
     const tabId = opts.getTabId?.();
     const started = generation;
@@ -161,7 +199,11 @@ export function createBlueEditor(opts: EditorHostOptions) {
       if (editor.isDestroyed || started !== generation || opts.getTabId?.() !== tabId || opts.getDocPath() !== docPath) {
         throw new Error('文档已切换，请回到原文重新插入图片');
       }
+      const pos = imageAnchorKey.getState(editor.state)?.get(id);
+      if (pos === undefined) throw new Error('原插入位置已删除，请重新插入图片');
+      return pos;
     };
+    const images = [];
     for (const f of files) {
       if (!f.type.startsWith('image/')) continue;
       const { name, bytes } = await compressImageIfNeeded(f);
@@ -183,18 +225,28 @@ export function createBlueEditor(opts: EditorHostOptions) {
       }
       checkTarget();
       if (!src || !isAllowedImage(src)) throw new Error('未命名文档只能嵌入 PNG、JPEG、GIF 或 WebP 图片');
-      if (!editor.chain().focus().setImage({ src, alt: name }).run()) throw new Error('请换个位置插入图片');
+      images.push({ type: 'image', attrs: { src, alt: name } });
+    }
+    if (!editor.commands.insertContentAt(checkTarget(), images, { updateSelection: false })) {
+      throw new Error('请换个位置插入图片');
     }
   }
 
-  function handleImageFiles(editor: Editor, files: File[]) {
+  function handleImageFiles(editor: Editor, files: File[], pos: number) {
     if (opts.canInsertImage?.() === false) return;
-    const task = insertImages(editor, files).then(() => true, err => {
+    const id = Symbol();
+    editor.view.dispatch(editor.state.tr.setMeta(imageAnchorKey, { id, pos }));
+    const task = insertImages(editor, files, id).then(() => true, err => {
       opts.onToast(`插入图片失败：${err instanceof Error ? err.message : String(err)}`);
       return false;
     });
     imageTasks.add(task);
-    void task.finally(() => imageTasks.delete(task));
+    void task.finally(() => {
+      imageTasks.delete(task);
+      if (!editor.isDestroyed && imageAnchorKey.getState(editor.state)?.has(id)) {
+        editor.view.dispatch(editor.state.tr.setMeta(imageAnchorKey, { id }));
+      }
+    });
   }
 
   function refreshImages() {
@@ -208,9 +260,25 @@ export function createBlueEditor(opts: EditorHostOptions) {
         codeBlock: false,
       }),
       EnhancedCodeBlock,
-      Link.configure({
+      Link.extend({
+        addAttributes() {
+          return { ...this.parent?.(), title: textAttribute('title') };
+        },
+      }).configure({
         openOnClick: false,
         autolink: true,
+        isAllowedUri(url, { defaultValidate }) {
+          if (!url || /[\x00-\x1f\x7f-\x9f]/.test(url)) return false;
+          const compact = url.replace(/[\s\u180e\u2000-\u2029]/g, '');
+          if (url.startsWith('//')) {
+            if (!/^\/\/[^/?#\\\s]/.test(url) || url.includes('\\')) return false;
+            try { return !!new URL(`https:${url}`).hostname; }
+            catch { return false; }
+          }
+          // 只有首段不含冒号的相对地址可以跳过协议校验。
+          if (/^[^/?#]*:/.test(compact)) return defaultValidate(compact);
+          return !!compact && !/^[\\/]{2}/.test(compact);
+        },
       }),
       Placeholder.configure({
         placeholder: '开始写作，或输入 / 快速插入标题、代码块、表格、公式与提示框…',
@@ -224,7 +292,16 @@ export function createBlueEditor(opts: EditorHostOptions) {
       TableCell,
       TaskList,
       TaskItem.configure({ nested: true }),
-      ResizableImage.configure({
+      ResizableImage.extend({
+        addAttributes() {
+          return {
+            ...this.parent?.(),
+            src: textAttribute('src'),
+            alt: textAttribute('alt'),
+            title: textAttribute('title'),
+          };
+        },
+      }).configure({
         inline: false,
         allowBase64: true,
         getDocPath: opts.getDocPath,
@@ -233,12 +310,25 @@ export function createBlueEditor(opts: EditorHostOptions) {
       MathBlock,
       RawHtmlBlock.configure({
         getDocPath: opts.getDocPath,
+        getTabId: opts.getTabId,
+        getGeneration: () => documentGeneration,
+        edits: rawHtmlEdits,
+        onEditChange: opts.onChange,
         onOpenLink: opts.onOpenLink,
       }),
       Callout,
       SmartClipboard,
     ],
     editorProps: {
+      handleDOMEvents: {
+        beforeinput(view, event): boolean {
+          // 浏览器菜单触发的撤销和重做也走同一套 HTML 提交检查。
+          if (!rawHtmlEdits.size || !view.editable || event.target instanceof HTMLTextAreaElement) return false;
+          if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') return false;
+          event.preventDefault();
+          return event.inputType === 'historyUndo' ? editor.commands.undo() : editor.commands.redo();
+        },
+      },
       handleKeyDown(_view, event) {
         if (event.isComposing || event.keyCode === 229) return false;
         if (slashCtrl?.handleKeyDown(event)) return true;
@@ -256,25 +346,27 @@ export function createBlueEditor(opts: EditorHostOptions) {
         if (a && (event.ctrlKey || event.metaKey || !editor.isEditable)) {
           event.preventDefault();
           const href = a.getAttribute('href') || '';
-          if (href) opts.onOpenLink(href);
+          // 双斜杠链接按 HTTPS 打开，避免把网络地址当成本地共享路径。
+          if (href) opts.onOpenLink(href.startsWith('//') ? `https:${href}` : href);
           return true;
         }
         return false;
       },
-      handlePaste(_view, event) {
+      handlePaste(view, event) {
         const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
         if (files.length) {
           event.preventDefault();
-          void handleImageFiles(editor, files);
+          handleImageFiles(editor, files, view.state.selection.from);
           return true;
         }
         return false;
       },
-      handleDrop(_view, event) {
+      handleDrop(view, event) {
         const files = [...(event.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
         if (files.length) {
           event.preventDefault();
-          void handleImageFiles(editor, files);
+          const drop = view.posAtCoords({ left: event.clientX, top: event.clientY });
+          if (drop) handleImageFiles(editor, files, drop.pos);
           return true;
         }
         return false;
@@ -312,6 +404,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
   });
 
+  editor.registerPlugin(imageAnchors);
   editor.registerPlugin(new Plugin({
     key: findHighlightKey,
     state: {
@@ -348,6 +441,9 @@ export function createBlueEditor(opts: EditorHostOptions) {
     editor,
     cancelScroll,
     refreshImages,
+    hasPendingRawHtmlEdit: () => [...rawHtmlEdits].some(edit => edit.hasChanges()),
+    commitPendingRawHtmlEdits: () => [...rawHtmlEdits].every(edit => edit.commit()),
+    cancelPendingRawHtmlEdits,
     invalidateImages() { generation++; },
     async waitForImages() { return (await Promise.all(imageTasks)).every(Boolean); },
     blockAnchors(lines: BlockLine[]): PreviewAnchor[] {
@@ -364,7 +460,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
     setMarkdown(md: string, targetScrollTop = 0): number {
-      generation++;
+      beginDocumentLoad();
       cancelScroll();
       const t0 = performance.now();
       suppressChange = true;
@@ -398,7 +494,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       return Math.round((performance.now() - t0) * 10) / 10;
     },
     replaceMarkdownUndoable(md: string): void {
-      generation++;
+      beginDocumentLoad();
       const doc = createDocument(markdownToEditorHtml(md), editor.schema);
       cancelScroll();
       // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
@@ -450,6 +546,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(editor);
     },
     destroy(): void {
+      cancelPendingRawHtmlEdits();
       cancelScroll();
       opts.scrollContainer.removeEventListener('scroll', onScrollContainerScroll);
       opts.scrollContainer.removeEventListener('wheel', onScrollContainerWheel);

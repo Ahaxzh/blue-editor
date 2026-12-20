@@ -934,8 +934,9 @@ export async function buildPrintHtml(
           const r = await fetch(src);
           if (!r.ok) return;
           const blob = await r.blob();
-          const dataUrl = await new Promise<string>((resolve) => {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
+            reader.onerror = reader.onabort = () => reject(reader.error ?? new Error('图片读取已中止'));
             reader.onload = () => resolve(String(reader.result || ''));
             reader.readAsDataURL(blob);
           });
