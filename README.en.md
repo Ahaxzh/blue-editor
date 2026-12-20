@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://betterblueblue.github.io/blue-editor/"><img src="https://img.shields.io/badge/Website-Live%20Demo-2f5bd6?style=flat-square" alt="Website and Live Demo"></a>
   <a href="https://github.com/betterblueblue/blue-editor/releases/latest"><img src="https://img.shields.io/github/v/release/betterblueblue/blue-editor?style=flat-square&label=Latest%20Release&color=2f5bd6" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-2f5bd6?style=flat-square" alt="Windows and macOS">
   <img src="https://img.shields.io/github/license/betterblueblue/blue-editor?style=flat-square&color=2f5bd6" alt="MIT License">
@@ -22,6 +23,7 @@
 </div>
 
 <p align="center">
+  <a href="https://betterblueblue.github.io/blue-editor/">Website &amp; Live Demo</a> ·
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#download-and-installation">Install</a> ·
@@ -83,6 +85,8 @@ The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物)
 </table>
 
 ## Download and Installation
+
+You can also visit the [product website](https://betterblueblue.github.io/blue-editor/) to try the editor in your browser, switch between all six themes, and get the recommended installer for your OS.
 
 ### One-line install with a package manager (recommended)
 

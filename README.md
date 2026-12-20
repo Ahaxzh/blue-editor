@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://betterblueblue.github.io/blue-editor/"><img src="https://img.shields.io/badge/Website-Live%20Demo-2f5bd6?style=flat-square" alt="官网与在线试写"></a>
   <a href="https://github.com/betterblueblue/blue-editor/releases/latest"><img src="https://img.shields.io/github/v/release/betterblueblue/blue-editor?style=flat-square&label=Latest%20Release&color=2f5bd6" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-2f5bd6?style=flat-square" alt="Windows and macOS">
   <img src="https://img.shields.io/github/license/betterblueblue/blue-editor?style=flat-square&color=2f5bd6" alt="MIT License">
@@ -22,6 +23,7 @@
 </div>
 
 <p align="center">
+  <a href="https://betterblueblue.github.io/blue-editor/">官网与在线试写</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#下载与安装">下载安装</a> ·
@@ -83,6 +85,8 @@ Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写�
 </table>
 
 ## 下载与安装
+
+你也可以先访问 [产品主页](https://betterblueblue.github.io/blue-editor/) 在线试写、体验六套皮肤，并由页面自动匹配当前系统的安装包。
 
 ### 包管理器一键安装（推荐）
 
