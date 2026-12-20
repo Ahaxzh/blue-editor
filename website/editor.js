@@ -1,0 +1,376 @@
+'use strict';
+
+const draft = `# 山中来信
+
+雨停了，山谷里还浮着薄雾。窗台上多了一枚松果，大概是昨夜的风送来的。
+
+> 走得慢一点，才听得见竹叶上的雨，落了第二遍。
+
+## 今天的手记
+
+今天走了6公里,拍了32张照片。我用Markdown写了封信,想把山里的秋天寄给你。
+
+- [x] 整理好渡口和茶亭的照片
+- [ ] 画出从渡口到茶亭的路线图
+
+## 沿途的风景
+
+| 地点 | 时辰 | 所见 |
+| --- | --- | --- |
+| 渡口 | 清晨 | 小舟穿过薄雾 |
+| 茶亭 | 午后 | 杯底映着树影 |
+
+## 量一量山路
+
+把曲折的山路分成一段段直线，地图上的距离和爬升高度，刚好是直角三角形的两条边。
+
+$$ a^2 + b^2 = c^2 $$
+
+\`\`\`js
+const distance = Math.hypot(300, 400)
+\`\`\`
+
+## 下次进山
+
+- 带上望远镜，去渡口看白鹭
+- 捎两包春茶，送给开船的老师傅
+
+回家后，再翻翻[中国植物志](https://www.iplant.cn/)，查一查那棵松树的名字。`;
+
+const bench = $('#try');
+const article = $('#article');
+const source = $('#source');
+const outline = $('#toggle-outline');
+const divider = $('#divider');
+const mobile = matchMedia('(max-width: 600px)');
+const hints = {
+  daily: '点击正文试写 · 刷新后重置', split: '右侧编辑源码 · 双击中线对半',
+  immersive: '点击正文试写 · 退出请按 Esc', wechat: '外链已转为文末脚注', card: '摘自文中引句或首段',
+};
+source.value = draft;
+let undoText = null;
+let mode = 'daily';
+function stats() {
+  const text = Array.from(article.children, block => block.textContent).join(' ');
+  const han = text.match(/\p{Script=Han}/gu)?.length || 0;
+  const words = text.replace(/\p{Script=Han}/gu, ' ').match(/[\p{L}\d]+/gu)?.length || 0;
+  const count = han + words;
+  $('#count').textContent = `${count} 字`;
+  const minutes = Math.ceil(count / 350);
+  $('#duration span').textContent = $('#duration').getAttribute('aria-pressed') === 'true' ? `预计阅读 ${minutes} 分钟` : '';
+}
+$('#duration').addEventListener('click', event => {
+  const button = event.currentTarget;
+  button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') !== 'true');
+  stats();
+});
+function resetUndo() {
+  undoText = null;
+  $('#typeset span').textContent = '一键排版';
+}
+function element(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// 只创建固定种类的节点，所有用户文字一律按纯文本插入。公众号不保留可点击的外链。
+function render(target, wechat = false) {
+  const lines = source.value.split('\n');
+  const fragment = document.createDocumentFragment();
+  const links = [];
+  const headings = [];
+  const editable = !wechat && mode !== 'split';
+  function sync() {
+    // 已合并的代码行保留原索引，保证后面的段落仍然写回对应位置。
+    source.value = lines.filter(line => line !== null).join('\n');
+    resetUndo();
+    stats();
+  }
+  function edit(node, update) {
+    if (!editable) return;
+    node.setAttribute('contenteditable', 'plaintext-only');
+    node.setAttribute('role', 'textbox');
+    node.setAttribute('aria-label', '编辑这段文字');
+    node.addEventListener('input', () => {
+      update(node.innerText);
+      sync();
+    });
+  }
+  function inline(node, text, update) {
+    const pattern = /\[([^\[\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`/g;
+    let last = 0;
+    const parts = [];
+    function part(tag, value, prefix = '', suffix = '') {
+      const child = element(tag, value);
+      const index = parts.push(prefix + value + suffix) - 1;
+      edit(child, next => {
+        parts[index] = prefix + next + suffix;
+        update(parts.join(''));
+      });
+      node.append(child);
+      return child;
+    }
+    for (const match of text.matchAll(pattern)) {
+      if (match.index > last) part('span', text.slice(last, match.index));
+      if (match[2]) {
+        if (wechat) {
+          links.push(match[2]);
+          node.append(match[1], element('sup', `[${links.length}]`));
+        } else {
+          const anchor = element('a', match[1]);
+          anchor.href = match[2];
+          anchor.target = '_blank';
+          anchor.rel = 'noopener noreferrer';
+          parts.push(match[0]);
+          node.append(anchor);
+        }
+      } else if (match[3]) part('strong', match[3], '**', '**');
+      else part('code', match[4], '`', '`');
+      last = match.index + match[0].length;
+    }
+    if (!last) {
+      node.textContent = text;
+      edit(node, update);
+    } else if (last < text.length) part('span', text.slice(last));
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const row = i;
+    if (line.startsWith('```')) {
+      const start = i + 1;
+      while (++i < lines.length && !lines[i].startsWith('```')) { /* 找到代码块末尾。 */ }
+      const end = i;
+      const pre = element('pre', lines.slice(start, end).join('\n'));
+      edit(pre, value => {
+        lines[row] = [line, value, ...(end < lines.length ? ['```'] : [])].join('\n');
+        lines.fill(null, start, end + 1);
+      });
+      fragment.append(pre);
+      continue;
+    }
+    if (line.startsWith('|') && /^\|[\s:|-]+\|$/.test(lines[i + 1])) {
+      const table = element('table');
+      for (; i < lines.length && lines[i].startsWith('|'); i++) {
+        if (i === row + 1) continue;
+        const index = i;
+        const fields = lines[index].replace(/^\||\|$/g, '').split('|').map(field => field.trim());
+        const tr = element('tr');
+        fields.forEach((field, n) => {
+          const td = element(index === row ? 'th' : 'td');
+          inline(td, field, value => {
+            fields[n] = value;
+            lines[index] = `| ${fields.join(' | ')} |`;
+          });
+          tr.append(td);
+        });
+        table.append(tr);
+      }
+      i--;
+      fragment.append(table);
+      continue;
+    }
+    const formula = line.match(/^\$\$(.+)\$\$$/);
+    if (formula) {
+      const block = element('div');
+      block.className = 'formula';
+      formula[1].split(/\^(\d+)/).forEach((text, n) => block.append(n % 2 ? element('sup', text) : text));
+      fragment.append(block);
+      continue;
+    }
+    const task = line.match(/^- \[([ xX])\] (.*)$/);
+    if (task) {
+      const item = element('div');
+      item.className = 'todo';
+      const checkbox = element('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = task[1] !== ' ';
+      checkbox.disabled = wechat;
+      checkbox.setAttribute('aria-label', task[2]);
+      const label = element('span');
+      const update = () => { lines[row] = `- [${checkbox.checked ? 'x' : ' '}] ${task[2]}`; };
+      checkbox.addEventListener('change', () => { update(); sync(); });
+      inline(label, task[2], value => { task[2] = value; update(); });
+      item.append(checkbox, label);
+      fragment.append(item);
+      continue;
+    }
+    if (line.startsWith('- ')) {
+      const list = element('ul');
+      while (i < lines.length && /^- (?!\[[ xX]\] )/.test(lines[i])) {
+        const index = i++;
+        const item = element('li');
+        inline(item, lines[index].slice(2), value => { lines[index] = `- ${value}`; });
+        list.append(item);
+      }
+      i--;
+      fragment.append(list);
+      continue;
+    }
+    const prefix = line.match(/^(?:#{1,6}|>) /)?.[0] || '';
+    const tag = prefix.startsWith('#') ? (prefix === '# ' ? 'h2' : 'h3') : prefix ? 'blockquote' : 'p';
+    const block = element(tag);
+    inline(block, line.slice(prefix.length), value => { lines[row] = prefix + value; });
+    if (tag.startsWith('h')) headings.push(block);
+    fragment.append(block);
+  }
+  if (wechat && links.length) {
+    const list = element('ol');
+    for (const link of links) list.append(element('li', link));
+    fragment.append(element('h3', '参考链接'), list);
+  }
+  if (!fragment.childElementCount && editable) {
+    const blank = element('p');
+    edit(blank, value => { lines[0] = value; });
+    fragment.append(blank);
+  }
+  target.replaceChildren(fragment);
+  if (!wechat) {
+    stats();
+    if (mode === 'daily') updateOutline(headings);
+  }
+}
+function toggleOutline(visible) {
+  outline.setAttribute('aria-expanded', visible);
+}
+outline.addEventListener('click', () => toggleOutline(outline.getAttribute('aria-expanded') !== 'true'));
+mobile.addEventListener('change', () => toggleOutline(!mobile.matches));
+function updateOutline(headings) {
+  const links = headings.map(heading => {
+    const button = element('button', heading.textContent || '未命名章节');
+    if (heading.tagName === 'H2') button.className = 'title';
+    button.addEventListener('click', () => {
+      article.scrollTop = heading.offsetTop - 24;
+      if (mobile.matches) toggleOutline(false);
+    });
+    heading.addEventListener('input', () => { button.textContent = heading.textContent || '未命名章节'; });
+    return button;
+  });
+  $('#headings').replaceChildren(...links);
+  article.onscroll = () => {
+    let active = 0;
+    headings.forEach((heading, n) => { if (heading.offsetTop <= article.scrollTop + 55) active = n; });
+    links.forEach((link, n) => link.setAttribute('aria-current', n === active));
+  };
+  article.onscroll();
+}
+
+function format(text) {
+  let code = false;
+  return text.split('\n').map(line => {
+    if (line.startsWith('```')) code = !code;
+    if (code || /^(?:```|\$\$)/.test(line)) return line;
+    return line.split(/(`[^`]*`|https?:\/\/[^\s)]+|<[^>]*>)/g).map((part, n) => n % 2 ? part : part
+      .replace(/(\p{Script=Han})([a-zA-Z0-9])/gu, '$1 $2')
+      .replace(/([a-zA-Z0-9])(\p{Script=Han})/gu, '$1 $2')
+      .replace(/(\p{Script=Han})[ \t]*([,.!?:;])(?=\p{Script=Han}|\s|$)/gu, (_, word, punctuation) => word + '，。！？：；'[',.!?:;'.indexOf(punctuation)])
+    ).join('');
+  }).join('\n');
+}
+$('#typeset').addEventListener('click', () => {
+  if (undoText !== null) {
+    source.value = undoText;
+    resetUndo();
+    notify('已撤回排版');
+  } else {
+    const formatted = format(source.value);
+    if (formatted === source.value) return notify('标点和空格已经整齐');
+    undoText = source.value;
+    source.value = formatted;
+    $('#typeset span').textContent = '撤回排版';
+    notify('已整理标点和空格');
+  }
+  render(article);
+  if (mode === 'wechat') render($('#preview'), true);
+});
+source.addEventListener('input', () => {
+  resetUndo();
+  render(article);
+});
+
+function resizeSplit(value) {
+  const ratio = Math.round(Math.max(28, Math.min(72, value)));
+  bench.style.setProperty('--split', `${ratio}%`);
+  divider.setAttribute('aria-valuenow', ratio);
+}
+divider.addEventListener('pointerdown', event => {
+  if (event.button !== 0) return;
+  divider.setPointerCapture(event.pointerId);
+});
+divider.addEventListener('pointermove', event => {
+  if (!divider.hasPointerCapture(event.pointerId)) return;
+  const left = article.getBoundingClientRect().left;
+  resizeSplit((event.clientX - left) * 100 / (source.getBoundingClientRect().right - left));
+});
+divider.addEventListener('dblclick', () => resizeSplit(50));
+divider.addEventListener('keydown', event => {
+  const current = Number(divider.getAttribute('aria-valuenow'));
+  const next = { ArrowLeft: current - 2, ArrowRight: current + 2, Home: 28, End: 72, Enter: 50 }[event.key];
+  if (next !== undefined) { event.preventDefault(); resizeSplit(next); }
+});
+
+const canvas = $('canvas');
+function drawCard() {
+  const style = getComputedStyle(root);
+  const color = name => style.getPropertyValue(`--ui-${name}`).trim();
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(2, 0, 0, 2, 0, 0);
+  ctx.fillStyle = color('bg');
+  ctx.fillRect(0, 0, 360, 300);
+  ctx.fillStyle = color('accent');
+  ctx.fillRect(297, 0, 20, 46);
+  ctx.font = 'bold 62px Georgia';
+  ctx.fillText('“', 32, 77);
+  ctx.font = `600 21px ${style.getPropertyValue('--font-editor')}`;
+  ctx.fillStyle = color('heading');
+  const excerpt = article.querySelector('blockquote')?.textContent || article.querySelector('p')?.textContent || article.textContent;
+  let line = '';
+  let y = 110;
+  for (const char of excerpt) {
+    if (ctx.measureText(line + char).width > 288) {
+      if (y >= 215) { line = line.slice(0, -1) + '…'; break; }
+      ctx.fillText(line, 36, y);
+      line = '';
+      y += 35;
+    }
+    line += char;
+  }
+  ctx.fillText(line, 36, y);
+  ctx.fillStyle = color('accent');
+  ctx.fillRect(36, 241, 34, 2);
+  ctx.font = `14px ${style.getPropertyValue('--font-ui')}`;
+  ctx.fillText(article.querySelector('h2')?.textContent || 'Blue Editor', 36, 272, 285);
+  canvas.setAttribute('aria-label', `金句卡片：${excerpt.slice(0, 70)}`);
+}
+document.addEventListener('skinchange', () => { if (mode === 'card') drawCard(); });
+$('#save').addEventListener('click', () => {
+  canvas.toBlob(blob => {
+    if (!blob) return notify('未能生成图片，请重试');
+    const link = element('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'Blue Editor 金句.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  }, 'image/png');
+});
+function changeMode(next) {
+  mode = next;
+  bench.dataset.mode = mode;
+  $('#hint').textContent = hints[mode];
+  for (const button of $$('.modes button')) button.setAttribute('aria-pressed', button.dataset.mode === mode);
+  article.onscroll = null;
+  render(article);
+  if (mode === 'wechat') render($('#preview'), true);
+  if (mode === 'card') drawCard();
+}
+for (const button of $$('.modes button')) button.addEventListener('click', () => changeMode(button.dataset.mode));
+bench.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && mode === 'immersive') changeMode('daily');
+  if (event.key === 'F11') {
+    event.preventDefault();
+    changeMode(mode === 'immersive' ? 'daily' : 'immersive');
+  }
+});
+toggleOutline(!mobile.matches);
+changeMode('daily');
