@@ -20,6 +20,8 @@ import {
 } from './ui/sidebarState';
 import { editorJsonToMarkdown, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
 import { attachSplitResizer, createSplitScroll } from './ui/splitScroll';
+import { prepareSplitDiagrams, type SplitDiagrams } from './ui/splitDiagrams';
+import { checkDiagramDate, scheduleDiagramThemeRead } from './services/mermaidTheme';
 import { createImmersivePeek, extractPeekTargets, type PeekTarget } from './ui/immersivePeek';
 import { sourceMirror } from './ui/sourceMirror';
 import { applyCnTypographyToEditor, countDocumentWords } from './services/typography';
@@ -415,9 +417,27 @@ function bindStage() {
   for (const el of [panes, $('editor-stage'), $('primary-pane'), $('external-change-banner')]) resize.observe(el);
   window.addEventListener('resize', refreshLayout);
   document.fonts?.addEventListener('loadingdone', blueEd.refreshFloatingTools);
-  const appearance = new MutationObserver(blueEd.refreshFloatingTools);
+  const appearance = new MutationObserver(() => {
+    blueEd.refreshFloatingTools();
+    scheduleDiagramThemeRead();
+  });
   appearance.observe(document.documentElement, { attributes: true, attributeFilter: ['data-skin', 'style'] });
   appearance.observe(document.head, { childList: true, subtree: true, characterData: true });
+  const scheme = window.matchMedia?.('(prefers-color-scheme: dark)');
+  if (scheme?.addEventListener) scheme.addEventListener('change', scheduleDiagramThemeRead);
+  else scheme?.addListener(scheduleDiagramThemeRead);
+  window.addEventListener('focus', checkDiagramDate);
+  for (const pane of [richScroll, $('split-preview')]) {
+    pane.addEventListener('blue-diagram-layout', splitScroll.invalidate);
+  }
+  window.addEventListener('pagehide', event => {
+    if (event.persisted) return;
+    resetSplit();
+    appearance.disconnect();
+    if (scheme?.removeEventListener) scheme.removeEventListener('change', scheduleDiagramThemeRead);
+    else scheme?.removeListener(scheduleDiagramThemeRead);
+    window.removeEventListener('focus', checkDiagramDate);
+  });
   richScroll.addEventListener('focusin', () => { lastSource = null; });
   for (const src of [primarySource, splitSource]) {
     src.addEventListener('focus', () => { lastSource = src; });
@@ -580,6 +600,8 @@ initFileTree({
 } satisfies FileTreeDeps);
 
 initFindAndCmd({
+  getActiveSourceInput: currentSource,
+  getActiveTabId: () => activeTabId,
   toggleImmersive, togglePeek, setImmersiveWing,
   resetSplitRatio: () => splitResizer.reset(true),
   isSourceMode: () => sourceMode,
@@ -1804,6 +1826,7 @@ function toggleSourceMode(): void {
   resetSplit();
   original = undefined;
   sourceMode = !sourceMode;
+  if (sourceMode) blueEd.pauseDiagrams();
   $('btn-source').classList.toggle('active', sourceMode);
   $('wysiwyg-scroll').classList.toggle('hidden', sourceMode);
   const srcEl = $<HTMLTextAreaElement>('source-editor');
@@ -1839,6 +1862,7 @@ function toggleSplitPane(force?: boolean): void {
   refreshLayout();
 }
 
+let splitDiagrams: SplitDiagrams | null = null;
 let splitTimer = 0, splitDeadline = 0, composing = false;
 function clearSplitTimers() {
   window.clearTimeout(splitTimer);
@@ -1846,6 +1870,8 @@ function clearSplitTimers() {
   splitTimer = splitDeadline = 0;
 }
 function resetSplit() {
+  splitDiagrams?.dispose();
+  splitDiagrams = null;
   immersivePeek.closeQuickMenu();
   clearSplitTimers();
   composing = false;
@@ -1890,8 +1916,16 @@ function syncSplitPane(): void {
   } else {
     const path = getActiveTab()?.path ?? null;
     const rendered = renderSplitPreview(md, src => resolveImageDisplaySrc(src, path));
-    prev.replaceChildren(rendered.fragment);
     anchors = rendered.anchors;
+    const tabId = activeTabId;
+    const next: SplitDiagrams = prepareSplitDiagrams(rendered.fragment, anchors, splitDiagrams, {
+      tabId, preview: prev,
+      isCurrent: () => splitDiagrams === next && splitOpen && sourceMode && activeTabId === tabId,
+    });
+    splitDiagrams?.dispose();
+    splitDiagrams = next;
+    prev.replaceChildren(rendered.fragment);
+    next.start();
   }
   if (settings.splitSyncScroll === false) return;
   const lines = sourceMode ? [] : original?.doc === blueEd.editor.state.doc
@@ -2168,7 +2202,10 @@ function bindEvents(): void {
 
   const saveOnBlur = () => tabs.forEach(triggerAuto);
   window.addEventListener('blur', saveOnBlur);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) saveOnBlur(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) saveOnBlur();
+    else checkDiagramDate();
+  });
   // 浏览器预览仍保留关闭提示，桌面端由窗口关闭请求统一处理。
   window.addEventListener('beforeunload', (e) => {
     if (isClosingWindow) return;

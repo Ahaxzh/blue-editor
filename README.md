@@ -6,7 +6,7 @@
 
 <p align="center">
   轻快的本地 Markdown 编辑器，所见即所得，写完就能排版发布<br>
-  Tauri 2 + Rust + ProseMirror · 安装包不到 3 MB · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · 安装包约 3.3 MB · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 
 ## 核心特性
 
-Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写。它使用系统自带的浏览器内核，原生桌面安装包不到 3 MB。
+Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写。它使用系统自带的浏览器内核，原生桌面安装包约 3.3 MB。
 
 ### 两种写作模式
 
@@ -62,6 +62,7 @@ Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写�
 
 - **本地时光机**：自动保存草稿，最多保留 100 份历史快照。恢复前可以逐行对比增删内容。编辑器也会留意其他程序对文件的修改。
 - **所见即所得**：输入 `/` 插入内容块，选中文字即可添加链接。KaTeX 实时预览公式，代码块支持语法高亮。中文标点和空格可以一键整理，按 `Ctrl+Z` 整批撤回。
+- **原生 Mermaid 图表**：在文档里直接写 `` ```mermaid `` 代码块，就能画出流程图、时序图、状态图、类图、ER 图、甘特图、思维导图、Git 分支图和饼图 9 种常用图表，也可以从斜杠菜单 `/` 或命令面板 `Ctrl+K` 一键插入示例。图表按需加载，打开不含图表的文档时依然轻量秒开，配色会跟着青瓷、笺纸、刊物、深靛、玄石、松烟 6 套皮肤和系统深浅模式自动切换；支持导出图片、PDF、独立 HTML 和 Word。
 - **一稿多发**：先在 375 px 宽的手机视图里检查排版，再一键复制到微信公众号、知乎或掘金。公众号版会把外链转成脚注。选中一段话还能生成 2× 高清 PNG 金句卡片，方便发到小红书或朋友圈。
 - **导出文件**：无需安装 Office 或 Pandoc，直接导出 Word（`.docx`）、单文件 HTML 或不带页眉页脚的 PDF。
 
@@ -162,13 +163,13 @@ npm run tauri:release       # 签名发布构建
 <details>
 <summary><b>v1.0 vs v0.5.6：架构升级与性能对比</b></summary>
 
-从 `Electron + Vditor` 迁移到 `Tauri 2 + ProseMirror`：安装包由约 111 MB 降至不到 3 MB；175 KB 文档载入从约 5000 ms 降至 283–435 ms，单键延迟约 4 ms。
+从 `Electron + Vditor` 迁移到 `Tauri 2 + ProseMirror`：安装包由约 111 MB 降至约 3.3 MB；175 KB 文档载入从约 5000 ms 降至 283–435 ms，单键延迟约 4 ms。
 
 ![性能与体积对比](docs/benchmark-compare.svg)
 
 ![架构与核心体验跃迁](docs/capability-upgrade.svg)
 
-旧版仍保留 Mermaid / ECharts / Pandoc 学术格式导入导出等重能力；当前版本聚焦核心写作速度、现代交互与轻量分发。
+旧版保留过 ECharts / Pandoc 学术格式导入导出等重能力；当前版本在保持轻量秒开的同时，已原生支持数学公式与 9 种常用 Mermaid 图表。
 
 </details>
 <details>

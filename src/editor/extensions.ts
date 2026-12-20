@@ -1,7 +1,11 @@
 // 定制 ProseMirror / TipTap 扩展：KaTeX 行内/块级公式、Callout 提示框、增强代码块、可拖拽缩放图片、专业多格式剪贴板
 
 import { type Command, Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
-import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
+import { textblockTypeInputRule } from '@tiptap/core';
+import CodeBlockLowlight, { type CodeBlockLowlightOptions } from '@tiptap/extension-code-block-lowlight';
+import { inTableCell } from './mermaidInsert';
+import { isMermaidLanguage } from '../services/mermaid';
+import { createDiagramBlock, type DiagramBlock, type DiagramOptions } from './mermaidView';
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 import { closeHistory, redo, undo } from '@tiptap/pm/history';
 import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
@@ -13,6 +17,8 @@ import { decodeRawHtmlB64, isAllowedImage, renderRawHtmlPreview } from '../servi
 import { iconSvg } from '../utils/icons';
 
 export const lowlight = createLowlight(common);
+lowlight.registerAlias('plaintext', 'mermaid');
+const languageName = (lang: string) => isMermaidLanguage(lang) ? 'Mermaid 流程图' : lang || 'plain text';
 
 const CODE_LANGS = [
   '',
@@ -38,6 +44,7 @@ const CODE_LANGS = [
   'kotlin',
   'sql',
   'markdown',
+  'mermaid',
   'xml',
   'plaintext',
 ];
@@ -466,7 +473,18 @@ export const Callout = Node.create({
 let activeCodeLangClose: (() => void) | null = null;
 
 /** 增强代码块：轻量 lowlight 语法高亮 + 可搜索语言弹窗 + 永远复制干净纯代码的一键复制按钮 */
-export const EnhancedCodeBlock = CodeBlockLowlight.extend({
+export const EnhancedCodeBlock = CodeBlockLowlight.extend<CodeBlockLowlightOptions & DiagramOptions>({
+  addInputRules() {
+    return [...(this.parent?.() ?? []), textblockTypeInputRule({
+      find: /^(?:```|~~~)(mermaid)\s$/i,
+      type: this.type,
+      getAttributes: match => ({ language: match[1] }),
+    })].map(rule => new InputRule({
+      find: rule.find,
+      handler: props => isMermaidLanguage(props.match[1]) && inTableCell(props.state.selection.$from)
+        ? null : rule.handler(props),
+    }));
+  },
   addNodeView() {
     return ({ node, editor, getPos }) => {
       let currentNode = node;
@@ -498,7 +516,7 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       langBtn.append(langLabel, langChevron);
 
       const syncLangBtnText = (lang: string) => {
-        langLabel.textContent = lang || 'plain text';
+        langLabel.textContent = languageName(lang);
       };
       syncLangBtnText(String(node.attrs.language || ''));
 
@@ -517,7 +535,7 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
 
       const getAllLangs = (): string[] => {
         const cur = String(currentNode.attrs.language || '');
-        return cur && !CODE_LANGS.includes(cur) ? [cur, ...CODE_LANGS] : CODE_LANGS;
+        return cur && !isMermaidLanguage(cur) && !CODE_LANGS.includes(cur) ? [cur, ...CODE_LANGS] : CODE_LANGS;
       };
 
       const updateOptionHighlight = () => {
@@ -545,9 +563,15 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       const closeCurrent = () => closeMenu(false);
 
       const applyLanguage = (lang: string) => {
-        const pos = typeof getPos === 'function' ? getPos() : null;
-        closeMenu(true);
-        if (pos === null || pos === undefined) return;
+        const pos = getPos();
+        closeMenu(false);
+        if (pos == null || !editor.isEditable || lang === (currentNode.attrs.language || '')
+          || (lang === 'mermaid' && isMermaidLanguage(currentNode.attrs.language))) return;
+        if (isMermaidLanguage(lang) && inTableCell(editor.state.doc.resolve(pos))) {
+          editor.view.dom.dispatchEvent(new Event('blue-diagram-insert-failed'));
+          return;
+        }
+        editor.view.focus();
         editor.view.dispatch(
           editor.state.tr.setNodeMarkup(pos, undefined, { ...currentNode.attrs, language: lang })
         );
@@ -556,14 +580,14 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       const renderOptions = (query: string) => {
         langMenu.querySelectorAll('.code-lang-opt').forEach((el) => el.remove());
         const q = query.trim().toLowerCase();
-        const curLang = String(currentNode.attrs.language || '');
+        const curLang = isMermaidLanguage(currentNode.attrs.language) ? 'mermaid' : String(currentNode.attrs.language || '');
         const base = getAllLangs();
         filteredLangs = q
-          ? base.filter((l) => (l || 'plain text').toLowerCase().includes(q))
+          ? base.filter(l => (l === 'mermaid' ? 'mermaid 流程图 图表' : languageName(l).toLowerCase()).includes(q))
           : base;
 
         // 若用户输入了列表中没有的语言名称，允许直接按输入应用
-        if (q && !filteredLangs.includes(q)) {
+        if (q && !/\p{Script=Han}/u.test(q) && !filteredLangs.includes(q)) {
           filteredLangs = [...filteredLangs, q];
         }
 
@@ -579,7 +603,7 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
           opt.style.flexShrink = '0';
           opt.setAttribute('role', 'option');
           opt.setAttribute('aria-selected', String(l === curLang));
-          opt.textContent = l || 'plain text';
+          opt.textContent = languageName(l);
           opt.addEventListener('mousedown', (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -617,6 +641,7 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       langBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (!editor.isEditable) return;
         if (menuOpen) closeMenu(false);
         else openMenu();
       });
@@ -655,6 +680,7 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'code-copy-btn';
+      copyBtn.setAttribute('aria-label', '复制代码');
       const setCopyState = (state: 'idle' | 'ok' | 'err') => {
         if (state === 'ok') {
           copyBtn.innerHTML = `${iconSvg('check', 13)}<span>已复制</span>`;
@@ -689,18 +715,37 @@ export const EnhancedCodeBlock = CodeBlockLowlight.extend({
       pre.appendChild(code);
       dom.append(head, pre);
 
+      let diagram: DiagramBlock | undefined;
+      const syncDiagram = (first: boolean) => {
+        const lang = currentNode.attrs.language;
+        if (isMermaidLanguage(lang)) {
+          if (diagram) diagram.update(currentNode.textContent, lang);
+          else diagram = createDiagramBlock(editor, getPos, dom, head, pre, this.options, currentNode.textContent, lang, !first);
+        } else if (diagram) {
+          closeCurrent();
+          diagram.destroy();
+          diagram = undefined;
+        }
+      };
+      syncDiagram(true);
+      const control = (target: globalThis.Node) => head.contains(target)
+        || (target instanceof Element && !!target.closest('.blue-diagram, .blue-diagram-status'));
       return {
         dom,
         contentDOM: code,
-        stopEvent: (event) => !!(event.target as HTMLElement | null)?.closest('.code-block-head'),
-        ignoreMutation: (mutation) => head.contains(mutation.target),
+        stopEvent: event => event.target instanceof globalThis.Node && control(event.target),
+        ignoreMutation: m => m.type !== 'selection' && !code.contains(m.target) && (control(m.target)
+          || (m.type === 'attributes' && ((m.target === pre && m.attributeName === 'hidden')
+            || (m.target === dom && ['class', 'data-blue-diagram'].includes(m.attributeName || ''))))),
         update(updatedNode) {
           if (updatedNode.type.name !== 'codeBlock') return false;
           currentNode = updatedNode;
+          syncDiagram(false);
           syncLangBtnText(String(updatedNode.attrs.language || ''));
           return true;
         },
         destroy() {
+          diagram?.destroy();
           window.clearTimeout(resetTimer);
           closeMenu(false);
         },

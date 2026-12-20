@@ -443,6 +443,7 @@ function serializeTable(node: JSONContent): string {
           return separator + serializeInline(child.content, true);
         })
         .join('')
+        .replace(/\r\n?|\n/g, '<br>')
         .replace(/\|/g, '\\|')
         .trim();
       return inner;

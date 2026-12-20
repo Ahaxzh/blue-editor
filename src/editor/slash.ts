@@ -1,6 +1,7 @@
 // 斜杠块命令菜单（/）：支持中文、英文、拼音快速检索与全键盘导航
 
 import type { Editor } from '@tiptap/core';
+import { insertMermaid } from './mermaidInsert';
 import { iconSvg, type IconName } from '../utils/icons';
 
 interface SlashItem {
@@ -49,6 +50,15 @@ const SLASH_ITEMS: SlashItem[] = [
     kbd: '```',
     keywords: 'code block 代码块 daima',
     run: (ed) => ed.chain().focus().toggleCodeBlock().run(),
+  },
+  {
+    id: 'mermaid',
+    icon: 'code',
+    title: 'Mermaid 流程图',
+    desc: '改几行文字，就能画一张图',
+    kbd: '```mermaid',
+    keywords: 'mermaid flowchart graph 图表 流程图 liuchengtu',
+    run: insertMermaid,
   },
   {
     id: 'table',
@@ -249,6 +259,10 @@ export class SlashMenuController {
     if (!item || !this.range) return;
     const { from, to } = this.range;
     this.close();
+    if (item.id === 'mermaid') {
+      insertMermaid(this.editor, { from, to });
+      return;
+    }
     this.editor.chain().focus().deleteRange({ from, to }).run();
     item.run(this.editor);
   }

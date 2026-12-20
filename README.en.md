@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, local Markdown editor for WYSIWYG writing and publishing<br>
-  Tauri 2 + Rust + ProseMirror · Installer under 3 MB · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · ~3.3 MB Installer · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 
 ## Features
 
-Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer under 3 MB.
+Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.3 MB.
 
 ### Two writing modes
 
@@ -62,6 +62,7 @@ The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物)
 
 - **Local history**: Blue Editor saves drafts automatically, keeps up to 100 snapshots, and watches for changes made by other apps. Compare edits line by line before restoring a version.
 - **WYSIWYG editing**: Type `/` to insert a block or select text to add a link. Preview equations live with KaTeX and read code with syntax highlighting. Fix Chinese punctuation and spacing in one click, then undo the entire pass with `Ctrl+Z`.
+- **Native Mermaid diagrams**: Write a `` ```mermaid `` code block directly in your document to draw 9 common diagram types, including flowcharts, sequence diagrams, state diagrams, class diagrams, ER diagrams, Gantt charts, mind maps, Git graphs, and pie charts. You can also insert ready-made examples from the `/` menu or the `Ctrl+K` command palette. Diagrams load on demand, so documents without diagrams stay light and open instantly, and their colors follow all six themes as well as the system light/dark mode. Diagrams can be exported to images, PDF, single-file HTML, and Word.
 - **Publish across platforms**: Check the layout in a 375 px mobile preview, then copy formatted text for WeChat Official Accounts, Zhihu, or Juejin in one click. The WeChat format turns external links into footnotes. Turn a selection into a 2× PNG quote card for Xiaohongshu or WeChat Moments.
 - **Export**: Save as Word (`.docx`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required.
 
@@ -162,13 +163,13 @@ See [RELEASE_UPDATER.md](RELEASE_UPDATER.md) for release signing and updater con
 <details>
 <summary><b>v1.0 vs v0.5.6: architecture upgrade and performance comparison</b></summary>
 
-Migrated from `Electron + Vditor` to `Tauri 2 + ProseMirror`: the installer shrank from about 111 MB to under 3 MB, a 175 KB document now loads in 283–435 ms instead of about 5000 ms, and per-key latency is about 4 ms.
+Migrated from `Electron + Vditor` to `Tauri 2 + ProseMirror`: the installer shrank from about 111 MB to ~3.3 MB, a 175 KB document now loads in 283–435 ms instead of about 5000 ms, and per-key latency is about 4 ms.
 
 ![Performance and size comparison](docs/benchmark-compare.svg)
 
 ![Architecture and core experience upgrade](docs/capability-upgrade.svg)
 
-The older version retains heavier features such as Mermaid / ECharts and Pandoc-based academic import/export. The current version focuses on core writing speed, modern interactions, and lightweight distribution.
+The older version included heavier features such as ECharts and Pandoc-based academic import/export. The current version keeps startup light and fast while natively supporting math equations and 9 common Mermaid diagram types.
 
 </details>
 <details>

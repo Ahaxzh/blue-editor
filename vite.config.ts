@@ -26,6 +26,19 @@ export default defineConfig({
       ignored: ['**/src-tauri/**'],
     },
   },
+  worker: {
+    format: 'es',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const pkg = id.replace(/\\/g, '/').match(/(?:^|\/)node_modules\/@mermaid-js\/([^/]+)\//)?.[1];
+          if (!pkg) return;
+          if (['core', 'shared', 'mermaid-base'].includes(pkg)) return 'mermaid-core';
+          if (pkg.startsWith('diagram-')) return `mermaid-${pkg.slice(8)}`;
+        },
+      },
+    },
+  },
   build: {
     target: 'es2022',
     minify: 'esbuild',

@@ -1,6 +1,8 @@
 // 页内查找替换条 + Ctrl+K 万能命令面板（含皮肤预览与取消恢复）
 
+import MarkdownIt from 'markdown-it';
 import type { Editor } from '@tiptap/core';
+import { insertMermaid, MERMAID_EXAMPLE } from '../editor/mermaidInsert';
 import { sourceMirror } from './sourceMirror';
 import { wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
@@ -33,6 +35,8 @@ import {
 import { openUpdateDialog } from './updateDialog';
 
 export interface FindCmdDeps {
+  getActiveSourceInput?: () => HTMLTextAreaElement | null;
+  getActiveTabId?: () => string;
   isSourceMode: () => boolean;
   getEditorHost: () => {
     editor: Editor;
@@ -226,6 +230,7 @@ function replaceAllHits(): void {
   else editor.view.dispatch(tr);
   d().showToast(`已替换 ${findHits.length} 处${src ? '' : '（可按 Ctrl+Z 撤销）'}`);
   rebuildFindHits(term);
+  if (findHits.length) showFindMatch(null);
 }
 
 // ---------- Ctrl+K 万能命令面板 ----------
@@ -267,6 +272,63 @@ function updateCmdSelection(nextIdx: number): void {
   syncCmdPreviewAtSelection();
 }
 
+const sourceParser = new MarkdownIt({ html: true });
+function insertSourceDiagram(src: HTMLTextAreaElement, at: number) {
+  const value = src.value;
+  const line = value.slice(0, at).split('\n').length - 1;
+  // 解析副本多加一个换行，末尾空行也要计入未闭合围栏。插入位置仍按原文计算。
+  const tokens = sourceParser.parse(value + '\n', {});
+  const fence = tokens.find(t => t.type === 'fence' && t.map && t.map[0] <= line && line < t.map[1]);
+  if (fence?.map) {
+    const [start, end] = fence.map;
+    const lines = value.split('\n');
+    const close = /^[\t >]*(`{3,}|~{3,})[\t ]*$/.exec(lines[end - 1]);
+    if (!close?.[1].startsWith(fence.markup) || fence.content.split('\n').length !== end - start - 1) {
+      return d().showToast('请先补上代码块结尾');
+    }
+    at = lines.slice(0, end).join('\n').length;
+  }
+  const before = value.slice(0, at), after = value.slice(at);
+  const prefix = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+  const suffix = !after || after.startsWith('\n\n') ? '' : after.startsWith('\n') ? '\n' : '\n\n';
+  const text = prefix + '```mermaid\n' + MERMAID_EXAMPLE + '```' + suffix;
+  src.focus({ preventScroll: true });
+  src.setSelectionRange(at, at);
+  let notified = false;
+  const received = () => { notified = true; };
+  src.addEventListener('input', received);
+  try {
+    document.execCommand?.('insertText', false, text);
+  } catch { /* 部分 WebView 不支持原生插入，下面按实际内容补写。 */ }
+  finally { src.removeEventListener('input', received); }
+  if (src.value === value) src.setRangeText(text, at, at, 'end');
+  if (!notified) src.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function activeSource() {
+  return d().getActiveSourceInput?.() ?? (d().isSourceMode() ? $<HTMLTextAreaElement>('source-editor') : null);
+}
+
+// 对话框拿走焦点之前记住编辑位置，筛选时始终沿用同一份快照。
+function captureInsertion() {
+  const tab = d().getActiveTabId?.();
+  const src = activeSource();
+  const value = src?.value, end = src?.selectionEnd;
+  const { editor } = d().getEditorHost();
+  const { doc, selection } = editor.state;
+  return () => {
+    if (tab !== d().getActiveTabId?.() || src !== activeSource()
+      || (src ? value !== src.value : editor !== d().getEditorHost().editor || doc !== editor.state.doc
+        || !selection.eq(editor.state.selection))) {
+      return d().showToast('正文已变化，请重新选择插入位置');
+    }
+    if (src) {
+      if (!src.disabled && !src.readOnly) insertSourceDiagram(src, end!);
+    } else insertMermaid(editor);
+  };
+}
+let insertAtOpening: () => void;
+
 function collectCommands(): CmdEntry[] {
   const settings = d().getSettings();
   const host = d().getEditorHost();
@@ -291,6 +353,7 @@ function collectCommands(): CmdEntry[] {
     { title: '在底栏显示预计阅读时间', sub: settings.showReadingTime === false ? '点击显示' : '点击隐藏', run: () => setReadingTime(settings.showReadingTime === false) },
     { title: '自动保存', sub: wasSettingsLoadFailed() ? '设置读取失败，本次暂停' : settings.autoSave === false ? '点击开启' : '点击关闭', run: () => setAutoSave(settings.autoSave === false) },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
+    { title: '插入 Mermaid 流程图', sub: '图表 · flowchart', run: insertAtOpening },
     { title: '中文排版一键修正', sub: '自动加空格/全角标点，支持 Ctrl+Z 撤回', kbd: 'Ctrl+Shift+T', run: () => d().runCnTypography() },
     { title: '搜索整个文件夹', sub: '在当前文件夹中查找文字', kbd: 'Ctrl+Shift+F', run: () => { d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); } },
     { title: '版本时光机', sub: '查看历史快照与红绿对比', run: () => void openHistoryDialog() },
@@ -377,6 +440,7 @@ function collectCommands(): CmdEntry[] {
 }
 
 export function openCmdPalette(initialQuery = ''): void {
+  insertAtOpening = captureInsertion();
   closeSkinPopover();
   closeTreeContextMenu();
   const dlg = $<HTMLDialogElement>('cmd-dialog');

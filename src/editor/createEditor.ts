@@ -1,7 +1,8 @@
 // 编辑器组装工厂：整合 TipTap 真所见即所得内核、图片自动压缩落盘、专注/打字机模式与大纲提取
 
 import { createDocument, Editor, type Range } from '@tiptap/core';
-import { closeHistory } from '@tiptap/pm/history';
+import { closeHistory, isHistoryTransaction } from '@tiptap/pm/history';
+import { ReplaceStep } from '@tiptap/pm/transform';
 import { EditorState, Plugin, PluginKey, Selection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
@@ -24,6 +25,10 @@ import {
   refreshEditorImages,
   SmartClipboard,
 } from './extensions';
+import { inTableCell } from './mermaidInsert';
+import { isMermaidLanguage } from '../services/mermaid';
+import { readDiagramTheme } from '../services/mermaidTheme';
+import type { DiagramBlock } from './mermaidView';
 import { SlashMenuController } from './slash';
 import { BubbleToolbarController, TableToolbarController } from './table-bar';
 import { bridge, type AppSettings } from '../services/bridge';
@@ -111,6 +116,25 @@ async function compressImageIfNeeded(file: File): Promise<{ name: string; bytes:
   }
 }
 
+const tableDiagramMessage = '请把光标移到正文再粘贴图表';
+
+function containsDiagram(data: DataTransfer): boolean {
+  const vscode = data.getData('vscode-editor-data');
+  if (vscode) {
+    try {
+      if (isMermaidLanguage(JSON.parse(vscode)?.mode)) return true;
+    } catch { /* 元数据损坏时继续检查纯文本和 HTML。 */ }
+  }
+  if (/^[\t ]*(?:`{3,}|~{3,})[\t ]*mermaid(?:[\t ]|$)/im.test(data.getData('text/plain'))) return true;
+  const html = data.getData('text/html');
+  if (!html) return false;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  if (template.content.querySelector('[data-blue-diagram="mermaid"]')) return true;
+  return [...template.content.querySelectorAll('code, pre, pre > :first-child')].some(code =>
+    [...code.classList].some(name => name.startsWith('language-') && isMermaidLanguage(name.slice(9))));
+}
+
 export function createBlueEditor(opts: EditorHostOptions) {
   let slashCtrl: SlashMenuController;
   let tableCtrl: TableToolbarController;
@@ -183,7 +207,30 @@ export function createBlueEditor(opts: EditorHostOptions) {
   function cancelPendingRawHtmlEdits() {
     for (const edit of rawHtmlEdits) edit.cancel();
   }
+  const diagramViews = new WeakMap<HTMLElement, DiagramBlock>();
+  const diagrams = new Set<DiagramBlock>();
+  let loading = false, paused = false;
+  let found: DiagramBlock | undefined;
+  function blockAt(pos: number) {
+    const $pos = editor.state.doc.resolve(pos);
+    if ($pos.parent.type.name !== 'codeBlock') return;
+    const dom = editor.view.nodeDOM($pos.before());
+    if (dom instanceof HTMLElement) return diagramViews.get(dom);
+  }
+  function pauseDiagrams() {
+    paused = true;
+    found = undefined;
+    for (const block of diagrams) block.pause();
+  }
+  function endDocumentLoad(reset: boolean) {
+    loading = paused = false;
+    if (!diagrams.size) return;
+    const theme = readDiagramTheme();
+    for (const block of diagrams) block.resume(reset, theme);
+  }
   function beginDocumentLoad() {
+    loading = true;
+    pauseDiagrams();
     cancelPendingRawHtmlEdits();
     documentGeneration++;
     generation++;
@@ -259,7 +306,20 @@ export function createBlueEditor(opts: EditorHostOptions) {
       StarterKit.configure({
         codeBlock: false,
       }),
-      EnhancedCodeBlock,
+      EnhancedCodeBlock.configure({
+        getTabId: opts.getTabId,
+        getGeneration: () => documentGeneration,
+        diagramsPaused: () => loading || paused,
+        registerDiagram(dom, block) {
+          diagramViews.set(dom, block);
+          diagrams.add(block);
+          return () => {
+            diagramViews.delete(dom);
+            diagrams.delete(block);
+            if (found === block) found = undefined;
+          };
+        },
+      }),
       Link.extend({
         addAttributes() {
           return { ...this.parent?.(), title: textAttribute('title') };
@@ -353,6 +413,11 @@ export function createBlueEditor(opts: EditorHostOptions) {
         return false;
       },
       handlePaste(view, event) {
+        const { $from, $to } = view.state.selection;
+        if ((inTableCell($from) || inTableCell($to)) && event.clipboardData?.getData && containsDiagram(event.clipboardData)) {
+          opts.onToast(tableDiagramMessage);
+          return true;
+        }
         const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
         if (files.length) {
           event.preventDefault();
@@ -383,7 +448,23 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(ed);
       syncTypewriterScroll(ed);
     },
+    onTransaction({ transaction }) {
+      if (loading || paused || !diagrams.size || !transaction.docChanged) return;
+      if (isHistoryTransaction(transaction) && transaction.steps.some((step, i) =>
+        step instanceof ReplaceStep && step.from === 0 && step.to === transaction.docs[i].content.size)) {
+        found = undefined;
+        const theme = readDiagramTheme();
+        for (const block of diagrams) {
+          block.resume(true, theme);
+          block.selection(true);
+        }
+      } else if (transaction.selectionSet) {
+        // 空段替换后光标可能仍在原坐标，此时不会收到 selectionUpdate。
+        blockAt(transaction.selection.from)?.selection(true);
+      }
+    },
     onSelectionUpdate({ editor: ed }) {
+      if (!loading && !paused) for (const block of diagrams) block.selection(true);
       if (!suppressChange) {
         slashCtrl?.update();
         tableCtrl?.update();
@@ -404,7 +485,57 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
   });
 
+  // 首块的默认选区可能藏在预览下，输入前同步显示源码，保留浏览器原事件。
+  const captureInput = (event: Event) => {
+    if (paused || !diagrams.size || !editor.isEditable || event.target instanceof HTMLInputElement
+      || event.target instanceof HTMLTextAreaElement || (event.target instanceof Element
+        && event.target.closest('.code-block-head, .blue-diagram, .blue-diagram-status'))) return;
+    if (event instanceof KeyboardEvent && (event.metaKey || event.ctrlKey || event.altKey
+      || ['Shift', 'Control', 'Alt', 'Meta', 'Escape'].includes(event.key))) return;
+    const block = blockAt(editor.state.selection.from);
+    block?.selection(true);
+    if (event.type === 'compositionstart') block?.composition(true);
+  };
+  const compositionEnd = () => {
+    queueMicrotask(() => {
+      if (!paused && !editor.isDestroyed) for (const block of diagrams) block.composition(false);
+    });
+  };
+  const inputEvents = ['keydown', 'beforeinput', 'paste', 'compositionstart'];
+  for (const name of inputEvents) editor.view.dom.addEventListener(name, captureInput, true);
+  editor.view.dom.addEventListener('compositionend', compositionEnd, true);
+  const onDiagramToast = () => opts.onToast('请把光标移到正文再插入');
+  editor.view.dom.addEventListener('blue-diagram-insert-failed', onDiagramToast);
   editor.registerPlugin(imageAnchors);
+  editor.registerPlugin(new Plugin({
+    filterTransaction(tr, state) {
+      if (loading || !tr.docChanged || isHistoryTransaction(tr)) return true;
+      const before = state.doc.content, after = tr.doc.content;
+      const start = before.findDiffStart(after);
+      if (start === null) return true;
+      const end = before.findDiffEnd(after)!;
+      // 相邻内容相同时首尾差异可能重叠，检查整个可能的插入区间。
+      const from = Math.min(start, end.a, end.b);
+      const to = Math.max(end.b, start + Math.max(0, end.b - end.a));
+      let added = false;
+      tr.doc.nodesBetween(from, to, (node, pos) => {
+        if (added) return false;
+        if (node.type.name !== 'codeBlock') return !node.isTextblock;
+        if (!isMermaidLanguage(node.attrs.language) || !inTableCell(tr.doc.resolve(pos))) return false;
+        // 反查旧位置，允许编辑已有图表，不能用别处删除的图表抵消新增。
+        const old = tr.mapping.invert().mapResult(pos);
+        const previous = state.doc.nodeAt(old.pos);
+        added = old.deleted || previous?.type !== node.type || !isMermaidLanguage(previous.attrs.language)
+          || !inTableCell(state.doc.resolve(old.pos));
+        return false;
+      });
+      if (!added) return true;
+      // TipTap 仍按原事务的 docChanged 发出更新通知。
+      tr.setMeta('preventUpdate', true);
+      opts.onToast(tableDiagramMessage);
+      return false;
+    },
+  }));
   editor.registerPlugin(new Plugin({
     key: findHighlightKey,
     state: {
@@ -440,6 +571,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
   return {
     editor,
     cancelScroll,
+    pauseDiagrams,
     refreshImages,
     hasPendingRawHtmlEdit: () => [...rawHtmlEdits].some(edit => edit.hasChanges()),
     commitPendingRawHtmlEdits: () => [...rawHtmlEdits].every(edit => edit.commit()),
@@ -477,6 +609,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         refreshImages();
       } finally {
         suppressChange = false;
+        endDocumentLoad(false);
       }
       bubbleCtrl.hide();
       tableCtrl.hide();
@@ -495,13 +628,17 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     replaceMarkdownUndoable(md: string): void {
       beginDocumentLoad();
-      const doc = createDocument(markdownToEditorHtml(md), editor.schema);
-      cancelScroll();
-      // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
-      const tr = closeHistory(editor.state.tr).setTime(0);
-      tr.replaceWith(0, tr.doc.content.size, doc.content);
-      tr.setSelection(Selection.atStart(tr.doc));
-      editor.view.dispatch(tr);
+      try {
+        const doc = createDocument(markdownToEditorHtml(md), editor.schema);
+        cancelScroll();
+        // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
+        const tr = closeHistory(editor.state.tr).setTime(0);
+        tr.replaceWith(0, tr.doc.content.size, doc.content);
+        tr.setSelection(Selection.atStart(tr.doc));
+        editor.view.dispatch(tr);
+      } finally {
+        endDocumentLoad(true);
+      }
     },
     getMarkdown(): string {
       return editorJsonToMarkdown(editor.getJSON());
@@ -518,6 +655,12 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     showFindMatch(hit: Range | null): void {
       if (hit) cancelScroll();
+      const next = hit ? blockAt(hit.from) : undefined;
+      if (found !== next) {
+        found?.find(false);
+        found = next;
+        found?.find(true);
+      }
       editor.view.dispatch(editor.state.tr.setMeta(findHighlightKey, hit));
       if (hit) {
         editor.view.dom.querySelector('.find-match')?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
@@ -554,6 +697,9 @@ export function createBlueEditor(opts: EditorHostOptions) {
       slashCtrl.close();
       tableCtrl.destroy();
       bubbleCtrl.destroy();
+      for (const name of inputEvents) editor.view.dom.removeEventListener(name, captureInput, true);
+      editor.view.dom.removeEventListener('compositionend', compositionEnd, true);
+      editor.view.dom.removeEventListener('blue-diagram-insert-failed', onDiagramToast);
       editor.destroy();
     },
   };

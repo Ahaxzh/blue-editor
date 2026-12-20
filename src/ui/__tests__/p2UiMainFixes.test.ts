@@ -105,7 +105,7 @@ describe('M1 和 M5 导出 PDF', () => {
     const { handleExportPdf } = await import('../publishDialog');
     const print = vi.spyOn(window, 'print').mockImplementation(() => {}).mockImplementationOnce(() => { throw new Error('打印失败'); });
     await handleExportPdf();
-    expect($('toast').textContent).toContain('打印失败');
+    expect($('toast').textContent).toBe('无法打印，请检查系统打印设置后重试');
     expect($('publish-print')).toBeNull();
     await handleExportPdf();
     await handleExportPdf();
@@ -130,7 +130,7 @@ describe('M1 和 M5 导出 PDF', () => {
     await tick(50);
     await job;
     expect($<HTMLDialogElement>('progress-dialog').open).toBe(false);
-    expect($('toast').textContent).toContain(`PDF 导出失败: Error: ${step}`);
+    expect($('toast').textContent).toBe('PDF 文件未保存，请检查保存位置后重试');
     expect(pdf).toHaveBeenCalledTimes(step === '订阅' ? 0 : 1);
     expect(off).toHaveBeenCalledTimes(step === '订阅' ? 0 : 1);
   });

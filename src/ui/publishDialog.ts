@@ -3,7 +3,9 @@
 
 import { bridge, isMac, isTauri } from '../services/bridge';
 import {
+  buildPlatformArticle,
   buildPlatformHtml,
+  type PlatformArticle,
   buildPrintHtml,
   buildStandaloneHtml,
   copyRichHtml,
@@ -89,7 +91,9 @@ function captureDocument(includeDom = false) {
 }
 
 type PublishDocument = ReturnType<typeof captureDocument>;
-let preview: (PublishDocument & { article: ReturnType<typeof platformArticle> }) | null = null;
+let preview: (PublishDocument & { article: PlatformArticle | null }) | null = null;
+let previewSequence = 0;
+let previewController: AbortController | undefined;
 
 function exportDocument(includeDom = false): PublishDocument {
   // 命令面板也能直接导出，关闭发布窗口后不能继续用上一次预览。
@@ -97,10 +101,7 @@ function exportDocument(includeDom = false): PublishDocument {
 }
 
 // 发布预览和富文本复制使用同一份内联样式，避免平台过滤伪元素后丢失引号。
-function platformArticle(markdown: string) {
-  const platform = $<HTMLSelectElement>('pub-platform').value as PublishPlatform;
-  const themeKey = $<HTMLSelectElement>('pub-theme').value as PublishThemeKey;
-  const result = buildPlatformHtml(markdown, platform, themeKey);
+function platformArticle(result: PlatformArticle) {
   const tpl = document.createElement('template');
   tpl.innerHTML = result.html;
   tpl.content.querySelectorAll<HTMLElement>('h2, blockquote').forEach((el) => {
@@ -117,9 +118,41 @@ function platformArticle(markdown: string) {
 }
 
 function refreshPublishPreview(doc: PublishDocument): void {
-  const article = platformArticle(doc.markdown);
-  $('pub-preview').innerHTML = article.html;
-  preview = { ...doc, article };
+  const sequence = ++previewSequence;
+  previewController?.abort();
+  previewController = new AbortController();
+  const { signal } = previewController;
+  const snapshot: NonNullable<typeof preview> = { ...doc, article: null };
+  preview = snapshot;
+  const platformSelect = $<HTMLSelectElement>('pub-platform');
+  const themeSelect = $<HTMLSelectElement>('pub-theme');
+  const platform = platformSelect.value as PublishPlatform;
+  const theme = themeSelect.value as PublishThemeKey;
+  const copy = $<HTMLButtonElement>('btn-pub-copy');
+  const pane = $('pub-preview');
+  const current = () => preview === snapshot && previewSequence === sequence && !signal.aborted
+    && platform === platformSelect.value && theme === themeSelect.value;
+  function display(result: PlatformArticle) {
+    if (!current()) return;
+    snapshot.article = platformArticle(result);
+    pane.innerHTML = snapshot.article.html;
+    copy.disabled = false;
+    if (result.diagramFallbackCount) d().showToast(`有 ${result.diagramFallbackCount} 张图没画出来，已保留源码`);
+  }
+  const result = buildPlatformArticle(snapshot.markdown, platform, theme, signal);
+  if (!(result instanceof Promise)) {
+    display(result);
+    return;
+  }
+  pane.textContent = '正在准备图表…';
+  copy.disabled = true;
+  // 首次刷新早于 showModal，只有异步回调需要检查窗口是否仍打开。
+  const active = () => current() && $<HTMLDialogElement>('publish-dialog').open;
+  void result.then(article => {
+    if (active()) display(article);
+  }, () => {
+    if (active()) display(buildPlatformHtml(snapshot.markdown, platform, theme));
+  });
 }
 
 function refreshCardCanvas(): void {
@@ -158,17 +191,27 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
   dlg.showModal();
 }
 
+async function pickExportPath(name: string, filter: string, extension: string) {
+  try {
+    const path = await bridge.pickSaveFile(name, filter, [extension]);
+    return path || (isTauri() ? null : name);
+  } catch {
+    d().showToast('无法打开保存窗口，请重试');
+    return null;
+  }
+}
+
 export async function handleExportDocx(): Promise<void> {
   const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.docx';
-  const picked = await bridge.pickSaveFile(defName, 'Word 文档', ['docx']);
-  if (!picked && isTauri()) return;
+  const picked = await pickExportPath(defName, 'Word 文档', 'docx');
+  if (!picked) return;
   try {
     const bytes = await exportDocxBytes(tab.markdown, tab.filePath);
-    await bridge.writeBinaryFile(picked || defName, bytes);
-    d().showToast('Word (.docx) 导出完成，无需 Pandoc！');
-  } catch (err) {
-    d().showToast(`导出 Word 失败: ${err}`);
+    await bridge.writeBinaryFile(picked, bytes);
+    d().showToast('Word 文档已保存');
+  } catch {
+    d().showToast('Word 文档未保存，请检查保存位置后重试');
   }
 }
 
@@ -232,16 +275,16 @@ export async function handleExportPdf(): Promise<void> {
     if (isMac()) d().showToast('请在打印窗口左下角选择「PDF → 存储为 PDF」（建议取消页眉页脚）');
     try {
       await printSnapshot(tab);
-    } catch (err) {
-      d().showToast(`PDF 导出失败: ${err}`);
+    } catch {
+      d().showToast('无法打印，请检查系统打印设置后重试');
     }
     return;
   }
 
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.pdf';
   // 先选保存路径，再开进度框：取消时不闪进度条，保存框也不遮挡进度框
-  const picked = await bridge.pickSaveFile(defName, 'PDF 文档', ['pdf']);
-  if (!picked && isTauri()) return;
+  const picked = await pickExportPath(defName, 'PDF 文档', 'pdf');
+  if (!picked) return;
 
   showExportProgress('正在导出 PDF', 12, '正在整理正文、代码高亮与公式…');
   let unlisten: (() => void) | null = null;
@@ -251,13 +294,13 @@ export async function handleExportPdf(): Promise<void> {
     });
     await new Promise((r) => setTimeout(r, 40));
     const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom);
-    await bridge.exportPdf(html, picked || defName);
+    await bridge.exportPdf(html, picked);
     showExportProgress('正在导出 PDF', 100, 'PDF 导出完成');
     await new Promise((r) => setTimeout(r, 260));
-    const name = (picked || defName).replace(/\\/g, '/').split('/').pop() || defName;
+    const name = picked.replace(/\\/g, '/').split('/').pop() || defName;
     d().showToast(`无页眉页脚 PDF 已保存：${name}`);
-  } catch (err) {
-    d().showToast(`PDF 导出失败: ${err}`);
+  } catch {
+    d().showToast('PDF 文件未保存，请检查保存位置后重试');
   } finally {
     hideExportProgress();
     unlisten?.();
@@ -267,14 +310,14 @@ export async function handleExportPdf(): Promise<void> {
 export async function handleExportHtml(): Promise<void> {
   const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.html';
-  const picked = await bridge.pickSaveFile(defName, 'HTML 网页', ['html']);
-  if (!picked && isTauri()) return;
+  const picked = await pickExportPath(defName, 'HTML 网页', 'html');
+  if (!picked) return;
   try {
     const html = await buildStandaloneHtml(tab.title, tab.markdown, tab.filePath);
-    await bridge.writeBinaryFile(picked || defName, new TextEncoder().encode(html));
+    await bridge.writeBinaryFile(picked, new TextEncoder().encode(html));
     d().showToast('单文件 HTML 导出完成');
-  } catch (err) {
-    d().showToast(`导出 HTML 失败: ${err}`);
+  } catch {
+    d().showToast('网页未保存，请检查保存位置后重试');
   }
 }
 
@@ -294,7 +337,11 @@ export function bindPublishDialogEvents(): void {
   });
   const dialog = $<HTMLDialogElement>('publish-dialog');
   dialog.addEventListener('close', () => {
-    if (!dialog.open) preview = null;
+    if (dialog.open) return;
+    previewSequence++;
+    previewController?.abort();
+    previewController = undefined;
+    preview = null;
   });
   const sameTab = () => {
     if (!preview) return false;
@@ -315,7 +362,7 @@ export function bindPublishDialogEvents(): void {
     if (preview) refreshPublishPreview(preview);
   });
   $('btn-pub-copy').addEventListener('click', async () => {
-    if (!preview) return;
+    if (!preview?.article) return;
     const res = preview.article;
     const ok = await copyRichHtml(res.html, res.plain);
     if (!ok) {
