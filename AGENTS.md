@@ -14,7 +14,7 @@
 1. **先摸底现状（DeepSeek V4.1 Flash / HY4 Flash）**：优先走 `magpie` 通道下的 `workbuddy/deepseek-v4.1-flash`、`workbuddy-ai/deepseek-v4.1-flash` 或 `hy4flash-free` 只读排查相关代码与入口，查清现有实现和隐藏边界，不凭记忆瞎猜。
 2. **复杂需求先审方案（GPT-6.3 Astra `high` 档）**：涉及大功能、底层编辑器状态或高风险改动时，写出明确技术方案后，先让 **GPT-6.3 Astra**（`pi` 通道，实际派发前按实时可用模型 ID 匹配，`thinking: "high"`）对照仓库和底层依赖源码挑刺把关，排掉跨端与竞态大坑再动工；**明确的小需求或常规 Bug 无需开 Astra 审方案，直接进入第 3 步**。
 3. **默认用 DeepSeek 并行施工，遇难再升级 Astra**：
-   - 普通功能开发、常规 Bug 修复、OCR 评审后的常规必改项修复、单测补齐、样式微调、文档与发版跑腿（版本号、更新日志、包管理器同步、Git 提交、自动回复 Issue 等） → 统一优先交给 `magpie` 通道下的 **`workbuddy/deepseek-v4.1-flash`** 与 **`workbuddy-ai/deepseek-v4.1-flash`**（实际派发前按实时完整 ID 匹配，可按目录零重叠双路并行）；
+   - 普通功能开发、常规 Bug 修复、OCR 评审后的常规必改项修复、单测补齐、样式微调、文档与发版跑腿（版本号、更新日志、包管理器同步、Git 提交、自动回复 Issue 等） → 统一优先交给 `magpie` 通道下的 **`workbuddy/deepseek-v4.1-flash`** 与 **`workbuddy-ai/deepseek-v4.1-flash`**（实际派发前按实时完整 ID 匹配，可按目录零重叠双路并行）；编码与修复默认显式开 `effort: "high"`，纯文档与发版跑腿可走默认；
    - 仅在极复杂的底层架构重构、疑难性能深挖、精细视觉改版、或 DeepSeek 连续 2 次未能修干净的硬缺陷时，才升级派给 **GPT-6.3 Astra**（`pi` 通道，实际派发前按实时可用模型 ID 匹配，`thinking: "medium"`），前后端按目录隔离并行写。
 4. **代码复查与全量测试**：主大脑核对关键 Diff 与跨端衔接点，跑通以下全部检查：
    - 前端：`npm test && npm run build && npm run test:browser`（真浏览器 5 项体检，防样式滚动条、越界与真鼠标弹窗回归）

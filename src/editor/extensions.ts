@@ -313,7 +313,10 @@ export const MathInline = Node.create({
         update(updatedNode) {
           if (updatedNode.type.name !== 'mathInline') return false;
           currentNode = updatedNode;
-          currentLatex = String(updatedNode.attrs.latex || '');
+          const nextLatex = String(updatedNode.attrs.latex || '');
+          // 仅位置或选区变化而公式内容未变时跳过重复的 KaTeX DOM 重建。
+          if (nextLatex === currentLatex) return true;
+          currentLatex = nextLatex;
           renderLatex(dom, currentLatex, false);
           return true;
         },
@@ -395,7 +398,10 @@ export const MathBlock = Node.create({
         update(updatedNode) {
           if (updatedNode.type.name !== 'mathBlock') return false;
           currentNode = updatedNode;
-          currentLatex = String(updatedNode.attrs.latex || '');
+          const nextLatex = String(updatedNode.attrs.latex || '');
+          // 仅位置或选区变化而公式内容未变时跳过重复的 KaTeX DOM 重建。
+          if (nextLatex === currentLatex) return true;
+          currentLatex = nextLatex;
           renderLatex(dom, currentLatex, true);
           return true;
         },

@@ -36,6 +36,7 @@ import { SlashMenuController } from './slash';
 import { BubbleToolbarController, TableToolbarController } from './table-bar';
 import { bridge, type AppSettings } from '../services/bridge';
 import { isAllowedImage, editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
+import { withImageValidationScope } from '../services/htmlSanitizer';
 
 // 按原文读取图片属性和标题，避免把 001、false 等内容转成数字或布尔值。
 function textAttribute(name: string) {
@@ -725,9 +726,10 @@ export function createBlueEditor(opts: EditorHostOptions) {
       const t0 = performance.now();
       let doc = cachedDoc;
       if (!doc || doc.type.schema !== editor.schema) {
-        const parsed = createDocument(markdownToEditorHtml(md), editor.schema, {}, {
+        // Markdown 解析与 TipTap 建树共用一次图片校验作用域，同一 data:image 不重复扫描，结束后立即释放。
+        const parsed = withImageValidationScope(() => createDocument(markdownToEditorHtml(md), editor.schema, {}, {
           errorOnInvalidContent: editor.options.enableContentCheck,
-        });
+        }));
         // 只在内存中修表、补链接，避免高亮和历史插件处理整篇替换。
         const previous = editor.state;
         const normalizer = previous.reconfigure({ plugins: previous.plugins.filter(p => !!p.spec.appendTransaction) });
@@ -765,7 +767,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       cancelPendingRawHtmlEdits();
       beginDocumentLoad();
       try {
-        const doc = createDocument(markdownToEditorHtml(md), editor.schema);
+        const doc = withImageValidationScope(() => createDocument(markdownToEditorHtml(md), editor.schema));
         cancelScroll();
         // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
         const tr = closeHistory(editor.state.tr).setTime(0);

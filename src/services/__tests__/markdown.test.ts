@@ -13,6 +13,7 @@ import {
   serializeWithLines,
 } from '../markdown';
 import { resolveLocalPath } from '../../ui/paths';
+import { hasActiveImageValidationScope } from '../htmlSanitizer';
 
 function parseFragment(html: string): DocumentFragment {
   const template = document.createElement('template');
@@ -947,5 +948,74 @@ describe('任务列表完成状态', () => {
     expect(upgraded.querySelector('ul[data-type="taskList"]')).not.toBeNull();
     expect(upgraded.querySelector('li[data-checked="true"]')?.textContent).toBe('复核');
     expect(upgraded.querySelector('li[data-checked="false"]')?.textContent).toBe('复核');
+  });
+});
+
+describe('data:image base64 快速通道与图片校验作用域', () => {
+  const largePayload = 'QUJD'.repeat(30_000);
+
+  it('标准 data:image base64 原样输出（含大写协议头与超长图片），不因编码改写地址', () => {
+    const src = `data:image/png;base64,${largePayload}`;
+    const root = parseFragment(markdownToEditorHtml(`![大图](${src})`));
+    expect(root.querySelector('img')?.getAttribute('src')).toBe(src);
+    const clean = parseFragment(markdownToCleanHtml(`![大图](${src})`));
+    expect(clean.querySelector('img')?.getAttribute('src')).toBe(src);
+
+    const upper = `DATA:IMAGE/WEBP;BASE64,${largePayload}`;
+    const upperRoot = parseFragment(markdownToEditorHtml(`![大写](${upper})`));
+    expect(upperRoot.querySelector('img')?.getAttribute('src')).toBe(upper);
+
+    for (const type of ['png', 'jpeg', 'gif', 'webp']) {
+      const small = `data:image/${type};base64,AQID`;
+      expect(parseFragment(markdownToEditorHtml(`![图](${small})`)).querySelector('img')?.getAttribute('src'), type).toBe(small);
+    }
+  });
+
+  it('危险协议与非法 data 地址仍按原规则拦截，不会因快速通道被放行', () => {
+    const blocked = [
+      'javascript:alert(1)',
+      'data:text/html;base64,AAAA',
+      'data:image/svg+xml;base64,AAAA',
+      'data:image/png,AAAA',
+      'data:image/png;base64,AA-A',
+      'data:image/png;base64,AA==AA',
+      'data:image/png;base64,AAA===',
+      'data:image/png;base64,====',
+      'data:image/png;base64,A',
+    ];
+    for (const src of blocked) {
+      expect(isAllowedImage(src), src).toBe(false);
+      const html = markdownToEditorHtml(`![图](${src})`);
+      expect(parseFragment(html).querySelector('img'), src).toBeNull();
+      expect(parseFragment(markdownToCleanHtml(`<img src="${src}">`)).querySelector('img[src]'), src).toBeNull();
+      expect(parseFragment(markdownToEditorHtml(`<img src="${src}">`)).querySelector('img'), src).toBeNull();
+    }
+    const escaped = parseFragment(markdownToCleanHtml(`<a href="javascript:alert(1)">x</a>`));
+    expect(escaped.querySelector('a[href]')).toBeNull();
+  });
+
+  it('markdownToEditorHtml 与 setMarkdown 结束后图片校验作用域立即释放', () => {
+    expect(hasActiveImageValidationScope()).toBe(false);
+    const src = `data:image/jpeg;base64,${'QUJD'.repeat(2_000)}`;
+    const html = markdownToEditorHtml(`![图](${src})`);
+    expect(html).toContain('data:image/jpeg;base64,');
+    expect(hasActiveImageValidationScope()).toBe(false);
+
+    const div = () => document.createElement('div');
+    const host = createBlueEditor({
+      element: div(), scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
+      getDocPath: () => null, isTypewriter: () => false, isFocusMode: () => false,
+      onChange: vi.fn(), onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast: vi.fn(),
+    });
+    try {
+      host.setMarkdown(`前文\n\n![图](${src})\n\n后文`);
+      expect(hasActiveImageValidationScope()).toBe(false);
+      expect(host.getMarkdown()).toContain(src);
+      // 再次解析非法 data 地址后作用域也不会残留。
+      markdownToEditorHtml('![坏](data:image/svg+xml;base64,AAAA)');
+      expect(hasActiveImageValidationScope()).toBe(false);
+    } finally {
+      host.destroy();
+    }
   });
 });

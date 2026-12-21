@@ -4922,3 +4922,44 @@ dialog::backdrop {
     break-after: avoid;
   }
 }
+
+/* ---------- 轻量文档加载提示条：不遮挡顶栏/底栏，颜色全部取自当前皮肤变量 ---------- */
+#doc-loading-bar.doc-loading {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 150;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100vw - 32px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-card);
+  color: var(--ui-text2);
+  box-shadow: var(--ui-shadow-sm);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.doc-loading-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.6px solid color-mix(in srgb, var(--ui-accent) 22%, transparent);
+  border-top-color: var(--ui-accent);
+  animation: doc-loading-spin .8s linear infinite;
+}
+@keyframes doc-loading-spin {
+  to { transform: rotate(1turn); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .doc-loading-spinner { animation: none; }
+}

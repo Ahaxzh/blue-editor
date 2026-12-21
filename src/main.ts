@@ -4,7 +4,11 @@ import 'katex/dist/katex.min.css';
 import './styles/themes.css';
 import './styles/app.css';
 
-import { checkedFile, errorCode, errorText, isLargeDocument, LARGE_FILE_BYTES, MAX_FILE_BYTES, outputBytes, singleSourceTip, utf8Bytes } from './ui/largeFile';
+import {
+  checkedFile, errorCode, errorText, inspectDocumentComplexity, isLargeDocument,
+  DOC_LOADING_DELAY_MS, HEAVY_DOC_BYTES, LARGE_FILE_BYTES, MAX_FILE_BYTES, outputBytes, singleSourceTip, utf8Bytes,
+  type DocumentComplexity,
+} from './ui/largeFile';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { AllSelection, TextSelection } from '@tiptap/pm/state';
 import { createBlueEditor } from './editor/createEditor';
@@ -120,7 +124,7 @@ import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } 
 import { WELCOME_MD } from './ui/welcome';
 import {
   chooseActiveTab, createSessionSaver, isMissingFileError, normalizeSession, readSessionFiles, readWithTimeout,
-  restoreSetting, shouldSaveAfterRestore, type ReadResult,
+  restoreSetting, SESSION_RESTORE_BUDGET_MS, SESSION_RESTORE_TIMEOUT_MS, shouldSaveAfterRestore, type LastSession, type ReadResult,
 } from './ui/session';
 
 // ---------- 全局状态 ----------
@@ -128,6 +132,7 @@ let settings: AppSettings = {};
 let bootReady = false;
 let isSessionOwner = false;
 const pendingExternalFiles: string[] = [];
+let externalDrainRunning = false;
 let settingWrite = Promise.resolve();
 let settingRevision = 0;
 const sessionSaver = createSessionSaver(async session => {
@@ -141,8 +146,35 @@ const sessionSaver = createSessionSaver(async session => {
 function onSessionChange(): void {
   if (!bootReady || !isSessionOwner || settings.restoreSession !== true) return;
   sessionSaver.schedule(normalizeSession({
-    workspaceDir: getWorkspaceDir(), files: tabs.map(tab => tab.path), activePath: getActiveTab()?.path,
+    workspaceDir: getWorkspaceDir(), files: sessionFilesSnapshot(), activePath: getActiveTab()?.path,
   }));
+}
+
+/**
+ * 会话要保存的文件清单：当前标签按原顺序，另外把后台恢复时因超时/暂不可用/未及读取而没能打开的历史路径
+ * 按原会话顺序保留在清单里，绝不因一次慢盘超时把原本健康的旧会话清零。
+ */
+function sessionFilesSnapshot(): (string | null)[] {
+  const tabPaths = tabs.map(tab => tab.path);
+  if (!pendingHistoryPaths.length) return tabPaths;
+  const merged: (string | null)[] = [];
+  const add = (path: string | null) => {
+    if (!merged.some(existing => existing === path || (!!existing && !!path && isSamePath(existing, path)))) merged.push(path);
+  };
+  for (const path of restoreOrderPaths) {
+    if (tabPaths.some(tabPath => isSamePath(tabPath, path)) || pendingHistoryPaths.some(pending => isSamePath(pending, path))) add(path);
+  }
+  for (const path of tabPaths) if (path) add(path);
+  for (const path of tabPaths) if (!path) add(path);
+  return merged;
+}
+
+/** 用户重新打开或明确关闭某路径后，不再把该路径当作“暂时没读到的历史”保留 */
+function forgetPendingHistoryPath(path: string | null): void {
+  if (!path || !pendingHistoryPaths.length) return;
+  for (let i = pendingHistoryPaths.length - 1; i >= 0; i--) {
+    if (isSamePath(pendingHistoryPaths[i], path)) pendingHistoryPaths.splice(i, 1);
+  }
 }
 
 function onRestoreSessionChange(on: boolean): void {
@@ -150,6 +182,11 @@ function onRestoreSessionChange(on: boolean): void {
   const patch = restoreSetting(on);
   Object.assign(settings, patch);
   sessionSaver.cancel();
+  if (!on) {
+    cancelBackgroundRestore('restore-off');
+    pendingHistoryPaths = [];
+    restoreOrderPaths = [];
+  }
   settingWrite = settingWrite.then(async () => {
     await bridge.settingsSet(patch);
     if (on && revision === settingRevision && bootReady && isSessionOwner) {
@@ -183,6 +220,15 @@ type DocTab = SyncTab & {
   writing?: boolean;
   draftId?: string;
   draftQueue?: Promise<void>;
+  /** 仅当前标签页使用的源码视图（复杂文档选择源码打开；不等于大文件模式，不关自动保存） */
+  viewMode?: 'source' | 'rich';
+  /** 复杂文档打开方式只询问一次：source / rich */
+  complexChoice?: 'source' | 'rich';
+  complexity?: DocumentComplexity;
+  /** 后台静默恢复的历史标签，始终插在目标文件标签之前 */
+  restoredFromHistory?: boolean;
+  /** 复杂文档按建议/静默降级以源码打开时暂不渲染右侧分屏预览；用户主动点分屏或切回富文本即恢复 */
+  deferSplitPreview?: boolean;
 };
 let tabs: DocTab[] = [];
 let isClosingWindow = false;
@@ -192,9 +238,11 @@ const draftWrites = new Set<Promise<void>>();
 let activeTabId = '';
 let sourceMode = false;
 let splitOpen = false;
+/** 每次激活意图的单调递增编号；新激活/新建/关闭或打开文档都会递增，作废尚未落地的旧等待任务 */
+let activationSeq = 0;
 const isLargeFile = () => !!getActiveTab()?.largeFileMode;
-const usesSource = (tab = getActiveTab()) => !!tab?.largeFileMode || sourceMode;
-const usesSplit = (tab = getActiveTab()) => !!tab && !tab.largeFileMode && splitOpen;
+const usesSource = (tab = getActiveTab()) => !!tab?.largeFileMode || sourceMode || tab?.viewMode === 'source';
+const usesSplit = (tab = getActiveTab()) => !!tab && !tab.largeFileMode && !tab.deferSplitPreview && splitOpen;
 let loadEpoch = 0;
 const cache = new Map<string, { doc: PMNode; markdown: string; path: string | null; fingerprint: string | null; soft: boolean; revision: number }>();
 let immersiveMode = false;
@@ -205,6 +253,149 @@ const draftTimers = new Map<string, { idle: number; deadline: number }>();
 function showToast(msg: string): void {
   presentToast($('toast'), msg);
 }
+
+// ---------- 轻加载提示：读盘超过 300 ms 自动亮出；重文档挂载前亮出并让出一帧 ----------
+let loadingTimed = 0;
+let loadingHeld = 0;
+function syncDocLoadingBar(): void {
+  const bar = document.getElementById('doc-loading-bar');
+  if (!bar) return;
+  const hidden = loadingTimed + loadingHeld <= 0;
+  bar.classList.toggle('hidden', hidden);
+  bar.hidden = hidden;
+}
+/** 包住一次读盘：超过 300 ms 仍未完成才亮出提示，小文档零打扰 */
+async function withDocLoadingDelay<T>(task: () => Promise<T>): Promise<T> {
+  let timed = false;
+  const timer = setTimeout(() => {
+    timed = true;
+    loadingTimed++;
+    syncDocLoadingBar();
+  }, DOC_LOADING_DELAY_MS);
+  try {
+    return await task();
+  } finally {
+    clearTimeout(timer);
+    if (timed) {
+      loadingTimed = Math.max(0, loadingTimed - 1);
+      syncDocLoadingBar();
+    }
+  }
+}
+/** 让出两拍确保轻加载提示先真实画出来：rAF 之后再等一个宏任务再挂载；无 rAF 或测试桩不回调时安全降级 */
+function waitForNextPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve();
+    };
+    let scheduled = false;
+    if (typeof requestAnimationFrame === 'function') {
+      try {
+        const id = requestAnimationFrame(() => {
+          if (settled) return;
+          // 第一帧先让浏览器画出轻加载条，再用下一个宏任务执行同步解析挂载
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(finish, 0);
+        });
+        scheduled = typeof id === 'number' && id > 0;
+      } catch {
+        scheduled = false;
+      }
+    }
+    if (scheduled && !settled) timer = setTimeout(finish, 50);
+    else if (!settled) queueMicrotask(finish);
+  });
+}
+function holdDocLoading(): () => void {
+  loadingHeld++;
+  syncDocLoadingBar();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    loadingHeld = Math.max(0, loadingHeld - 1);
+    syncDocLoadingBar();
+  };
+}
+
+// ---------- 结构极端复杂的文档：温和提示（只决定普通源码/富文本视图，绝不开启大文件模式） ----------
+function tabComplexity(tab: DocTab): DocumentComplexity | undefined {
+  if (tab.largeFileMode) return undefined;
+  if (!tab.complexity) tab.complexity = inspectDocumentComplexity(tab.content);
+  return tab.complexity;
+}
+function applyComplexityChoice(tab: DocTab, choice: 'source' | 'rich'): void {
+  tab.complexChoice = choice;
+  tab.viewMode = choice;
+  // 复杂文档按建议选源码打开时暂不渲染右侧整篇分屏预览；主动点分屏或切回富文本后恢复
+  tab.deferSplitPreview = choice === 'source';
+}
+function needsComplexPrompt(tab: DocTab): boolean {
+  if (tab.largeFileMode || tab.complexChoice || usesSource(tab)) return false;
+  return tabComplexity(tab)?.isComplex === true;
+}
+async function promptComplexityChoice(complexity: DocumentComplexity): Promise<'source' | 'rich'> {
+  const choice = await showConfirmDialog({
+    title: '这篇文档内容较复杂',
+    message: `${complexity.reasons.join('；')}。\n\n直接以富文本打开可能略慢，建议先用纯源码模式打开，之后也可随时切回富文本。`,
+    primaryText: '源码模式打开',
+    secondaryText: '继续富文本打开',
+    cancelText: '取消',
+  });
+  // 取消或点弹窗外区域按保守策略用源码打开，保证流程不卡死
+  return choice === 'secondary' ? 'rich' : 'source';
+}
+const complexPrompting = new Map<string, Promise<'source' | 'rich'>>();
+function chooseComplexityOnce(tab: DocTab): Promise<'source' | 'rich'> {
+  let pending = complexPrompting.get(tab.id);
+  if (!pending) {
+    const complexity = tabComplexity(tab);
+    pending = (complexity ? promptComplexityChoice(complexity) : Promise.resolve<'source'>('source'))
+      .finally(() => complexPrompting.delete(tab.id));
+    complexPrompting.set(tab.id, pending);
+  }
+  return pending;
+}
+function isHeavyContent(text: string, diskBytes = 0): boolean {
+  return diskBytes >= HEAVY_DOC_BYTES || (text.length * 3 >= HEAVY_DOC_BYTES && utf8Bytes(text) >= HEAVY_DOC_BYTES);
+}
+function isHeavyRichMount(tab: DocTab, choice: 'source' | 'rich' | undefined = tab.complexChoice): boolean {
+  if (tab.largeFileMode) return false;
+  if (isHeavyContent(tab.content, tab.diskBytes)) return true;
+  return choice === 'rich' && tabComplexity(tab)?.isComplex === true;
+}
+
+// ---------- 带外部文件的冷启动：后台静默恢复旧会话 ----------
+type BackgroundCancelReason = 'closing' | 'restore-off';
+interface BackgroundRestoreState {
+  pending: boolean;
+  cancel: (reason: BackgroundCancelReason) => void;
+}
+type ReadOutcomes = Map<string, ReadResult<unknown>['status']>;
+interface BackgroundRestorePlan {
+  previous: LastSession;
+  externalOpened: boolean;
+  startupOutcomes: ReadOutcomes;
+  /** 本次启动恢复期间用户手动关闭过的路径；取消退出后重启恢复时原样保留，避免已关历史页复活 */
+  closedDuringBackground: string[];
+}
+let backgroundRestore: BackgroundRestoreState | null = null;
+let holdWorkspaceAutoSwitch = false;
+/** 退出被取消或窗口关闭失败时，按原计划重新接上被中断的后台恢复，避免会话保存器永久暂停 */
+let backgroundPlan: BackgroundRestorePlan | null = null;
+let backgroundInterruptedByExit = false;
+/** 后台恢复时因超时/暂不可用/尚未读取而暂时没能打开的历史路径；合并会话时按原顺序保留 */
+let pendingHistoryPaths: string[] = [];
+let restoreOrderPaths: string[] = [];
+/** 外部启动目标全部失败时临时创建的欢迎页；用户未操作且后台恢复成功时撤掉并激活旧活动稿 */
+let startupWelcomeTab: DocTab | null = null;
+/** 窗口在后台时 rAF 可能暂停，后台恢复的有界后备启动时间 */
+const BACKGROUND_RESTORE_FALLBACK_MS = 120;
 
 const BOOT_SIDEBAR_KEY = 'blue-editor:boot-sidebar';
 const BOOT_IMMERSIVE_KEY = 'blue-editor:boot-immersive';
@@ -423,32 +614,59 @@ function setImmersiveWing(wing: 'mist' | 'desk', persist = true) {
     }
   }
 }
+interface LayoutMetrics {
+  source: boolean;
+  width: number;
+  hostWidth: number;
+  panesTop: number;
+  richWidth: number;
+  editorDomWidth: number;
+}
 function syncStage() {
+  const m = measureStage();
+  applyStage(m);
+}
+function measureStage(): LayoutMetrics {
   const stage = $('editor-stage');
-  const text = usesSource() ? primarySource : blueEd.editor.view.dom;
+  const source = usesSource();
+  const text = source ? primarySource : blueEd.editor.view.dom;
   const rect = text.getBoundingClientRect();
   const host = stage.getBoundingClientRect();
-  const padding = usesSource() ? parseFloat(getComputedStyle(text).paddingLeft) : 0;
-  const width = usesSource() ? primarySource.clientWidth - 2 * padding : rect.width;
-  peekHost.style.setProperty('--peek-top', `${panes.offsetTop}px`);
+  const padding = source ? parseFloat(getComputedStyle(text).paddingLeft) : 0;
+  const width = source ? primarySource.clientWidth - 2 * padding : rect.width;
+  // 统一先读取全部布局尺寸，随后只写样式与类名，避免读写交替触发多次强制同步布局
+  const panesTop = panes.offsetTop;
+  const richWidth = richScroll.clientWidth;
+  const editorDomWidth = blueEd.editor.view.dom.clientWidth;
+  return { source, width, hostWidth: host.width, panesTop, richWidth, editorDomWidth };
+}
+function applyStage(m: LayoutMetrics) {
+  const stage = $('editor-stage');
+  peekHost.style.setProperty('--peek-top', `${m.panesTop}px`);
   // 紧凑/适中版心预留 1048px 舒展开口供宽表与长代码自然舒展；宽敞版心(如 1080px)按实际正文加左右呼吸边距，避免宽屏下两翼被误禁用
-  const opening = width < 980 ? Math.max(1048, Math.ceil(width) + 96) : Math.ceil(width) + 48;
-  const wingWidth = Math.floor((host.width - opening) / 2);
+  const opening = m.width < 980 ? Math.max(1048, Math.ceil(m.width) + 96) : Math.ceil(m.width) + 48;
+  const wingWidth = Math.floor((m.hostWidth - opening) / 2);
   stage.style.setProperty('--wing-opening', `${opening}px`);
   stage.classList.toggle('has-wings', !usesSplit() && !settings.editorFullWidth && wingWidth >= 32);
-}
-
-// 只切换外层布局，宽块由 CSS 随正文和字体变化自动调整。
-function updateWideBlocks() {
-  const wide = !usesSplit() && !usesSource() && !settings.editorFullWidth && richScroll.clientWidth >= 880
-    && blueEd.editor.view.dom.clientWidth < 980;
+  // 只切换外层布局，宽块由 CSS 随正文和字体变化自动调整。
+  const wide = !usesSplit() && !m.source && !settings.editorFullWidth && m.richWidth >= 880 && m.editorDomWidth < 980;
   panes.classList.toggle('wide-blocks', wide);
   blueEd.refreshFloatingTools();
-}
-function refreshLayout() {
-  syncStage();
   splitScroll.invalidate();
-  updateWideBlocks();
+}
+/** 立即同步刷新布局并返回结果，供宽度滑块、沉浸切换等需要当场测量的调用使用 */
+function refreshLayout() {
+  layoutQueued = false;
+  applyStage(measureStage());
+}
+let layoutQueued = false;
+/** 合并同一轮任务里的重复布局刷新（打开文档、切标签、尺寸观察者同一帧内多次触发） */
+function queueLayoutRefresh(): void {
+  if (layoutQueued) return;
+  layoutQueued = true;
+  queueMicrotask(() => {
+    if (layoutQueued) refreshLayout();
+  });
 }
 let splitResizer: ReturnType<typeof attachSplitResizer>;
 function bindStage() {
@@ -460,9 +678,9 @@ function bindStage() {
       refreshLayout();
     },
   });
-  const resize = new ResizeObserver(refreshLayout);
+  const resize = new ResizeObserver(() => queueLayoutRefresh());
   for (const el of [panes, $('editor-stage'), $('primary-pane'), $('external-change-banner')]) resize.observe(el);
-  window.addEventListener('resize', refreshLayout);
+  window.addEventListener('resize', () => queueLayoutRefresh());
   document.fonts?.addEventListener('loadingdone', blueEd.refreshFloatingTools);
   const appearance = new MutationObserver(() => {
     blueEd.refreshFloatingTools();
@@ -618,7 +836,7 @@ initFileTree({
   getActiveTab,
   getActiveTabId: () => activeTabId,
   activateTabFresh: (id) => {
-    activeTabId = '';
+    isolateEditorDuringSwitch();
     activateTab(id, { skipSync: true });
   },
   createTab: () => createTab({ title: '未命名.md', content: '' }),
@@ -1332,7 +1550,42 @@ function displayMode(tab: DocTab) {
   updateSplitControls();
   applyShowReadingTime(settings.showReadingTime !== false);
 }
+let switchNeighbor = 0;
+function recoverSwitch(token: number): void {
+  if (token !== activationSeq || activeTabId || !tabs.length || isClosingWindow || isComposing()) return;
+  activateTab(tabs[Math.min(switchNeighbor, tabs.length - 1)].id);
+}
+
+/** 活动页被移除、下一目标页尚未挂载（等弹窗或等帧）时的过渡隔离，避免输入落入无归属的旧内容 */
+function isolateEditorDuringSwitch(): void {
+  activationSeq++;
+  activeTabId = '';
+  clearView();
+  blueEd.suspendDocument();
+  if (blueEd.editor.isEditable) blueEd.editor.setEditable(false, false);
+  primarySource.readOnly = true;
+  splitSource.readOnly = true;
+  for (const src of [primarySource, splitSource]) {
+    writeSource(src, '');
+    src.setSelectionRange(0, 0);
+    src.scrollTop = 0;
+  }
+  renderTabBar();
+}
 function showActiveTab(tab: DocTab, scrollTop: number, preserve = false, sizeHint?: number, loadedMs?: number) {
+  // 过渡隔离后重新挂载真实文档时恢复可编辑状态（不触发 update 回调，避免误记一次编辑）
+  if (!blueEd.editor.isEditable) blueEd.editor.setEditable(true, false);
+  primarySource.readOnly = false;
+  splitSource.readOnly = false;
+  if (!tab.largeFileMode && !tab.complexChoice) {
+    const complexity = tabComplexity(tab);
+    if (complexity?.isComplex) {
+      // 没经过询问就挂载（后台历史、退出保存等）时安静采用普通源码视图，绝不误开大文件模式
+      tab.complexChoice = 'source';
+      if (!sourceMode) tab.viewMode = 'source';
+      tab.deferSplitPreview = true;
+    }
+  }
   if (tab.largeFileMode) invalidatePublish();
   const hit = cache.get(tab.id);
   cache.delete(tab.id);
@@ -1369,14 +1622,93 @@ function showActiveTab(tab: DocTab, scrollTop: number, preserve = false, sizeHin
   syncSplitPane();
   refreshExternalBanner();
   resetFindHits();
-  refreshLayout();
+  queueLayoutRefresh();
 }
-function activateTab(id: string, opts?: { skipSync?: boolean; forExit?: boolean }): void {
+type ActivateTabOpts = {
+  skipSync?: boolean;
+  forExit?: boolean;
+  skipHeavyGate?: boolean;
+  /** 原生拖放等入口在等待结束后复核仍可打开 */
+  canOpen?: () => boolean;
+  /** 内部续接同一激活意图时携带的令牌，不递增 activationSeq */
+  token?: number;
+  /** 激活意图发起时的活动页归属，用于确认 skipSync 期间没有其他活动页接管编辑器 */
+  ownerId?: string;
+};
+const heavyActivations = new Map<string, number>();
+async function activateHeavyNow(tab: DocTab, opts: ActivateTabOpts, token: number): Promise<void> {
+  const release = holdDocLoading();
+  try {
+    // 先亮出轻加载提示并让出一帧，确保界面真实画出来后再执行同步解析挂载
+    await waitForNextPaint();
+    if (token !== activationSeq || !tabs.includes(tab) || isClosingWindow || (opts.canOpen && !opts.canOpen())) return;
+    activateTab(tab.id, { ...opts, token, skipHeavyGate: true });
+  } finally {
+    release();
+    if (!tabs.includes(tab)) recoverSwitch(token);
+  }
+}
+/** 交互式激活：需要时先温和询问复杂文档打开方式、再为重文档让出一帧 */
+async function activateTabInteractive(id: string, opts?: ActivateTabOpts): Promise<boolean> {
+  const tab = tabs.find(t => t.id === id);
+  if (!tab) return false;
+  const token = opts?.token ?? ++activationSeq;
+  if (token !== activationSeq) return false;
+  const ownerId = opts?.ownerId ?? activeTabId;
+  const passOpts: ActivateTabOpts = { ...opts, token, ownerId };
+  if (!opts?.forExit && needsComplexPrompt(tab)) {
+    const choice = await chooseComplexityOnce(tab);
+    if (token !== activationSeq || !tabs.includes(tab) || isClosingWindow || (opts?.canOpen && !opts.canOpen())) return false;
+    applyComplexityChoice(tab, choice);
+  }
+  if (token !== activationSeq) return false;
+  if (activeTabId === id) return true;
+  if (isComposing()) { showToast('请先完成输入'); return false; }
+  if (opts?.canOpen && !opts.canOpen()) return false;
+  if (!opts?.forExit && !usesSource(tab) && isHeavyRichMount(tab)) {
+    // 同一激活意图已在等待挂载时直接复用；新的激活意图（新令牌）会作废旧等待并重新排队
+    if (heavyActivations.get(tab.id) === token) return getActiveTab()?.id === id;
+    heavyActivations.set(tab.id, token);
+    try {
+      await activateHeavyNow(tab, passOpts, token);
+    } finally {
+      if (heavyActivations.get(tab.id) === token) heavyActivations.delete(tab.id);
+    }
+    return token === activationSeq && getActiveTab()?.id === id;
+  }
+  activateTab(id, passOpts);
+  return getActiveTab()?.id === id;
+}
+function activateTab(id: string, opts?: ActivateTabOpts): void {
+  const token = opts?.token ?? ++activationSeq;
+  if (token !== activationSeq) return;
+  if (opts?.token === undefined && id === startupWelcomeTab?.id) startupWelcomeTab = null;
+  if (opts?.canOpen && !opts.canOpen()) return;
   if (activeTabId === id || (isClosingWindow && !opts?.forExit)) return;
   if (isComposing()) return showToast('请先完成输入');
   const tab = tabs.find(t => t.id === id), previous = getActiveTab();
   if (!tab) return;
-  if (previous && !opts?.skipSync) {
+  const ownerId = opts?.ownerId ?? activeTabId;
+  const passOpts: ActivateTabOpts = { ...opts, token, ownerId };
+  if (!opts?.forExit && needsComplexPrompt(tab)) {
+    void chooseComplexityOnce(tab).then((choice) => {
+      if (token !== activationSeq || !tabs.includes(tab) || isClosingWindow || (opts?.canOpen && !opts.canOpen())) return recoverSwitch(token);
+      applyComplexityChoice(tab, choice);
+      activateTab(tab.id, passOpts);
+    });
+    return;
+  }
+  if (!opts?.forExit && !opts?.skipHeavyGate && !usesSource(tab) && isHeavyRichMount(tab)) {
+    if (heavyActivations.get(tab.id) === token) return;
+    heavyActivations.set(tab.id, token);
+    void activateHeavyNow(tab, passOpts, token).finally(() => {
+      if (heavyActivations.get(tab.id) === token) heavyActivations.delete(tab.id);
+    });
+    return;
+  }
+  // 等待前后活动页归属没有变化才允许跳过同步；期间只要被其他活动页接管过就必须正常同步
+  const skipSync = !!opts?.skipSync && activeTabId === ownerId;
+  if (previous && !skipSync) {
     if (!commitHtml() || !flushSplit()) return;
     syncActiveTabContent();
     rememberTab(previous);
@@ -1405,8 +1737,10 @@ function activateTab(id: string, opts?: { skipSync?: boolean; forExit?: boolean 
       showToast('为保留原文件编码，已暂停自动保存。手动保存时可确认转换。');
     }
     const dir = dirname(tab.path);
-    if (!hasWorkspaceDir()) void setWorkspaceDir(dir);
-    else highlightCurrentInTree();
+    if (!hasWorkspaceDir()) {
+      // 后台恢复旧工作区期间先不抢占目录，等后台结束后再按需回退到当前文件所在目录
+      if (!holdWorkspaceAutoSwitch) void setWorkspaceDir(dir);
+    } else highlightCurrentInTree();
   }
   onSessionChange();
 }
@@ -1421,18 +1755,23 @@ function appendTab(opts: {
   encoding?: string;
   hadErrors?: boolean;
   eol?: 'LF' | 'CRLF';
+  complexity?: DocumentComplexity;
+  complexChoice?: 'source' | 'rich';
+  viewMode?: 'source' | 'rich';
+  restoredFromHistory?: boolean;
 }): DocTab {
   if (opts.path) {
     const existing = tabs.find((t) => isSamePath(t.path, opts.path));
     if (existing) return existing;
   }
+  const largeFileMode = isLargeDocument(opts.content ?? '', opts.diskBytes);
   const tab: DocTab = {
     id: `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     title: opts.title || basename(opts.path || null),
     path: opts.path || null,
     content: opts.content ?? '',
     diskBytes: opts.diskBytes,
-    largeFileMode: isLargeDocument(opts.content ?? '', opts.diskBytes),
+    largeFileMode,
     dirty: Boolean(opts.dirty),
     savedContent: opts.content ?? '',
     diskFingerprint: opts.fingerprint ?? null,
@@ -1444,6 +1783,18 @@ function appendTab(opts: {
     eol: opts.eol || 'LF',
     scrollTop: 0,
   };
+  if (!largeFileMode) {
+    if (opts.complexity) tab.complexity = opts.complexity;
+    if (opts.complexChoice) tab.complexChoice = opts.complexChoice;
+    if (opts.viewMode) tab.viewMode = opts.viewMode;
+  }
+  if (opts.restoredFromHistory) tab.restoredFromHistory = true;
+  forgetPendingHistoryPath(tab.path);
+  // 用户主动重新打开同名路径后，不再视为“手动关闭过”，恢复彻底结束前也从关闭清单移除
+  if (tab.path) {
+    const closed = backgroundPlan?.closedDuringBackground;
+    if (closed) for (let i = closed.length - 1; i >= 0; i--) if (isSamePath(closed[i], tab.path)) closed.splice(i, 1);
+  }
   tabs.push(tab);
   retainWatch(tab.path);
   return tab;
@@ -1573,10 +1924,20 @@ function removeTab(tab: DocTab, opts: { createBlankIfEmpty?: boolean } = {}) {
   const id = tab.id;
   const curIdx = tabs.indexOf(tab);
   if (curIdx === -1) return;
+  const wasActive = activeTabId === id;
+  // 后台恢复中途用户亲手关掉的标签，迟到的历史读取结果不得再把它偷偷打开；记在恢复计划里，取消退出后重启恢复也不丢
+  if (backgroundRestore?.pending && tab.path) {
+    const closed = backgroundPlan?.closedDuringBackground;
+    if (closed && !closed.some(path => isSamePath(path, tab.path!))) closed.push(tab.path);
+  }
+  if (tab === startupWelcomeTab) startupWelcomeTab = null;
+  forgetPendingHistoryPath(tab.path);
   tabs.splice(curIdx, 1);
   releaseTab(tab);
   clearTabDraft(tab);
   void releaseWatch(tab.path);
+  // 原活动页已移除，下一目标页真正挂载前先隔离编辑器，避免输入落入无归属的旧内容
+  if (wasActive) isolateEditorDuringSwitch();
   if (!tabs.length) {
     if (opts.createBlankIfEmpty !== false) {
       createTab({ title: '未命名.md', content: '' });
@@ -1586,9 +1947,9 @@ function removeTab(tab: DocTab, opts: { createBlankIfEmpty?: boolean } = {}) {
     }
     return;
   }
-  if (activeTabId === id) {
-    const next = tabs[Math.max(0, curIdx - 1)];
-    activateTab(next.id, { skipSync: true });
+  if (wasActive) {
+    switchNeighbor = Math.max(0, curIdx - 1);
+    activateTab(tabs[switchNeighbor].id, { skipSync: true });
   } else {
     renderTabBar();
     onSessionChange();
@@ -1596,30 +1957,64 @@ function removeTab(tab: DocTab, opts: { createBlankIfEmpty?: boolean } = {}) {
 }
 
 // ---------- 文件读写与草稿 ----------
+function dropPendingTab(tab: DocTab) {
+  const idx = tabs.indexOf(tab);
+  if (idx < 0) return;
+  tabs.splice(idx, 1);
+  releaseTab(tab);
+  void releaseWatch(tab.path);
+  renderTabBar();
+}
 async function openFileByPath(filePath: string, canOpen?: () => boolean, notFoundText?: string): Promise<DocTab | null> {
+  // 只有最后一次打开失败时才能接回尚未完成的相邻页切换。
+  let openToken = ++activationSeq;
   try {
     if (isClosingWindow || isComposing() || (canOpen && !canOpen())) return null;
     const existing = tabs.find(tab => isSamePath(tab.path, filePath));
     if (existing) {
-      activateTab(existing.id);
-      return getActiveTab() === existing ? existing : null;
+      const ok = await activateTabInteractive(existing.id, { canOpen, token: openToken });
+      return ok ? existing : null;
     }
-    const res = checkedFile(await bridge.readTextFile(filePath));
+    const res = checkedFile(await withDocLoadingDelay(() => bridge.readTextFile(filePath)));
     if (isClosingWindow || isComposing() || (canOpen && !canOpen()) || !prepareDocument()) return null;
-    const known = tabs.some(t => isSamePath(t.path, res.path));
-    const tab = createTab({ ...res, title: res.name });
-    if (getActiveTab() !== tab && !known) {
-      tabs.splice(tabs.indexOf(tab), 1);
-      releaseTab(tab);
-      void releaseWatch(tab.path);
-      renderTabBar();
+    // 读盘期间文件可能已被后台历史恢复或其它入口打开
+    const appeared = tabs.find(t => isSamePath(t.path, res.path));
+    if (appeared) {
+      openToken = ++activationSeq;
+      const ok = await activateTabInteractive(appeared.id, { canOpen, token: openToken });
+      return ok ? appeared : null;
     }
+    const tab = appendTab({ ...res, title: res.name });
+    if (needsComplexPrompt(tab)) {
+      openToken = ++activationSeq;
+      const choice = await chooseComplexityOnce(tab);
+      if (openToken !== activationSeq || !tabs.includes(tab) || isClosingWindow || isComposing() || (canOpen && !canOpen())) {
+        if (tabs.includes(tab) && getActiveTab() !== tab) dropPendingTab(tab);
+        return null;
+      }
+      applyComplexityChoice(tab, choice);
+    }
+    if (!prepareDocument()) {
+      if (tabs.includes(tab) && getActiveTab() !== tab) dropPendingTab(tab);
+      return null;
+    }
+    openToken = ++activationSeq;
+    let activated: boolean;
+    if (!usesSource(tab) && isHeavyRichMount(tab)) {
+      activated = await activateTabInteractive(tab.id, { canOpen, token: openToken });
+    } else {
+      activateTab(tab.id, { canOpen, token: openToken });
+      activated = getActiveTab() === tab;
+    }
+    if (!activated && tabs.includes(tab) && getActiveTab() !== tab) dropPendingTab(tab);
     return getActiveTab() === tab ? tab : null;
   } catch (err) {
     if (canOpen && errorCode(err) === 'TOO_LARGE') throw err;
     if (notFoundText) showToast(errorCode(err) === 'TOO_LARGE' ? errorText(err) : notFoundText);
     else if (!canOpen) showToast(`打开失败：${errorText(err)}`);
     return null;
+  } finally {
+    recoverSwitch(openToken);
   }
 }
 
@@ -1651,6 +2046,7 @@ function scheduleAuto(tab: DocTab) {
 }
 
 function recordEdit(tab: DocTab, fromSource: boolean) {
+  if (tab === startupWelcomeTab) startupWelcomeTab = null;
   cache.delete(tab.id);
   tab.editRevision++;
   tab.autoFailed = false;
@@ -1738,6 +2134,8 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
   }
   if (!flushSplit()) return;
   isClosingWindow = true;
+  // 后台旧会话恢复尚未完成就退出：丢弃迟到结果，且会话保存器保持暂停，绝不覆盖原有完整会话
+  cancelBackgroundRestore('closing');
   $('shell').inert = true;
   tabs.forEach(stopAuto);
   let destroyed = false;
@@ -1790,6 +2188,8 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
       isClosingWindow = false;
       if (cleared) for (const tab of discarded) if (tab.dirty) saveDraftNow(tab);
       tabs.forEach(scheduleAuto);
+      // 退出被取消或窗口未能关闭：把被打断的旧会话后台恢复重新接上
+      resumeBackgroundAfterCancelledExit();
     }
   }
 }
@@ -1849,6 +2249,7 @@ function flagSaveConflict(tab: DocTab, missing: boolean) {
 }
 
 async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
+  if (tab === startupWelcomeTab) startupWelcomeTab = null;
   const initialActive = getActiveTab() === tab;
   const mode = trigger === 'save-as' ? 'manual' : trigger;
   const oldPath = tab.path;
@@ -2230,6 +2631,19 @@ function applyDiskVersion(raw: SyncTab, file: ReadFileResp, manual: boolean, bef
     notified: large && old.notified, diskFingerprint: file.fingerprint ?? null, encoding: file.encoding, eol: file.eol,
     decoding: { fingerprint: file.fingerprint, hadErrors: file.hadErrors }, dirty: false, recoveredFromDraft: false,
     autoFailed: false, missingOnDisk: false, externalChange: null, externalBlocked: false, editRevision: tab.editRevision + 1 });
+  // 磁盘版本替换后重新估算结构复杂度；未询问过的新复杂文档安静用普通源码视图，不误关自动保存
+  const complexity = large ? undefined : inspectDocumentComplexity(file.content);
+  const complex = complexity?.isComplex === true;
+  tab.complexity = complexity;
+  if (!complex) {
+    tab.complexChoice = undefined;
+    tab.viewMode = undefined;
+    tab.deferSplitPreview = false;
+  } else if (!tab.complexChoice) {
+    tab.complexChoice = 'source';
+    if (!sourceMode) tab.viewMode = 'source';
+    tab.deferSplitPreview = true;
+  }
   if (redraw) {
     try {
       // 解析成功后再清理分屏与旧视图，失败时仍可继续编辑原表单。
@@ -2327,6 +2741,55 @@ function handleLargePaste(text: string, drop?: number): boolean {
   else { tab.content = result; reconcileEdit(tab, true); }
   return true;
 }
+type ViewMode = 'rich' | 'source';
+let pendingToggle: { tab: DocTab; targetMode: ViewMode; token: number } | null = null;
+function applySourceToggle(tab: DocTab, targetMode: ViewMode, targetScroll: number): void {
+  const prevSourceMode = sourceMode;
+  const prevViewMode = tab.viewMode;
+  const prevChoice = tab.complexChoice;
+  const prevDefer = tab.deferSplitPreview;
+  clearView();
+  forgetTree(tab);
+  if (tab.viewMode === 'source') {
+    // 复杂文档以普通源码视图打开后，点顶栏源码按钮即可切回富文本，不再重复询问
+    sourceMode = false;
+    tab.viewMode = 'rich';
+    tab.complexChoice = 'rich';
+  } else {
+    sourceMode = targetMode === 'source';
+    if (tabComplexity(tab)?.isComplex) tab.complexChoice = targetMode;
+    if (sourceMode && tab.viewMode === 'rich') tab.viewMode = undefined;
+  }
+  // 用户主动切回富文本视图：恢复该标签页的正常分屏预览
+  if (!usesSource(tab)) tab.deferSplitPreview = false;
+  try {
+    showActiveTab(tab, targetScroll);
+  } catch {
+    sourceMode = prevSourceMode;
+    tab.viewMode = prevViewMode;
+    tab.complexChoice = prevChoice;
+    tab.deferSplitPreview = prevDefer;
+    showActiveTab(tab, tab.scrollTop ?? 0);
+    showToast('文档加载失败，已保留原稿');
+    return;
+  }
+  if (usesSource(tab)) primarySource.focus({ preventScroll: true });
+  else blueEd.editor.commands.focus(null, { scrollIntoView: false });
+}
+async function toggleSourceToHeavyRich(tab: DocTab, targetScroll: number, token: number): Promise<void> {
+  pendingToggle = { tab, targetMode: 'rich', token };
+  const release = holdDocLoading();
+  try {
+    await waitForNextPaint();
+    if (token !== activationSeq || isClosingWindow || getActiveTab() !== tab || tab.largeFileMode ||
+        !usesSource(tab) || isComposing() || !prepareDocument()) return;
+    syncActiveTabContent();
+    if (!tab.largeFileMode) applySourceToggle(tab, 'rich', targetScroll);
+  } finally {
+    if (pendingToggle?.token === token) pendingToggle = null;
+    release();
+  }
+}
 function toggleSourceMode(): void {
   if (isLargeFile()) return showToast(singleSourceTip);
   const tab = getActiveTab();
@@ -2338,26 +2801,26 @@ function toggleSourceMode(): void {
     ? (usesSource(tab) ? $('split-preview').scrollTop : $('split-source').scrollTop)
     : null;
   const targetScroll = syncedScroll ?? tab.scrollTop ?? 0;
-  clearView();
-  forgetTree(tab);
-  sourceMode = !sourceMode;
-  try { showActiveTab(tab, targetScroll); }
-  catch {
-    sourceMode = !sourceMode;
-    showActiveTab(tab, tab.scrollTop ?? 0);
-    return showToast('文档加载失败，已保留原稿');
+  const targetMode = usesSource(tab) ? 'rich' : 'source';
+  if (pendingToggle?.tab === tab && pendingToggle.targetMode === targetMode && pendingToggle.token === activationSeq) return;
+  const token = ++activationSeq;
+  if (targetMode === 'rich' && isHeavyRichMount(tab, 'rich')) {
+    void toggleSourceToHeavyRich(tab, targetScroll, token);
+    return;
   }
-  if (sourceMode) primarySource.focus({ preventScroll: true });
-  else blueEd.editor.commands.focus(null, { scrollIntoView: false });
+  applySourceToggle(tab, targetMode, targetScroll);
 }
 
 function toggleSplitPane(force?: boolean): void {
   if (isLargeFile()) return showToast(singleSourceTip);
   const tab = getActiveTab();
   if (!tab || !prepareDocument() || tab.largeFileMode) return;
+  const deferred = tab.deferSplitPreview === true;
+  // 用户主动点击分屏按钮：清除该标签页的延迟预览标记；即使全局分屏偏好已开着也视为开启本页分屏预览
+  if (deferred) tab.deferSplitPreview = false;
   resetSplit();
   lastSource = null;
-  splitOpen = force !== undefined ? force : !splitOpen;
+  splitOpen = force !== undefined ? force : deferred ? true : !splitOpen;
   displayMode(tab);
   syncSplitPane();
   refreshLayout();
@@ -2670,21 +3133,48 @@ function bindEvents(): void {
       if (files.length > 100) return showToast('一次拖入的项目太多，请分批打开');
       const blocked = () => isClosingWindow || isComposing() || !!document.querySelector('dialog[open]');
       const seen = new Set<File>();
+      const opened: DocTab[] = [];
       let large = 0;
-      for (const file of files) {
-        if (blocked() || seen.size === 20) break;
-        if (seen.has(file) || !/\.(md|markdown|mdown|txt)$/i.test(file.name)) continue;
-        seen.add(file);
-        if (file.size > MAX_FILE_BYTES) { large++; continue; }
-        try {
-          const text = await file.text();
+      try {
+        for (const file of files) {
+          if (blocked() || seen.size === 20) break;
+          if (seen.has(file) || !/\.(md|markdown|mdown|txt)$/i.test(file.name)) continue;
+          seen.add(file);
+          if (file.size > MAX_FILE_BYTES) { large++; continue; }
+          let text: string;
+          try {
+            text = await file.text();
+          } catch {
+            showToast('读取文件失败，请重新打开');
+            continue;
+          }
           if (blocked() || !prepareDocument()) break;
           if (utf8Bytes(text) > MAX_FILE_BYTES) { large++; continue; }
-          createTab({ title: file.name, content: text.replace(/\r\n?/g, '\n'), diskBytes: file.size,
-            eol: text.includes('\r\n') ? 'CRLF' : 'LF' });
-        } catch { showToast('读取文件失败，请重新打开'); }
+          const tab = appendTab({
+            title: file.name, content: text.replace(/\r\n?/g, '\n'), diskBytes: file.size,
+            eol: text.includes('\r\n') ? 'CRLF' : 'LF',
+          });
+          // 逐篇等待复杂文档弹窗，确保后续文件不会被弹窗拦住而漏开
+          if (needsComplexPrompt(tab)) {
+            const token = ++activationSeq;
+            const choice = await chooseComplexityOnce(tab);
+            if (token !== activationSeq || !tabs.includes(tab) || isClosingWindow || isComposing()) {
+              if (tabs.includes(tab) && getActiveTab() !== tab) dropPendingTab(tab);
+              break;
+            }
+            applyComplexityChoice(tab, choice);
+          }
+          opened.push(tab);
+        }
+      } finally {
+        if (large) showToast(`已跳过 ${large} 个超过 10 MB 的文件`);
       }
-      if (large) showToast(`已跳过 ${large} 个超过 10 MB 的文件`);
+      // 所有合法文件都已按顺序建好标签，只激活最后一篇成功打开的文件，重稿不会抢回焦点
+      const last = opened[opened.length - 1];
+      if (last && tabs.includes(last) && !isClosingWindow && !isComposing()) {
+        const activated = await activateTabInteractive(last.id);
+        if (!activated && tabs.length) renderTabBar();
+      } else if (opened.length) renderTabBar();
     }, true);
   }
   // 每次合成都持有独立对象，上一轮的延迟回调不能提交下一轮的输入。
@@ -2995,17 +3485,343 @@ function bindEvents(): void {
   });
 }
 
-async function restoreStartup(startupFiles: string[]): Promise<void> {
+function showRestoreNotes(results: ReadResult<unknown>[]): void {
+  const skipped = results.filter(r => r.status === 'not_found' || r.status === 'timeout_or_error').length;
+  const tooLarge = results.filter(r => r.status === 'too_large').length;
+  const notes = [skipped && `有 ${skipped} 个文件或文件夹已移动或无法访问，已自动跳过`,
+    tooLarge && `已跳过 ${tooLarge} 个超过 10 MB 的文件`, results.some(r => r.status === 'large_skipped') && '其余大文件请手动打开'].filter(Boolean);
+  if (notes.length) showToast(notes.join('。'));
+}
+
+/** 等首帧画完再在后台执行；无 rAF 或测试桩不回调时安全降级；窗口在后台 rAF 暂停时由有界后备定时器兜底 */
+function scheduleAfterPaint(task: () => void): () => void {
+  let started = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rafId: number | undefined;
+  const cancelRaf = () => {
+    if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      try { cancelAnimationFrame(rafId); } catch { /* 已触发或测试桩不可用 */ }
+    }
+    rafId = undefined;
+  };
+  const start = () => {
+    if (started) return;
+    started = true;
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    cancelRaf();
+    task();
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    try {
+      const id = requestAnimationFrame(() => {
+        if (started) return;
+        // rAF 后让出一个宏任务，确保首帧真实绘制后再开始后台恢复
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(start, 0);
+      });
+      if (typeof id === 'number' && id > 0) rafId = id;
+    } catch { /* 无 rAF 时直接走后备定时器 */ }
+  }
+  timer = setTimeout(start, rafId !== undefined ? BACKGROUND_RESTORE_FALLBACK_MS : 0);
+  return () => {
+    if (started) return;
+    started = true;
+    if (timer !== undefined) clearTimeout(timer);
+    cancelRaf();
+  };
+}
+
+/** 外部启动目标全部失败时临时建的欢迎页：用户没动过且后台历史恢复成功，就撤掉欢迎页并激活旧活动稿 */
+function replaceStartupWelcomeWithHistory(previous: LastSession): void {
+  const welcome = startupWelcomeTab;
+  if (!welcome) return;
+  startupWelcomeTab = null;
+  if (!tabs.includes(welcome) || getActiveTab() !== welcome) return;
+  if (isClosingWindow || isComposing() || welcome.editRevision > 0 || welcome.dirty || welcome.recoveredFromDraft || welcome.path) return;
+  const restored = tabs.filter(tab => tab !== welcome && tab.restoredFromHistory);
+  if (!restored.length) return;
+  const target = (previous.activePath && restored.find(tab => isSamePath(tab.path, previous.activePath))) || restored[0];
+  const idx = tabs.indexOf(welcome);
+  if (idx < 0) return;
+  tabs.splice(idx, 1);
+  releaseTab(welcome);
+  clearTabDraft(welcome);
+  void releaseWatch(welcome.path);
+  isolateEditorDuringSwitch();
+  activateTab(target.id);
+}
+
+function cancelBackgroundRestore(reason: BackgroundCancelReason): void {
+  const bg = backgroundRestore;
+  if (bg?.pending) bg.cancel(reason);
+}
+
+function insertHistoryTab(tab: DocTab): void {
+  const from = tabs.indexOf(tab);
+  if (from >= 0) tabs.splice(from, 1);
+  // 后台历史标签按原会话顺序排在目标文件标签之前
+  const at = tabs.findIndex(t => !t.restoredFromHistory);
+  if (at < 0) tabs.push(tab);
+  else tabs.splice(at, 0, tab);
+}
+
+function readHistoryEntry(path: string, smallOnly?: boolean): Promise<ReadFileResp> {
+  return (smallOnly ? bridge.readTextFile(path, true) : bridge.readTextFile(path)).then(file => checkedFile(file, smallOnly));
+}
+
+function resumeBackgroundAfterCancelledExit(): void {
+  if (!backgroundInterruptedByExit || isClosingWindow || !backgroundPlan) return;
+  const plan = backgroundPlan;
+  backgroundInterruptedByExit = false;
+  if (!isSessionOwner || settings.restoreSession !== true) {
+    backgroundPlan = null;
+    sessionSaver.resume(null);
+    return;
+  }
+  holdWorkspaceAutoSwitch = !hasWorkspaceDir();
+  // 取消退出后沿用原计划及其“用户手动关闭过的路径”，已关掉的历史标签不会复活
+  startBackgroundRestore(plan.previous, [], plan.externalOpened, plan.startupOutcomes, plan.closedDuringBackground);
+}
+
+function retainUnreadHistory(previous: LastSession, outcomes: ReadOutcomes, closed: string[] = []): void {
+  // 已尝试读取只用于去重。未打开的历史文件只在确认缺失或被主动关闭时移除。
+  const missing = [...outcomes].filter(([, status]) => status === 'not_found');
+  pendingHistoryPaths = previous.files.filter(path =>
+    !tabs.some(tab => isSamePath(tab.path, path)) &&
+    !closed.some(file => isSamePath(file, path)) &&
+    !missing.some(([file]) => isSamePath(file, path)));
+  restoreOrderPaths = [...previous.files];
+}
+
+function startBackgroundRestore(
+  previous: LastSession,
+  startupResults: ReadResult<unknown>[],
+  externalOpened: boolean,
+  startupOutcomes: ReadOutcomes,
+  closedPaths: string[] = [],
+): void {
+  const closedDuringBackground = closedPaths;
+  backgroundPlan = { previous, externalOpened, startupOutcomes, closedDuringBackground };
+  pendingHistoryPaths = [];
+  restoreOrderPaths = [];
+  backgroundInterruptedByExit = false;
+  const results: ReadResult<unknown>[] = [...startupResults];
+  const historyOutcomes = new Map(startupOutcomes);
+  let cancelled = false;
+  let cancelReason: BackgroundCancelReason | null = null;
+  let started = false;
+  let finished = false;
+  let cancelSchedule: (() => void) | null = null;
+
+  const finalize = async (): Promise<void> => {
+    if (finished) return;
+    finished = true;
+    cancelSchedule?.();
+    state.pending = false;
+    if (backgroundRestore === state) backgroundRestore = null;
+    holdWorkspaceAutoSwitch = false;
+    const closing = cancelReason === 'closing' || isClosingWindow;
+    // 已开始退出：会话保存器保持暂停，绝不把残缺标签写回原会话文件；保留计划以便退出被取消时接回
+    if (closing) return;
+    backgroundPlan = null;
+    backgroundInterruptedByExit = false;
+    if (cancelReason !== 'restore-off') {
+      retainUnreadHistory(previous, historyOutcomes, closedDuringBackground);
+    }
+    if (!hasWorkspaceDir()) {
+      const active = getActiveTab();
+      if (active?.path) void setWorkspaceDir(dirname(active.path));
+      else void refreshFileTree();
+    }
+    if (cancelReason !== 'restore-off') replaceStartupWelcomeWithHistory(previous);
+    sessionSaver.resume(settingRevision ? null : previous);
+    if (settingRevision || shouldSaveAfterRestore(results, externalOpened)) onSessionChange();
+    showRestoreNotes(results);
+    // 后台历史标签全部恢复结束后，再恢复草稿恢复，避免与历史文件重复打开同一篇文档
+    await recoverDrafts().catch(err => showToast(`处理未保存草稿失败：${err}`));
+  };
+
+  const state: BackgroundRestoreState = {
+    pending: true,
+    cancel(reason) {
+      if (cancelled) return;
+      cancelled = true;
+      cancelReason = reason;
+      if (reason === 'closing') backgroundInterruptedByExit = true;
+      cancelSchedule?.();
+      // 让仍在等待的旧目录读取失效，迟到的旧工作区结果不会再应用
+      if (!hasWorkspaceDir()) void refreshFileTree();
+      // 立刻收尾：退出时保持会话暂停；关闭恢复设置时及时恢复保存器并继续草稿恢复
+      void finalize();
+    },
+  };
+  backgroundRestore = state;
+
+  cancelSchedule = scheduleAfterPaint(() => {
+    if (started || finished) return;
+    started = true;
+    void (async () => {
+      try {
+        if (isClosingWindow) { cancelled = true; cancelReason ??= 'closing'; backgroundInterruptedByExit = true; return; }
+        if (settings.restoreSession !== true) { cancelled = true; cancelReason ??= 'restore-off'; return; }
+        if (previous.workspaceDir && !hasWorkspaceDir()) {
+          const result = await restoreWorkspaceDir(previous.workspaceDir);
+          if (cancelled || isClosingWindow || settings.restoreSession !== true) {
+            if (!cancelled) {
+              cancelled = true;
+              cancelReason = settings.restoreSession !== true ? 'restore-off' : 'closing';
+            }
+            if (cancelReason === 'closing') backgroundInterruptedByExit = true;
+            return;
+          }
+          results.push(result);
+        }
+        if (cancelled || isClosingWindow) {
+          if (isClosingWindow) { cancelled = true; cancelReason ??= 'closing'; backgroundInterruptedByExit = true; }
+          return;
+        }
+        const history = previous.files.filter(p =>
+          ![...startupOutcomes.keys()].some(file => isSamePath(file, p)) &&
+          !tabs.some(tab => isSamePath(tab.path, p)) &&
+          !closedDuringBackground.some(file => isSamePath(file, p)));
+        const restoreStartedAt = Date.now();
+        for (const path of history) {
+          if (cancelled || isClosingWindow || settings.restoreSession !== true) {
+            if (!cancelled) {
+              cancelled = true;
+              cancelReason = settings.restoreSession !== true ? 'restore-off' : 'closing';
+            }
+            if (cancelReason === 'closing') backgroundInterruptedByExit = true;
+            break;
+          }
+          if (tabs.some(tab => isSamePath(tab.path, path)) || closedDuringBackground.some(file => isSamePath(file, path))) continue;
+          // 单个文件超时只跳过这一篇，继续读后面的健康文件；总恢复时间到上限后的剩余路径按“尚未尝试”保留
+          const remainingBudget = SESSION_RESTORE_BUDGET_MS - (Date.now() - restoreStartedAt);
+          const result: ReadResult<ReadFileResp> = remainingBudget <= 0
+            ? { status: 'timeout_or_error' }
+            : await readWithTimeout(
+                () => isSamePath(previous.activePath, path) ? readHistoryEntry(path) : readHistoryEntry(path, true),
+                undefined,
+                Math.min(SESSION_RESTORE_TIMEOUT_MS, remainingBudget));
+          // 退出、关闭恢复设置或迟到的结果一律丢弃，绝不偷偷重新打开
+          if (cancelled || isClosingWindow || settings.restoreSession !== true) {
+            if (!cancelled) {
+              cancelled = true;
+              cancelReason = settings.restoreSession !== true ? 'restore-off' : 'closing';
+            }
+            if (cancelReason === 'closing') backgroundInterruptedByExit = true;
+            break;
+          }
+          historyOutcomes.set(path, result.status);
+          results.push(result);
+          if (result.status !== 'ok') continue;
+          const file = result.value;
+          if (tabs.some(tab => isSamePath(tab.path, file.path)) || closedDuringBackground.some(p => isSamePath(p, file.path))) continue;
+          const tab = appendTab({ ...file, title: file.name, restoredFromHistory: true });
+          // 后台静默恢复的极复杂文档直接安静采用普通源码视图，不弹窗打断当前阅读，也不关自动保存
+          if (!tab.largeFileMode) {
+            const complexity = tabComplexity(tab);
+            if (complexity?.isComplex) {
+              tab.complexChoice = 'source';
+              tab.viewMode = 'source';
+              tab.deferSplitPreview = true;
+            }
+          }
+          insertHistoryTab(tab);
+          renderTabBar();
+        }
+      } catch (err) {
+        console.warn('后台恢复上次会话失败', err);
+      } finally {
+        await finalize();
+      }
+    })();
+  });
+}
+
+/** 串行消费外部打开队列：逐条 await 打开，新到达事件按顺序排队，不插队也不丢单 */
+async function drainPendingExternalFiles(): Promise<void> {
+  if (!bootReady || externalDrainRunning) return;
+  externalDrainRunning = true;
+  try {
+    while (bootReady && pendingExternalFiles.length) {
+      const path = pendingExternalFiles.shift()!;
+      try {
+        await openFileByPath(path);
+      } catch (err) {
+        console.warn('打开外部传入文件失败', err);
+      }
+    }
+  } finally {
+    externalDrainRunning = false;
+    if (bootReady && pendingExternalFiles.length) void drainPendingExternalFiles();
+  }
+}
+
+/** 双击 / 命令行带文件冷启动：先立刻打开目标文件，旧会话留到首帧之后在后台静默恢复 */
+async function startStartupWithFiles(startupFiles: string[]): Promise<boolean> {
+  const previous = isSessionOwner && settings.restoreSession === true && settings.lastSession
+    ? normalizeSession(settings.lastSession) : null;
+  const restorePending = !!previous && settings.restoreSession === true;
+  if (restorePending) holdWorkspaceAutoSwitch = true;
+  const outcomes: ReadOutcomes = new Map();
+  const results: ReadResult<unknown>[] = [];
+  pendingExternalFiles.unshift(...startupFiles);
+  let external: DocTab | null = null;
+  const requested: string[] = [];
+  await withDocLoadingDelay(async () => {
+    while (pendingExternalFiles.length) {
+      const path = pendingExternalFiles.shift()!;
+      if (requested.some(p => isSamePath(p, path))) continue;
+      requested.push(path);
+      const existing = tabs.find(tab => isSamePath(tab.path, path));
+      if (existing) {
+        external = existing;
+        continue;
+      }
+      const result = await readWithTimeout(async () => checkedFile(await bridge.readTextFile(path)));
+      outcomes.set(path, result.status);
+      if (result.status === 'ok') external = appendTab({ ...result.value, title: result.value.name });
+      else results.push(result);
+    }
+  });
+  const target = chooseActiveTab(tabs, external);
+  if (target) await activateTabInteractive(target.id);
+  else {
+    const welcome = createTab({ title: '欢迎体验.md', content: WELCOME_MD });
+    if (restorePending) startupWelcomeTab = welcome;
+  }
+  const externalOpened = !!external;
+  if (!restorePending) {
+    sessionSaver.resume(settingRevision ? null : previous);
+    bootReady = true;
+    if (settingRevision || shouldSaveAfterRestore(results, externalOpened)) onSessionChange();
+    showRestoreNotes(results);
+    void drainPendingExternalFiles();
+    return false;
+  }
+  // 立即放行启动：用户可马上阅读编辑；会话保存器保持暂停直到后台恢复结束，避免残缺标签覆盖原会话
+  bootReady = true;
+  startBackgroundRestore(previous, results, externalOpened, outcomes);
+  // 放行时循环排空启动弹窗/等帧期间积压的外部打开事件，切 bootReady 前后到达的都不会丢单
+  void drainPendingExternalFiles();
+  return true;
+}
+
+async function restoreStartup(startupFiles: string[]): Promise<boolean> {
+  if (startupFiles.length > 0) return startStartupWithFiles(startupFiles);
   const previous = isSessionOwner && settings.restoreSession === true && settings.lastSession
     ? normalizeSession(settings.lastSession) : null;
   const results: ReadResult<unknown>[] = [];
-  if (previous?.workspaceDir) results.push(await restoreWorkspaceDir(previous.workspaceDir));
+  const outcomes: ReadOutcomes = new Map();
+  if (previous?.workspaceDir) results.push(await withDocLoadingDelay(() => restoreWorkspaceDir(previous.workspaceDir)));
   if (previous && settings.restoreSession === true) {
     const history = previous.files.filter(p => ![...startupFiles, ...pendingExternalFiles].some(file => isSamePath(file, p)));
-    const files = await readSessionFiles(history, async (path, small) => checkedFile(
-      await (small ? bridge.readTextFile(path, true) : bridge.readTextFile(path)), small), previous.activePath);
+    const files = await withDocLoadingDelay(() => readSessionFiles(history, async (path, small) => checkedFile(
+      await (small ? bridge.readTextFile(path, true) : bridge.readTextFile(path)), small), previous.activePath));
     results.push(...files);
-    for (const result of files) {
+    for (const [index, result] of files.entries()) {
+      outcomes.set(history[index], result.status);
       if (result.status === 'ok') appendTab({ ...result.value, title: result.value.name });
     }
   }
@@ -3014,32 +3830,35 @@ async function restoreStartup(startupFiles: string[]): Promise<void> {
   pendingExternalFiles.unshift(...startupFiles);
   let external: DocTab | null = null;
   const requested: string[] = [];
-  while (pendingExternalFiles.length) {
-    const path = pendingExternalFiles.shift()!;
-    if (requested.some(p => isSamePath(p, path))) continue;
-    requested.push(path);
-    const existing = tabs.find(tab => isSamePath(tab.path, path));
-    if (existing) {
-      external = existing;
-      continue;
+  await withDocLoadingDelay(async () => {
+    while (pendingExternalFiles.length) {
+      const path = pendingExternalFiles.shift()!;
+      if (requested.some(p => isSamePath(p, path))) continue;
+      requested.push(path);
+      const existing = tabs.find(tab => isSamePath(tab.path, path));
+      if (existing) {
+        external = existing;
+        continue;
+      }
+      const result = await readWithTimeout(async () => checkedFile(await bridge.readTextFile(path)));
+      outcomes.set(path, result.status);
+      if (result.status === 'ok') external = appendTab({ ...result.value, title: result.value.name });
+      else results.push(result);
     }
-    const result = await readWithTimeout(async () => checkedFile(await bridge.readTextFile(path)));
-    if (result.status === 'ok') external = appendTab({ ...result.value, title: result.value.name });
-    else results.push(result);
-  }
+  });
+  if (previous && settings.restoreSession === true) retainUnreadHistory(previous, outcomes);
   const target = chooseActiveTab(tabs, external, previous?.activePath);
-  if (target) activateTab(target.id);
+  if (target) await activateTabInteractive(target.id);
   else createTab({ title: '欢迎体验.md', content: WELCOME_MD });
   if (!hasWorkspaceDir()) void refreshFileTree();
-  const skipped = results.filter(r => r.status === 'not_found' || r.status === 'timeout_or_error').length;
-  const tooLarge = results.filter(r => r.status === 'too_large').length;
-  const notes = [skipped && `有 ${skipped} 个文件或文件夹已移动或无法访问，已自动跳过`,
-    tooLarge && `已跳过 ${tooLarge} 个超过 10 MB 的文件`, results.some(r => r.status === 'large_skipped') && '其余大文件请手动打开'].filter(Boolean);
-  if (notes.length) showToast(notes.join('。'));
+  showRestoreNotes(results);
 
   sessionSaver.resume(settingRevision ? null : previous);
   bootReady = true;
   if (settingRevision || shouldSaveAfterRestore(results, !!external)) onSessionChange();
+  // 放行时把激活等待期间到达的外部打开事件接着消费掉
+  void drainPendingExternalFiles();
+  return false;
 }
 
 async function recoverDrafts(): Promise<void> {
@@ -3105,7 +3924,7 @@ async function recoverDrafts(): Promise<void> {
     queueDraft(tab, id => bridge.draftSave(id, tab.path, draft.content, tab.diskFingerprint));
     await tab.draftQueue;
   }
-  if (last) { activateTab(last.id); renderTabBar(); }
+  if (last) { await activateTabInteractive(last.id); renderTabBar(); }
 }
 
 async function bootstrap(): Promise<void> {
@@ -3115,15 +3934,11 @@ async function bootstrap(): Promise<void> {
     if (isClosingWindow) return;
     await prepareExit();
   });
-  let externalQueue = Promise.resolve();
   await bridge.onOpenFiles(paths => {
-    if (!bootReady) {
-      pendingExternalFiles.push(...paths);
-      return;
-    }
-    externalQueue = externalQueue.then(async () => {
-      for (const path of paths) await openFileByPath(path);
-    });
+    if (!paths.length) return;
+    // 启动尚未放行时积压在统一队列里，由放行循环排空；运行期由串行队列按到达顺序逐条打开
+    pendingExternalFiles.push(...paths);
+    if (bootReady) void drainPendingExternalFiles();
   });
   applyPlatformClasses();
   bindEvents();
@@ -3175,7 +3990,7 @@ async function bootstrap(): Promise<void> {
   );
 
   await bridge.onExternalFileChanged((ev) => void handleExternalFileChange(ev));
-  await restoreStartup(startupFiles);
+  const backgroundRestores = await restoreStartup(startupFiles);
   // 真实状态已应用：先刷新首帧防闪缓存并撤下启动标记，再做布局同步，避免防闪样式与沉浸布局叠加造成首帧跳动。
   syncBootCache();
   clearBootClasses();
@@ -3188,7 +4003,8 @@ async function bootstrap(): Promise<void> {
     }
   }
   refreshLayout();
-  await recoverDrafts().catch(err => showToast(`处理未保存草稿失败：${err}`));
+  // 带外部文件冷启动时，草稿恢复由后台历史标签恢复结束后接手，避免同一篇文档被重复打开
+  if (!backgroundRestores) await recoverDrafts().catch(err => showToast(`处理未保存草稿失败：${err}`));
 
   if (isTauri()) {
     void initNativeFileDrop({

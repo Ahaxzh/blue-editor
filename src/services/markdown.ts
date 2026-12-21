@@ -4,7 +4,7 @@ import MarkdownIt from 'markdown-it';
 import htmlBlocks from 'markdown-it/lib/common/html_blocks.mjs';
 import katex from 'katex';
 import type { JSONContent } from '@tiptap/core';
-import { isAllowedImage as isSafeImage, sanitizeSafeHtml } from './htmlSanitizer';
+import { isAllowedImage as isSafeImage, isValidBase64ImageDataUrl, sanitizeSafeHtml, withImageValidationScope } from './htmlSanitizer';
 import { fileUrlToLocalPath } from '../ui/paths';
 
 // Markdown 图片保留文件 URL，只有显示时才按本地路径读取。原始 HTML 仍用原来的白名单。
@@ -29,6 +29,9 @@ const documentExt = /\.(?:md|markdown|mdown|txt)$/i;
 // 只还原空格和中文等字符的编码，保留原有百分号转义和域名规范化结果。
 const normalizeLink = mdHtmlParser.normalizeLink;
 mdHtmlParser.normalizeLink = url => {
+  // 已确认合法的标准 data:image base64 地址原样返回，跳过对十几万字符执行 mdurl.encode。
+  // 危险协议与非法 data: 地址不会命中这里，仍按原规则严格校验拦截。
+  if (isValidBase64ImageDataUrl(url)) return url;
   // 无空格的 Windows 路径也能被原生规则读到，先统一目录分隔符，避免编码成 %5C。
   if (url.includes('\\') && !/^[\\/]{2}/.test(url) && (!url.includes(':') || /^[a-z]:[\\/]/i.test(url))) {
     const path = url.split(/[?#]/, 1)[0];
@@ -459,6 +462,11 @@ export function upgradeTaskLists(root: ParentNode): void {
  * 支持：GFM 表格、任务列表、行内/块级数学公式、Callout 提示框、语言代码块、安全 raw HTML 块
  */
 export function markdownToEditorHtml(markdown: string): string {
+  // 单次文档加载内复用同一图片 src 的校验结果，解析函数返回后（含异常）立即释放大图字符串引用。
+  return withImageValidationScope(() => buildEditorHtml(markdown));
+}
+
+function buildEditorHtml(markdown: string): string {
   const html = renderMarkdownCore(markdown, true, false, 'preserve');
 
   // DOM 后处理：识别任务列表与 GitHub/Obsidian 风格 Callout
