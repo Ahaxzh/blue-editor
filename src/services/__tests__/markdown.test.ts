@@ -7,6 +7,8 @@ import {
   markdownToCleanHtml,
   markdownToEditorHtml,
   renderRawHtmlPreview,
+  renderSplitPreview,
+  serializeWithLines,
 } from '../markdown';
 
 function parseFragment(html: string): DocumentFragment {
@@ -332,5 +334,88 @@ describe('markdownToCleanHtml 与原始 HTML 预览', () => {
       resolveImgSrc: (src) => `asset:///docs/${src}`,
     });
     expect(html).toContain('src="asset:///docs/images/a.png"');
+  });
+});
+
+describe('文档软换行', () => {
+  const soft = { type: 'hardBreak', attrs: { soft: true } };
+  const text = (text: string) => ({ type: 'text', text });
+  it('只处理段内换行，旧调用保留原始 LF 和提示标签', () => {
+    const md = '甲\n乙<br/>\n丙<br><br>丁  \n戊';
+    expect(markdownToCleanHtml(md)).toBe('<p>甲\n乙<br>\n丙<br><br>丁<br>\n戊</p>\n');
+    expect(markdownToCleanHtml('> [!TIP]\n> 正文')).toContain('[!TIP]\n正文');
+    expect(markdownToCleanHtml(md, { softLineBreaks: true })).toContain('甲<br>乙<br>丙<br><br>丁<br>\n戊');
+    expect(markdownToCleanHtml(md, { softLineBreaks: false })).toContain('甲 乙<br>丙<br><br>丁<br>\n戊');
+    const html = parseFragment(markdownToEditorHtml(md));
+    expect(html.querySelectorAll('br')).toHaveLength(5);
+    expect(html.querySelectorAll('br[data-blue-soft="1"]')).toHaveLength(1);
+  });
+
+  it.each(['# 题', '- 项', '1. 项', '2) 项', '> 引', '--', '===', '```js', '  ~~~', '   ---', '   # 题', '  1. 项', ' > 引', '   - 项'])('续行 %s 不改变段落结构', line => {
+    const doc = { content: [{ type: 'paragraph', content: [text('甲'), soft, text(line)] }] };
+    const markdown = editorJsonToMarkdown(doc);
+    expect(markdown).toContain('\\');
+    expect(serializeWithLines(doc).markdown).toBe(markdown);
+    const parsed = parseFragment(markdownToEditorHtml(markdown));
+    expect(parsed.firstElementChild?.tagName).toBe('P');
+    expect(parsed.childElementCount).toBe(1);
+    expect(parsed.querySelector('p')?.textContent).toBe(`甲${line}`);
+    expect(parsed.querySelectorAll('br[data-blue-soft]')).toHaveLength(1);
+  });
+
+  it('换行实体仅在行内生效，转义、代码、公式和地址仍保留原意', () => {
+    const md = '甲<br>&#10;乙\\&#10; `&#10;` $&#10;$ [链接](https://a.cn/\\&#10;)\n\n```txt\n&#10;\n```';
+    const rich = parseFragment(markdownToEditorHtml(md));
+    expect(rich.querySelectorAll('br')).toHaveLength(2);
+    expect(rich.querySelectorAll('br[data-blue-soft]')).toHaveLength(1);
+    expect(rich.querySelector('p')?.textContent).toContain('甲乙&#10; &#10;');
+    expect(rich.querySelector('[data-latex]')?.getAttribute('data-latex')).toBe('&#10;');
+    expect(rich.querySelector('a')?.getAttribute('href')).toBe('https://a.cn/&#10;');
+    expect(rich.querySelector('pre')?.textContent).toBe('&#10;\n');
+  });
+
+  it('跨行链接、粗体中的行首按实际包装符转义，尾空格和反斜线不生成硬换行', () => {
+    for (const marks of [[{ type: 'bold' }], [{ type: 'link', attrs: { href: 'https://a.cn' } }]]) {
+      const content = [text('甲  '), soft, text('1. 乙\\'), soft, text('# 题')].map(n => ({ ...n, marks }));
+      const saved = editorJsonToMarkdown({ content: [{ type: 'paragraph', content }] });
+      expect(saved).toContain('甲&#32;&#32;\n1\\. 乙\\\\\n\\# 题');
+      expect(parseFragment(markdownToEditorHtml(saved)).querySelectorAll('br[data-blue-soft]')).toHaveLength(2);
+    }
+  });
+
+  it('R2-H3 段首段尾、连续硬换行和单元格内分段用 BR，单元格软换行用实体', () => {
+    const br = { type: 'hardBreak' };
+    const p = { type: 'paragraph', content: [br, text('甲'), br, br, text('乙'), br] };
+    expect(editorJsonToMarkdown({ content: [p] })).toBe('<br>甲<br><br>乙<br>\n');
+    const cell = { type: 'tableCell', content: [
+      { type: 'paragraph', content: [text('甲'), soft, text('乙'), br, text('丙')] },
+      { type: 'paragraph', content: [text('丁')] },
+    ] };
+    const table = { type: 'table', content: [{ type: 'tableRow', content: [cell] }] };
+    expect(editorJsonToMarkdown({ content: [table] })).toBe('| 甲&#10;乙<br>丙<br>丁 |\n| --- |\n');
+  });
+
+  it.each([['NOTE', '说明'], ['TIP', '提示'], ['WARNING', '注意'], ['IMPORTANT', '重点']])('识别嵌套 %s，保留正文换行，锚点仍指向原行', (kind, label) => {
+    const md = `> [!${kind}]\n> 甲\n> 乙\n>\n> > [!TIP]  \n> > 内文\n\n末段`;
+    const rich = parseFragment(markdownToEditorHtml(md));
+    expect(rich.querySelectorAll('[data-type="callout"]')).toHaveLength(2);
+    expect(rich.querySelector('p')?.innerHTML).toBe('甲<br data-blue-soft="1">乙');
+    for (const on of [true, false]) {
+      const { fragment, anchors } = renderSplitPreview(md, undefined, on);
+      expect(anchors.map(a => a.line)).toEqual([0, 7]);
+      expect(anchors[0].element).toBe(fragment.firstElementChild);
+      expect(fragment.querySelector('.callout-head')?.textContent).toBe(label);
+      expect(fragment.querySelectorAll('.callout-head')).toHaveLength(2);
+      expect(fragment.querySelector('p')?.innerHTML).toBe(on ? '甲<br>乙' : '甲 乙');
+      expect(fragment.querySelector('.callout-box .callout-box p')?.innerHTML).toBe('内文');
+    }
+  });
+
+  it('折叠正文随偏好刷新，公式、图表和代码的源码不变', () => {
+    const raw = '<details><summary>详情</summary>甲\n乙</details>';
+    expect(renderRawHtmlPreview(raw, undefined, false)).toContain('甲 乙');
+    expect(renderRawHtmlPreview(raw, undefined, true)).toContain('甲<br>乙');
+    const md = '```mermaid\ngraph TD\nA-->B\n```\n\n$$\nx\n+y\n$$\n\n`甲` $x$';
+    expect(markdownToCleanHtml(md, { renderMath: true, softLineBreaks: true })).toBe(markdownToCleanHtml(md, { renderMath: true, softLineBreaks: false }));
   });
 });

@@ -5,6 +5,7 @@ import './styles/themes.css';
 import './styles/app.css';
 
 import { createBlueEditor } from './editor/createEditor';
+import { refreshLineBreakDisplay } from './editor/extensions';
 import {
   bridge,
   isMac,
@@ -79,9 +80,10 @@ import {
   bindPublishDialogEvents,
   initPublishDialog,
   openPublishDialog,
+  refreshPublishLineBreaks,
 } from './ui/publishDialog';
 import {
-  applyShowReadingTime, bindSettingsDialogEvents,
+  applyShowReadingTime, bindSettingsDialogEvents, setSoftLineBreaks, syncSoftLineBreaksControls,
   initSettingsDialog,
   openSettingsDialog,
   setCachedAppVersion,
@@ -197,7 +199,9 @@ function getActiveTab(): DocTab | null {
 }
 
 // ---------- 初始化编辑器 ----------
+const getSoftLineBreaks = () => settings.softLineBreaks !== false;
 const blueEd = createBlueEditor({
+  getSoftLineBreaks,
   element: $('editor-mount'),
   scrollContainer: $('wysiwyg-scroll'),
   slashMenuEl: $('slash-menu'),
@@ -458,6 +462,7 @@ function bindStage() {
 
 // 弹窗模块只拿到 getter / 动作，不反向依赖本文件
 initPublishDialog({
+  getSoftLineBreaks,
   getMarkdown: committedMarkdown,
   getActiveTab: () => getActiveTab() ?? { title: '未命名.md', path: null },
   getSelectionText: () => {
@@ -630,6 +635,7 @@ initFindAndCmd({
 } satisfies FindCmdDeps);
 
 initSettingsDialog({
+  onSoftLineBreaksChange,
   onAutoSaveChange: () => tabs.forEach(scheduleAuto),
   setImmersiveWing,
   onRestoreSessionChange,
@@ -761,6 +767,38 @@ function setFocusMode(on: boolean): void {
   if (box) box.checked = on;
   blueEd.refreshFocusBlock();
   void bridge.settingsSet({ focusMode: on });
+}
+
+let pendingLineBreakRefresh = false;
+function applyLineBreakDisplay() {
+  const on = getSoftLineBreaks();
+  syncSoftLineBreaksControls(on);
+  pendingLineBreakRefresh = composing || blueEd.editor.view.composing;
+  if (pendingLineBreakRefresh) return;
+  const place = capturePlace();
+  const scroll = place.src ?? richScroll;
+  const top = scroll.scrollTop;
+  const anchorY = () => place.src ? sourceMirror(place.src).offset(place.start) - place.src.scrollTop
+    : blueEd.editor.view.coordsAtPos(place.selection.head).top;
+  const y = place.id && scroll.clientHeight ? anchorY() : null;
+  refreshLineBreakDisplay(blueEd.editor, on);
+  if (splitOpen) syncSplitPane();
+  refreshPublishLineBreaks(on);
+  if (y === null) return;
+  requestAnimationFrame(() => {
+    if (place.id !== activeTabId || place.doc !== blueEd.editor.state.doc || currentSource() !== place.src || on !== getSoftLineBreaks()) return;
+    if (scroll.scrollTop === top) scroll.scrollTop += anchorY() - y;
+    blueEd.refreshFloatingTools();
+  });
+}
+
+function onSoftLineBreaksChange(on: boolean) {
+  if (on === getSoftLineBreaks()) return;
+  settings.softLineBreaks = on;
+  applyLineBreakDisplay();
+  if (wasSettingsLoadFailed()) return showToast('设置读取失败，这次调整只在当前窗口生效');
+  settingWrite = settingWrite.then(() => bridge.settingsSet({ softLineBreaks: on }))
+    .catch(() => showToast('没能保存换行偏好，重启后可能恢复'));
 }
 
 function setTypewriterMode(on: boolean): void {
@@ -1915,7 +1953,7 @@ function syncSplitPane(): void {
     if (src.value !== md) src.value = md;
   } else {
     const path = getActiveTab()?.path ?? null;
-    const rendered = renderSplitPreview(md, src => resolveImageDisplaySrc(src, path));
+    const rendered = renderSplitPreview(md, src => resolveImageDisplaySrc(src, path), getSoftLineBreaks());
     anchors = rendered.anchors;
     const tabId = activeTabId;
     const next: SplitDiagrams = prepareSplitDiagrams(rendered.fragment, anchors, splitDiagrams, {
@@ -2107,6 +2145,9 @@ function bindEvents(): void {
     $(id).addEventListener('compositionend', () => {
       if (!composing) return;
       composing = false;
+      if (pendingLineBreakRefresh) queueMicrotask(() => {
+        if (pendingLineBreakRefresh) applyLineBreakDisplay();
+      });
       splitInput(id === 'split-source' ? 1 : 0);
       const tab = getActiveTab();
       if (tab) scheduleAuto(tab);
@@ -2163,6 +2204,7 @@ function bindEvents(): void {
     }
   });
   $('btn-focus').addEventListener('click', () => setFocusMode(!focusMode));
+  $('btn-soft-line-breaks').addEventListener('click', () => setSoftLineBreaks(!getSoftLineBreaks()));
   $('btn-typewriter').addEventListener('click', () => setTypewriterMode(!typewriterMode));
   $('btn-history').addEventListener('click', () => void openHistoryDialog());
   // Ctrl/Cmd + 鼠标滚轮调节文档显示字号（拦截 WebView2 默认整页缩放）
@@ -2456,6 +2498,7 @@ async function bootstrap(): Promise<void> {
   }
 
   settings = await bridge.settingsGet();
+  applyLineBreakDisplay();
   if (wasSettingsLoadFailed()) {
     settings.autoSave = false;
     showToast('设置读取失败，本次已暂停自动保存');

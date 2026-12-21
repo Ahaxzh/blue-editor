@@ -7,8 +7,11 @@ vi.mock('../bridge', () => ({
 }));
 
 import { bridge } from '../bridge';
+import { createBlueEditor } from '../../editor/createEditor';
+import { editorJsonToMarkdown, renderSplitPreview } from '../markdown';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
+  buildPlatformArticle,
   buildPlatformHtml,
   buildPrintHtml,
   buildStandaloneHtml,
@@ -275,4 +278,166 @@ describe('exportDocxBytes', () => {
     expect(bytes[0]).toBe(0x50);
     expect(bytes[1]).toBe(0x4b);
   });
+});
+
+describe('发布与导出统一换行和引用', () => {
+  const md = '> [甲\n乙](https://example.org)  \n> 丙\n>\n> > 内层\n\n> [!TIP]\n> 说明';
+  it.each([['wechat', 'blue'], ['zhihu', 'simple'], ['juejin', 'tech']] as const)('%s 的外链、纯文本、嵌套引用及提示', async (platform, theme) => {
+    for (const on of [true, false]) {
+      const article = await buildPlatformArticle(md, platform, theme, undefined, on);
+      expect(article).toEqual(buildPlatformHtml(md, platform, theme, on));
+      const host = document.createElement('div');
+      host.innerHTML = article.html;
+      const q = host.querySelector('blockquote')!;
+      expect(q.style.borderLeftWidth).toBe('3px');
+      expect(q.style.backgroundColor).toBeTruthy();
+      expect(q.querySelector('p')?.style.color).toBe('inherit');
+      expect(q.querySelector('blockquote')?.style.borderLeftWidth).toBe('2px');
+      expect(q.querySelector('blockquote')?.style.backgroundColor).toBe('transparent');
+      expect(host.querySelectorAll('blockquote')).toHaveLength(2);
+      expect(q.querySelectorAll('br')).toHaveLength(on ? 2 : 1);
+      expect(article.plain).toContain((on ? '甲\n乙' : '甲 乙') + (platform === 'wechat' ? '[1]' : '') + '\n丙');
+      expect(article.html).not.toMatch(/data-blue-soft|data-kind|class=|\[!TIP\]/);
+      expect(article.plain).toContain('提示');
+    }
+  });
+
+  it.each([true, false])('打印快照只改副本，源码和独立网页按 %s 输出', async on => {
+    const dom = document.createElement('div');
+    dom.innerHTML = '<blockquote><p>甲<span data-blue-soft="1"> </span>乙<br data-blue-soft="1">丙<br>丁<br class="ProseMirror-trailingBreak"><img class="ProseMirror-separator"></p></blockquote>';
+    const before = dom.innerHTML;
+    for (const html of [await buildPrintHtml('文', '', null, dom, on), await buildPrintHtml('文', '> 甲\n> 乙\n> 丙  \n> 丁', null, null, on), await buildStandaloneHtml('文', '> 甲\n> 乙\n> 丙  \n> 丁', null, on)]) {
+      const page = new DOMParser().parseFromString(html, 'text/html');
+      expect(page.querySelectorAll('blockquote br')).toHaveLength(on ? 3 : 1);
+      expect(html).toContain('3px solid #71839A');
+      expect(html).toContain('background: #F4F6F9');
+      expect(html).not.toMatch(/data-blue-soft|ProseMirror-/);
+    }
+    expect(dom.innerHTML).toBe(before);
+  });
+
+  it.each([true, false, undefined])('Word 字符串和 JSON 同段换行、缩进、底纹和左线，偏好 %s', async on => {
+    const paragraph = { type: 'paragraph', content: [{ type: 'text', text: '甲' }, { type: 'hardBreak', attrs: { soft: true } }, { type: 'text', text: '乙' }, { type: 'hardBreak' }, { type: 'text', text: '丙' }] };
+    for (const input of ['> 甲\n> 乙  \n> 丙\n>\n> > 内层\n\n> [!TIP]\n> 正文', { type: 'doc', content: [{ type: 'blockquote', content: [paragraph, { type: 'blockquote', content: [{ type: 'paragraph', content: [{ type: 'text', text: '内层' }] }] }] }, { type: 'callout', content: [{ type: 'paragraph', content: [{ type: 'text', text: '正文' }] }] }] }]) {
+      const xml = strFromU8(unzipSync(await exportDocxBytes(input, null, on))['word/document.xml']);
+      const doc = new DOMParser().parseFromString(xml, 'application/xml');
+      const paragraphs = doc.getElementsByTagName('w:p');
+      expect(paragraphs[0].getElementsByTagName('w:br')).toHaveLength(on ? 2 : 1);
+      expect(paragraphs[0].textContent).toBe(on ? '甲乙丙' : '甲 乙丙');
+      expect(xml.match(/w:fill="F4F6F9"/g)).toHaveLength(2);
+      expect(xml.match(/w:color="71839A"/g)).toHaveLength(2);
+      expect(xml).toContain('w:sz="18"');
+      expect(xml).toContain('w:left="720"');
+      expect(paragraphs[2].getElementsByTagName('w:pBdr')).toHaveLength(0);
+    }
+  });
+
+  it.each([true, false])('H1、H3 同一份保存稿在分屏、发布、网页、打印和 Word 里按偏好 %s 保留换行和标题', async on => {
+    const text = (text: string) => ({ type: 'text', text });
+    const soft = { type: 'hardBreak', attrs: { soft: true } };
+    const hard = { type: 'hardBreak', attrs: { soft: false } };
+    const content = [
+      [soft, text('甲')], [text('乙'), soft], [text('甲'), hard, soft, text('乙')],
+      [text('甲'), soft, hard, text('乙')], [text('甲'), soft, soft, text('乙')],
+    ].map(content => ({ type: 'paragraph', content }));
+    const headings = [1, 2, 3, 4, 5, 6].map(level => ({
+      type: 'heading', attrs: { level }, content: [text('甲'), soft, text('乙'), ...(level > 2 ? [hard, text('丙')] : [])],
+    }));
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [...content, ...headings] });
+    const s = on ? '\n' : ' ';
+    const expected = [`${s}甲`, `乙${s}`, `甲\n${s}乙`, `甲${s}\n乙`, `甲${s}${s}乙`,
+      ...headings.map(h => `甲${s}乙${h.attrs.level > 2 ? '\n丙' : ''}`)];
+    const pages = [
+      buildPlatformHtml(saved, 'zhihu', 'simple', on).html,
+      await buildStandaloneHtml('标题', saved, null, on),
+      await buildPrintHtml('标题', saved, null, null, on),
+    ].map(html => new DOMParser().parseFromString(html, 'text/html').body);
+    for (const root of [renderSplitPreview(saved, undefined, on).fragment, ...pages]) {
+      expect(root.querySelector('[data-blue-soft]')).toBeNull();
+      root.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      const blocks = [...root.querySelectorAll('p,h1,h2,h3,h4,h5,h6')];
+      expect(blocks.map(el => el.textContent)).toEqual(expected);
+      expect(blocks.slice(content.length).map(el => el.tagName)).toEqual(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+    }
+    const xml = strFromU8(unzipSync(await exportDocxBytes(saved, null, on))['word/document.xml']);
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    for (const br of [...doc.getElementsByTagName('w:br')]) br.replaceWith('\n');
+    expect([...doc.getElementsByTagName('w:p')].map(p => p.textContent)).toEqual(expected);
+    expect([...doc.getElementsByTagName('w:pStyle')].map(p => p.getAttribute('w:val')))
+      .toEqual(headings.map(h => `Heading${h.attrs.level}`));
+  });
+
+  it.each([true, false])('R2-H3 表格换行偏好 %s 下，改前言后两轮打印、网页、分屏、三平台和 Word 一致', async on => {
+    const div = () => document.createElement('div');
+    const host = createBlueEditor({
+      element: div(), scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
+      getDocPath: () => null, isTypewriter: () => false, isFocusMode: () => false, getSoftLineBreaks: () => on,
+      onChange: vi.fn(), onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast: vi.fn(),
+    });
+    const expected = on ? '甲\n乙\n丙' : '甲 乙\n丙';
+    try {
+      host.setMarkdown('前言\n\n|列|\n|---|\n|甲&#10;乙<br>丙|');
+      const { editor } = host;
+      editor.view.dispatch(editor.state.tr.insertText('改', 1));
+      const original = editor.getJSON();
+      for (let i = 0; i < 2; i++) {
+        const saved = host.getMarkdown();
+        const pages = [
+          await buildPrintHtml('文', saved, null, editor.view.dom, on),
+          await buildPrintHtml('文', saved, null, null, on),
+          await buildStandaloneHtml('文', saved, null, on),
+        ];
+        for (const [platform, theme] of [['wechat', 'blue'], ['zhihu', 'simple'], ['juejin', 'tech']] as const) {
+          const article = await buildPlatformArticle(saved, platform, theme, undefined, on);
+          expect(article.plain).toContain(expected);
+          pages.push(article.html);
+        }
+        const roots = pages.map(html => new DOMParser().parseFromString(html, 'text/html').body);
+        for (const root of [renderSplitPreview(saved, undefined, on).fragment, ...roots]) {
+          root.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+          expect(root.querySelector('td')?.textContent).toBe(expected);
+        }
+        for (const input of [editor.getJSON(), saved]) {
+          const xml = strFromU8(unzipSync(await exportDocxBytes(input, null, on))['word/document.xml']);
+          const doc = new DOMParser().parseFromString(xml, 'application/xml');
+          for (const br of [...doc.getElementsByTagName('w:br')]) br.replaceWith('\n');
+          expect([...doc.getElementsByTagName('w:tc')].map(cell => cell.textContent)).toEqual(['列', expected]);
+        }
+        host.setMarkdown(saved);
+        expect(editor.getJSON()).toEqual(original);
+      }
+    } finally {
+      host.destroy();
+    }
+  });
+
+  it('Word 的折叠正文按偏好分段，列表继承引用样式', async () => {
+    for (const on of [true, false]) {
+      const source = '> - 列表\n\n<details><summary>详情</summary>甲\n乙</details>';
+      const xml = strFromU8(unzipSync(await exportDocxBytes(source, null, on))['word/document.xml']);
+      const paragraphs = new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('w:p');
+      expect(paragraphs[0].getElementsByTagName('w:pBdr')).toHaveLength(1);
+      expect([...paragraphs].slice(1).map(p => p.textContent)).toEqual(on ? ['详情', '甲', '乙'] : ['详情', '甲 乙']);
+    }
+  });
+});
+
+// PR #10 回归：相邻两行加粗写进 Word 时，开启单回车换行保留换行，关闭时用空格分隔，不能粘成 NameAge。
+it('PR #10 相邻两行加粗导出 Word：开启保留换行、关闭用空格分隔且都加粗', async () => {
+  for (const on of [true, false]) {
+    const xml = strFromU8(unzipSync(await exportDocxBytes('**Name**\n**Age**', null, on))['word/document.xml']);
+    const paragraph = new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('w:p')[0];
+    const runs = [...paragraph.getElementsByTagName('w:r')];
+    const rendered = runs.map(run => run.getElementsByTagName('w:br').length
+      ? '\n'
+      : [...run.getElementsByTagName('w:t')].map(t => t.textContent).join('')).join('');
+    expect(rendered).toBe(on ? 'Name\nAge' : 'Name Age');
+    expect(rendered).not.toContain('NameAge');
+    expect(paragraph.getElementsByTagName('w:br')).toHaveLength(on ? 1 : 0);
+    expect(runs.flatMap(run => [...run.getElementsByTagName('w:t')].map(t => t.textContent)))
+      .toEqual(on ? ['Name', 'Age'] : ['Name', ' ', 'Age']);
+    const boldRuns = runs.filter(run => run.getElementsByTagName('w:b').length === 1);
+    expect(boldRuns.map(run => run.getElementsByTagName('w:t')[0].textContent)).toEqual(['Name', 'Age']);
+    expect(xml).not.toContain('NameAge');
+  }
 });

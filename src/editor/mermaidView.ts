@@ -7,13 +7,13 @@ export interface DiagramOptions {
   getTabId?: () => string;
   getGeneration?: () => number;
   diagramsPaused?: () => boolean;
-  registerDiagram?: (dom: HTMLElement, block: DiagramBlock) => () => void;
+  registerDiagram?: (dom: HTMLElement, block: DiagramBlock, switched: boolean) => () => void;
 }
 export interface DiagramBlock {
   pause(): void;
   resume(reset: boolean, initialTheme?: DiagramTheme): void;
   find(open: boolean): void;
-  selection(enter: boolean): void;
+  selection(enter: boolean): HTMLElement | undefined;
   composition(active: boolean): void;
   update(source: string, language: string): void;
   destroy(): void;
@@ -194,12 +194,17 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     sync();
     if (state === 'waiting' && !timer && !job) schedule();
     if (!editor.isEditable) return;
+    // 先让编辑器接管已显示的源码，再同步选区。重开宽图时原位置可能在视口外。
+    editor.view.focus();
     const { selection, tr } = editor.state;
-    if (!(selection instanceof TextSelection && selection.$from.start() === pos + 1 && selection.$from.sameParent(selection.$to))) {
-      tr.setSelection(TextSelection.create(tr.doc, pos + 1));
+    const inside = selection instanceof TextSelection && selection.$from.start() === pos + 1
+      && selection.$from.sameParent(selection.$to);
+    if (!inside || !selection.empty) {
+      tr.setSelection(TextSelection.create(tr.doc, inside ? selection.head : pos + 1));
       editor.view.dispatch(tr.setMeta('addToHistory', false));
     }
-    editor.view.focus();
+    // 选区更新会同步折叠上一张图的源码，等布局稳定后再定位光标。
+    editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).scrollIntoView());
   }
   function finish() {
     const pos = getPos();
@@ -224,6 +229,10 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
   preview.onpointerdown = e => {
     down = e;
     dragged = e.button !== 0 || (e.target === preview && (e.offsetY >= preview.clientHeight || e.offsetX >= preview.clientWidth));
+  };
+  preview.onmousedown = e => {
+    // 只阻止点图时预览抢焦点，保留滚动条拖动和 Tab 键聚焦。
+    if (e.button === 0 && !dragged && editor.isEditable) e.preventDefault();
   };
   preview.onpointermove = e => {
     if (down && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) > 5) dragged = true;
@@ -283,10 +292,12 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
       const cross = !inside && !(sel instanceof NodeSelection) && sel.from < pos + source.length + 2 && sel.to > pos;
       const next = inside && entering && editor.isEditable ? 'edit' : inside || cross ? mode : 'view';
       if (mode === next && cross === spanning) return;
+      const revealStart = pre.hidden && next === 'edit' && sel.empty && sel.from === pos + 1;
       mode = next;
       spanning = cross;
       sync();
       if (mode === 'edit' && state === 'waiting' && !timer && !job) schedule();
+      return revealStart ? pre : undefined;
     },
     composition(active) {
       if (composing === active && (active || state !== 'waiting' || job || timer)) return;
@@ -310,14 +321,14 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
       pre.hidden = false;
     },
   };
-  const unregister = options.registerDiagram?.(dom, block);
+  const unregister = options.registerDiagram?.(dom, block, switched);
   if (!options.diagramsPaused?.()) {
     block.resume(true);
     if (!source && editor.isEditable) {
       mode = 'edit';
       sync();
       if (!job) schedule();
-    } else if (switched) block.selection(true);
+    }
   }
   return block;
 }

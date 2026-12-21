@@ -204,6 +204,7 @@
               <strong>写作偏好</strong>
               <button id="btn-focus" type="button" class="writing-switch" role="switch" aria-checked="false"><span>专注模式<small>淡化当前段落以外的文字</small></span></button>
               <button id="btn-typewriter" type="button" class="writing-switch" role="switch" aria-checked="false"><span>打字机模式<small>让输入行保持在屏幕中央</small></span></button>
+              <button id="btn-soft-line-breaks" type="button" class="writing-switch" role="switch" aria-checked="true"><span>单回车直接换行<small>按原文逐行显示</small></span></button>
             </div>
             <div class="width-pop-section wing-choice">
               <span>沉浸两翼</span>
@@ -736,6 +737,10 @@
           <label class="set-toggle">
             <input id="set-show-reading-time" type="checkbox" checked>
             <span><strong>在底栏显示预计阅读时间</strong></span>
+          </label>
+          <label class="set-toggle" for="set-soft-line-breaks">
+            <input id="set-soft-line-breaks" type="checkbox" checked aria-labelledby="soft-break-label" aria-describedby="soft-break-hint">
+            <span><strong id="soft-break-label">单回车直接换行</strong><small id="soft-break-hint">和 Typora 一样，段落里按一次回车就换行显示。关闭后按标准 Markdown 合并成一段。富文本里按 Shift+Enter 始终换行。</small></span>
           </label>
           <label class="set-toggle">
             <input id="set-focus-mode" type="checkbox">

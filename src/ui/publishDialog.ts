@@ -20,6 +20,7 @@ import { $ } from './dom';
 export type PublishTab = 'wechat' | 'card' | 'export';
 
 export interface PublishDialogDeps {
+  getSoftLineBreaks?: () => boolean;
   getMarkdown: () => string;
   getActiveTab: () => { id?: string; title: string; path: string | null };
   getSelectionText: () => string;
@@ -87,7 +88,7 @@ function captureDocument(includeDom = false) {
   const markdown = d().getMarkdown();
   // 富文本打印需要保留公式和代码高亮，不能在选择保存位置后再读编辑器。
   const editorDom = includeDom && !d().isSourceMode() ? d().getEditorDom()?.cloneNode(true) as HTMLElement : null;
-  return { tabId: id, title, filePath: path, markdown, editorDom };
+  return { tabId: id, title, filePath: path, markdown, editorDom, softLineBreaks: d().getSoftLineBreaks?.() };
 }
 
 type PublishDocument = ReturnType<typeof captureDocument>;
@@ -100,19 +101,23 @@ function exportDocument(includeDom = false): PublishDocument {
   return $<HTMLDialogElement>('publish-dialog').open && preview ? preview : captureDocument(includeDom);
 }
 
-// 发布预览和富文本复制使用同一份内联样式，避免平台过滤伪元素后丢失引号。
+function breakArgs({ softLineBreaks }: PublishDocument): [] | [boolean] {
+  return softLineBreaks === undefined ? [] : [softLineBreaks];
+}
+
+export function refreshPublishLineBreaks(on: boolean) {
+  if (preview && $<HTMLDialogElement>('publish-dialog').open) {
+    refreshPublishPreview({ ...preview, softLineBreaks: on, editorDom: null });
+  }
+}
+
+// 发布预览和富文本复制使用同一份内联样式。
 function platformArticle(result: PlatformArticle) {
   const tpl = document.createElement('template');
   tpl.innerHTML = result.html;
-  tpl.content.querySelectorAll<HTMLElement>('h2, blockquote').forEach((el) => {
+  tpl.content.querySelectorAll<HTMLElement>('h2').forEach((el) => {
     el.style.removeProperty('border-left');
     el.style.removeProperty('padding-left');
-    if (el.tagName !== 'BLOCKQUOTE') return;
-    el.style.cssText = 'margin:1.4em 1.8em;color:#526071';
-    const mark = document.createElement('span');
-    mark.style.cssText = 'float:left;margin-left:-.72em;color:#a2acb8;font:2em/1 Georgia,serif';
-    mark.textContent = '“';
-    el.prepend(mark);
   });
   return { ...result, html: tpl.innerHTML };
 }
@@ -139,7 +144,7 @@ function refreshPublishPreview(doc: PublishDocument): void {
     copy.disabled = false;
     if (result.diagramFallbackCount) d().showToast(`有 ${result.diagramFallbackCount} 张图没画出来，已保留源码`);
   }
-  const result = buildPlatformArticle(snapshot.markdown, platform, theme, signal);
+  const result = buildPlatformArticle(snapshot.markdown, platform, theme, signal, ...breakArgs(snapshot));
   if (!(result instanceof Promise)) {
     display(result);
     return;
@@ -151,7 +156,7 @@ function refreshPublishPreview(doc: PublishDocument): void {
   void result.then(article => {
     if (active()) display(article);
   }, () => {
-    if (active()) display(buildPlatformHtml(snapshot.markdown, platform, theme));
+    if (active()) display(buildPlatformHtml(snapshot.markdown, platform, theme, ...breakArgs(snapshot)));
   });
 }
 
@@ -207,7 +212,7 @@ export async function handleExportDocx(): Promise<void> {
   const picked = await pickExportPath(defName, 'Word 文档', 'docx');
   if (!picked) return;
   try {
-    const bytes = await exportDocxBytes(tab.markdown, tab.filePath);
+    const bytes = await exportDocxBytes(tab.markdown, tab.filePath, ...breakArgs(tab));
     await bridge.writeBinaryFile(picked, bytes);
     d().showToast('Word 文档已保存');
   } catch {
@@ -234,7 +239,7 @@ let cleanupPrint: (() => void) | null = null;
 
 // 系统打印读取整个页面。打印期间只显示快照，编辑器仍可正常切换标签。
 async function printSnapshot(tab: PublishDocument): Promise<void> {
-  const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom);
+  const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom, ...breakArgs(tab));
   const page = new DOMParser().parseFromString(html, 'text/html');
   const sheet = document.createElement('section');
   sheet.id = 'publish-print';
@@ -293,7 +298,7 @@ export async function handleExportPdf(): Promise<void> {
       showExportProgress('正在导出 PDF', p.percent, p.text);
     });
     await new Promise((r) => setTimeout(r, 40));
-    const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom);
+    const html = await buildPrintHtml(tab.title, tab.markdown, tab.filePath, tab.editorDom, ...breakArgs(tab));
     await bridge.exportPdf(html, picked);
     showExportProgress('正在导出 PDF', 100, 'PDF 导出完成');
     await new Promise((r) => setTimeout(r, 260));
@@ -313,7 +318,7 @@ export async function handleExportHtml(): Promise<void> {
   const picked = await pickExportPath(defName, 'HTML 网页', 'html');
   if (!picked) return;
   try {
-    const html = await buildStandaloneHtml(tab.title, tab.markdown, tab.filePath);
+    const html = await buildStandaloneHtml(tab.title, tab.markdown, tab.filePath, ...breakArgs(tab));
     await bridge.writeBinaryFile(picked, new TextEncoder().encode(html));
     d().showToast('单文件 HTML 导出完成');
   } catch {

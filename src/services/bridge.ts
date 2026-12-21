@@ -80,6 +80,7 @@ export interface AppSettings {
   assetDirMode?: 'per-doc' | 'shared';
   assetDirName?: string;
   showReadingTime?: boolean;
+  softLineBreaks?: boolean;
   skin?: SkinId;
   /** 明暗模式：浅色 / 深色 / 跟随系统（默认跟随当前皮肤） */
   themeMode?: ThemeMode;

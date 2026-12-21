@@ -1115,26 +1115,29 @@ body.is-resizing-col {
   border-radius: var(--ui-radius-xs);
 }
 
-/* 引号悬在正文左侧，不占用首行位置 */
 :is(.ProseMirror, .split-preview) blockquote {
-  position: relative;
-  margin: 1.5em 1.8em;
+  margin: 1.15em 0;
+  padding: .7em 1em;
   color: var(--ui-text2);
+  border-left: 3px solid var(--ui-accent);
+  border-radius: 0 var(--ui-radius-md) var(--ui-radius-md) 0;
+  background: var(--ui-card);
+  background: color-mix(in srgb, var(--ui-accent) 7%, var(--ui-sheet, var(--ui-bg)));
+  border-left-color: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-sheet, var(--ui-bg)));
+  overflow-wrap: anywhere;
 }
-
-:is(.ProseMirror, .split-preview) blockquote::before {
-  content: '“' / '';
-  position: absolute;
-  right: calc(100% + .14em);
-  top: -.04em;
-  font: 2.5em/1 Georgia, serif;
-  color: var(--ui-accent);
-  opacity: .7;
-  pointer-events: none;
+:is(.ProseMirror, .split-preview) blockquote blockquote {
+  margin: .55em 0;
+  padding: .25em 0 .25em .75em;
+  border-left-width: 2px;
+  border-radius: 0;
+  background: transparent;
 }
-
-.ProseMirror blockquote p {
-  margin: 0.25em 0;
+:is(.ProseMirror, .split-preview) blockquote > p { margin: .35em 0; }
+:is(.ProseMirror, .split-preview) blockquote > :first-child { margin-top: 0; }
+:is(.ProseMirror, .split-preview) blockquote > :last-child { margin-bottom: 0; }
+@media (forced-colors: active) {
+  :is(.ProseMirror, .split-preview) blockquote { border-left-color: CanvasText; }
 }
 
 .ProseMirror hr {
@@ -1417,6 +1420,12 @@ body.is-resizing-col {
   border: 1px solid var(--ui-border);
 }
 .code-block-wrap.diagram-view { background: transparent; }
+.code-block-wrap[data-blue-diagram] > pre { caret-color: var(--ui-accent); }
+.code-block-wrap[data-blue-diagram] > pre > code {
+  display: block;
+  min-width: 100%;
+  caret-color: inherit;
+}
 .code-block-wrap[data-blue-diagram] > pre[hidden],
 .code-block-wrap > .blue-diagram[hidden],
 .blue-diagram-status:empty { display: none; }
@@ -4603,12 +4612,30 @@ dialog::backdrop {
     color: #000000 !important;
     display: block;
   }
-  :where(.editor-sheet) {
+  .editor-sheet {
+    background: #fff !important;
+    color: #202020;
+    --ui-sheet: #fff;
+    --ui-accent: #2563eb;
+    --ui-accent-soft: #eff6ff;
+    --table-head: #f3f6fb;
+    --ui-border2: #d4dbe4;
     --ui-text: #202020;
     --ui-heading: #111;
     --ui-muted: #575757;
     --ui-text2: #464646;
     --ui-code-bg: #f6f6f6;
+  }
+  :is(.ProseMirror, .split-preview) blockquote {
+    background: #F4F6F9;
+    color: #344054;
+    border-left: 3px solid #71839A;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  :is(.ProseMirror, .split-preview) blockquote blockquote {
+    background: transparent;
+    border-left-width: 2px;
   }
   .ProseMirror pre {
     --hljs-comment: #6a737d;

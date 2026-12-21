@@ -1,6 +1,6 @@
 // 定制 ProseMirror / TipTap 扩展：KaTeX 行内/块级公式、Callout 提示框、增强代码块、可拖拽缩放图片、专业多格式剪贴板
 
-import { type Command, Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
+import { type Command, type Editor, Extension, InputRule, Node, mergeAttributes, nodeInputRule } from '@tiptap/core';
 import { textblockTypeInputRule } from '@tiptap/core';
 import CodeBlockLowlight, { type CodeBlockLowlightOptions } from '@tiptap/extension-code-block-lowlight';
 import { inTableCell } from './mermaidInsert';
@@ -9,7 +9,8 @@ import { createDiagramBlock, type DiagramBlock, type DiagramOptions } from './me
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 import { closeHistory, redo, undo } from '@tiptap/pm/history';
 import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
-import { DOMSerializer } from '@tiptap/pm/model';
+import { DOMSerializer, type Node as PMNode } from '@tiptap/pm/model';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { common, createLowlight } from 'lowlight';
 import katex from 'katex';
 import { resolveImageDisplaySrc } from '../services/bridge';
@@ -867,6 +868,108 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
   },
 });
 
+interface BreakOptions { getSoftLineBreaks?: () => boolean }
+const breakKey = new PluginKey<{ on: boolean; decorations: DecorationSet }>('lineBreakDisplay');
+
+function breakDecorations(doc: PMNode, from = 0, to = doc.content.size) {
+  const items: Decoration[] = [];
+  doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type.name === 'hardBreak' && node.attrs.soft === true) {
+      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-soft-joined' }, { join: true }));
+    } else if (node.type.name === 'rawHtmlBlock' && /<details\b/i.test(node.attrs.raw)) {
+      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-details-joined' }, { details: true }));
+    }
+  });
+  return items;
+}
+
+function mapBreakDecorations(tr: Transaction, old: DecorationSet) {
+  const { doc, mapping } = tr;
+  // 每步的位置先映射到最终文档，扩到完整文本块后再重扫。属性变更可能没有映射范围。
+  const ranges: { from: number; to: number }[] = [];
+  mapping.maps.forEach((map, i) => {
+    const rest = mapping.slice(i + 1);
+    map.forEach((_a, _b, start, end) => {
+      const left = doc.resolve(rest.map(start, -1));
+      const right = doc.resolve(rest.map(end, 1));
+      ranges.push({ from: left.parent.isTextblock ? left.start() : left.pos, to: right.parent.isTextblock ? right.end() : right.pos });
+    });
+  });
+  if (!ranges.length || ranges.some(r => r.from > r.to || (!r.from && r.to === doc.content.size))) {
+    return DecorationSet.create(doc, breakDecorations(doc));
+  }
+  let mapped = old.map(mapping, doc);
+  for (const { from, to } of ranges) {
+    if (from === to) continue;
+    mapped = mapped.remove(mapped.find(from, to).filter(d => d.from < to && d.to > from));
+    mapped = mapped.add(doc, breakDecorations(doc, from, to));
+  }
+  return mapped;
+}
+
+// 保留 StarterKit 的换行命令、快捷键和剪贴板序列化，只切换节点的显示方式。
+export const LineBreakDisplay = Extension.create<BreakOptions>({
+  name: 'lineBreakDisplay',
+  addGlobalAttributes() {
+    return [{ types: ['hardBreak'], attributes: {
+      soft: {
+        default: false,
+        parseHTML: el => el.getAttribute('data-blue-soft') === '1',
+        renderHTML: attrs => attrs.soft === true ? { 'data-blue-soft': '1' } : {},
+      },
+    } }];
+  },
+  addProseMirrorPlugins() {
+    const initial = (doc: PMNode, on: boolean) => ({
+      on, decorations: on ? DecorationSet.empty : DecorationSet.create(doc, breakDecorations(doc)),
+    });
+    return [new Plugin({
+      key: breakKey,
+      state: {
+        init: (_, state) => initial(state.doc, this.options.getSoftLineBreaks?.() !== false),
+        apply(tr, prev) {
+          const change = tr.getMeta(breakKey);
+          if (change) return initial(tr.doc, change.on);
+          if (prev.on || !tr.docChanged) return prev;
+          return { on: false, decorations: mapBreakDecorations(tr, prev.decorations) };
+        },
+      },
+      props: {
+        decorations: state => breakKey.getState(state)?.decorations,
+        nodeViews: {
+          hardBreak(node, _view, _pos, decorations) {
+            const joined = decorations.some(d => d.spec.join);
+            const dom = document.createElement(joined ? 'span' : 'br');
+            if (node.attrs.soft === true) dom.dataset.blueSoft = '1';
+            if (joined) {
+              dom.contentEditable = 'false';
+              dom.textContent = ' ';
+            }
+            return { dom, update: (next, decos) => node.sameMarkup(next) && joined === decos.some(d => d.spec.join) };
+          },
+        },
+      },
+    })];
+  },
+});
+
+const pendingBreakMode = new WeakMap<Editor, boolean>();
+export function refreshLineBreakDisplay(editor: Editor, on: boolean) {
+  if (editor.isDestroyed) return;
+  if (editor.view.composing) {
+    if (!pendingBreakMode.has(editor)) {
+      editor.view.dom.addEventListener('compositionend', () => queueMicrotask(() => {
+        const last = pendingBreakMode.get(editor);
+        if (last !== undefined) refreshLineBreakDisplay(editor, last);
+      }), { once: true });
+    }
+    pendingBreakMode.set(editor, on);
+    return;
+  }
+  pendingBreakMode.delete(editor);
+  editor.view.dispatch(editor.state.tr.setMeta(breakKey, { on }).setMeta('addToHistory', false));
+}
+
 export interface RawHtmlEdit {
   hasChanges(): boolean;
   affectedBy(tr: Transaction): boolean;
@@ -874,7 +977,7 @@ export interface RawHtmlEdit {
   cancel(): void;
 }
 
-export interface RawHtmlBlockOptions {
+export interface RawHtmlBlockOptions extends BreakOptions {
   getTabId?: () => string;
   getGeneration?: () => number;
   edits?: Set<RawHtmlEdit>;
@@ -966,9 +1069,14 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
       let destroyed = false;
       dom.append(preview, editBtn, editWrap);
 
+      let deferredPreview = false;
       const renderPreview = () => {
+        deferredPreview = false;
         const raw = String(currentNode.attrs.raw || '');
-        preview.innerHTML = renderRawHtmlPreview(raw);
+        const open = preview.querySelector('details')?.open;
+        preview.innerHTML = renderRawHtmlPreview(raw, undefined, nodeOptions.getSoftLineBreaks?.() !== false);
+        const details = preview.querySelector('details');
+        if (details && open !== undefined) details.open = open;
         preview.querySelectorAll<HTMLImageElement>('img[src]').forEach(img =>
           displayImage(img, img.getAttribute('src')!, nodeOptions.getDocPath?.() ?? null));
         // 纯不可见锚点不留大空白，方便阅读又保留锚点能力
@@ -1001,6 +1109,7 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
           editWrap.hidden = true;
           preview.hidden = false;
           editBtn.hidden = false;
+          if (deferredPreview && !destroyed) renderPreview();
         };
         const hasChanges = () => isCurrent() && textarea.value !== initial;
         const affectedBy = (tr: Transaction) => {
@@ -1120,7 +1229,10 @@ export const RawHtmlBlock = Node.create<RawHtmlBlockOptions>({
         update(updatedNode) {
           if (updatedNode.type.name !== 'rawHtmlBlock') return false;
           currentNode = updatedNode;
-          if (active?.isCurrent()) return true;
+          if (active?.isCurrent()) {
+            deferredPreview = true;
+            return true;
+          }
           active?.cancel();
           renderPreview();
           return true;

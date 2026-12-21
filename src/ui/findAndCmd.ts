@@ -13,7 +13,7 @@ import { closeTreeContextMenu, getWorkspaceFilesFlat } from './fileTree';
 import { openHelpDialog } from './helpDialog';
 import { openHistoryDialog } from './historyDialog';
 import { handleExportDocx, handleExportHtml, handleExportPdf, openPublishDialog } from './publishDialog';
-import { openSettingsDialog, setAutoSave, setReadingTime } from './settingsDialog';
+import { openSettingsDialog, setAutoSave, setReadingTime, setSoftLineBreaks } from './settingsDialog';
 import {
   activateCustomTheme,
   applyShowPublishButton,
@@ -351,6 +351,7 @@ function collectCommands(): CmdEntry[] {
       },
     },
     { title: '在底栏显示预计阅读时间', sub: settings.showReadingTime === false ? '点击显示' : '点击隐藏', run: () => setReadingTime(settings.showReadingTime === false) },
+    { title: '单回车直接换行', sub: settings.softLineBreaks === false ? '标准 Markdown · 软换行 · 点击开启' : 'Typora · 软换行 · 点击关闭', run: () => setSoftLineBreaks(d().getSettings().softLineBreaks === false) },
     { title: '自动保存', sub: wasSettingsLoadFailed() ? '设置读取失败，本次暂停' : settings.autoSave === false ? '点击开启' : '点击关闭', run: () => setAutoSave(settings.autoSave === false) },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
     { title: '插入 Mermaid 流程图', sub: '图表 · flowchart', run: insertAtOpening },

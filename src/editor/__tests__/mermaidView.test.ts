@@ -30,10 +30,13 @@ function setup(text = md) {
     onChange, onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast });
   host.setMarkdown(text);
   const { editor } = host;
+  // jsdom 没有文字布局，记录 ProseMirror 的滚动请求，实际位置在浏览器里验证。
+  const scrollToCaret = vi.fn(() => true);
+  editor.view.setProps({ handleScrollToSelection: scrollToCaret });
   const dom = editor.view.dom;
   const pre = dom.querySelector('pre')!;
   const toggle = dom.querySelector<HTMLButtonElement>('.blue-diagram-toggle');
-  return { dom, pre, toggle, editor, onChange, onToast, render, switchTab: () => { tab = '2'; },
+  return { dom, pre, toggle, editor, scrollToCaret, onChange, onToast, render, switchTab: () => { tab = '2'; },
     changeTheme: () => subscribe.mock.calls[0][0]({ key: '深色', variables: {} }) };
 }
 afterEach(() => {
@@ -265,6 +268,93 @@ it('首块默认看图，点图编辑，完成时选中唯一的块，换肤不�
   expect(undoDepth(editor.state)).toBe(0);
   expect(onChange).not.toHaveBeenCalled();
 });
+it.each(['点图', '编辑按钮'])('%s 和重复进入先聚焦，再把插入点放到可见的源码里', async entry => {
+  const { editor, dom, pre, toggle, scrollToCaret } = setup('前言\n\n' + md);
+  await vi.advanceTimersByTimeAsync(0);
+  const code = pre.querySelector('code')!;
+  const preview = dom.querySelector<HTMLElement>('.blue-diagram')!;
+  const target = entry === '点图' ? preview : toggle;
+  const focused: boolean[] = [];
+  editor.on('transaction', ({ transaction }) => {
+    if (transaction.selectionSet && !pre.hidden) focused.push(editor.view.hasFocus());
+  });
+  for (let i = 0; i < 2; i++) {
+    expect(pre.hidden).toBe(true);
+    target.focus();
+    target.click();
+    expect(pre.hidden).toBe(false);
+    expect(document.activeElement).toBe(dom);
+    expect(editor.view.hasFocus()).toBe(true);
+    const sel = window.getSelection()!;
+    expect(sel.rangeCount).toBe(1);
+    expect(sel.isCollapsed).toBe(true);
+    expect(code.contains(sel.anchorNode)).toBe(true);
+    expect(code.contains(sel.focusNode)).toBe(true);
+    expect(sel.anchorOffset).toBe(0);
+    expect(scrollToCaret).toHaveBeenCalledTimes(i + 1);
+    toggle.click();
+  }
+  expect(focused).toEqual([true, true]);
+  expect(undoDepth(editor.state)).toBe(0);
+});
+
+it.each(['.blue-diagram', '.blue-diagram-toggle'])('通过 %s 切到第二张图，先折叠第一张的长源码再滚到光标', entry => {
+  const long = md.replace(' A-->B', ' %% 注释\n'.repeat(38) + ' A-->B');
+  const { dom, editor, scrollToCaret } = setup(`${long}\n\n${md}`);
+  const [first, second] = dom.querySelectorAll('pre');
+  const [open, next] = dom.querySelectorAll<HTMLElement>(entry);
+  open.click();
+  expect(first.hidden).toBe(false);
+  expect(second.hidden).toBe(true);
+  const atScroll: boolean[][] = [];
+  scrollToCaret.mockImplementation(() => {
+    atScroll.push([first.hidden, second.hidden, second.contains(window.getSelection()!.anchorNode)]);
+    return true;
+  });
+  next.click();
+  expect(atScroll).toEqual([[true, false, true]]);
+  expect(editor.state.selection.from).toBe(editor.state.doc.firstChild.nodeSize + 1);
+  expect(undoDepth(editor.state)).toBe(0);
+});
+
+it('重复点图时保留源码中的插入点，选中文字时收起到选区活动端', () => {
+  const { editor, dom, pre, scrollToCaret } = setup();
+  const preview = dom.querySelector<HTMLElement>('.blue-diagram')!;
+  preview.click();
+  editor.commands.setTextSelection(5);
+  preview.click();
+  expect(window.getSelection()!.anchorOffset).toBe(4);
+  editor.commands.setTextSelection({ from: 3, to: 8 });
+  preview.click();
+  const sel = window.getSelection()!;
+  expect(sel.isCollapsed).toBe(true);
+  expect(sel.anchorNode).toBe(pre.querySelector('code')!.firstChild);
+  expect(sel.anchorOffset).toBe(7);
+  expect(editor.state.selection.from).toBe(8);
+  expect(scrollToCaret).toHaveBeenCalledTimes(3);
+});
+
+it('点图不抢焦点，拖动预览或横向滚动条不展开源码', () => {
+  const { dom, pre } = setup();
+  const preview = dom.querySelector<HTMLElement>('.blue-diagram')!;
+  Object.defineProperties(preview, { clientWidth: { value: 200 }, clientHeight: { value: 100 } });
+  const press = (y: number) => {
+    preview.dispatchEvent(new PointerEvent('pointerdown', { clientX: 10, clientY: y }));
+    return preview.dispatchEvent(new MouseEvent('mousedown', { clientX: 10, clientY: y, cancelable: true }));
+  };
+  const click = (y: number) => preview.dispatchEvent(new MouseEvent('click', { clientX: 10, clientY: y }));
+  expect(press(102)).toBe(true);
+  click(102);
+  expect(pre.hidden).toBe(true);
+  expect(press(20)).toBe(false);
+  preview.dispatchEvent(new PointerEvent('pointermove', { clientX: 25, clientY: 20 }));
+  click(20);
+  expect(pre.hidden).toBe(true);
+  expect(press(20)).toBe(false);
+  click(20);
+  expect(pre.hidden).toBe(false);
+});
+
 it('查找切换和关闭只清除临时展开，移出光标折叠', () => {
   const { editor, dom, pre, toggle } = setup(md + '\n\n' + md + '\n\n结尾');
   const next = editor.state.doc.firstChild.nodeSize + 1;
@@ -337,11 +427,40 @@ it('跨块选区只临时显示源码，恢复历史后不复用旧帧', async (
   expect(dom.querySelector('.blue-diagram svg')).toBeNull();
   expect(dom.querySelector('pre').hidden).toBe(false);
 });
-it('空段插入后即使光标坐标没有变化也直接编辑', () => {
+it('从长图源码首行插图，先折叠旧源码再定位新图一次', () => {
+  const source = md.replace(' A-->B', ' A-->B\n'.repeat(39).trimEnd());
+  const { editor, dom, pre, toggle } = setup(source + '\n\n正文'.repeat(45));
+  toggle.click();
+  expect(pre.hidden).toBe(false);
+  expect(editor.state.selection.from).toBe(1);
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  const calls: unknown[] = [];
+  HTMLElement.prototype.scrollIntoView = function (options) {
+    calls.push([this, pre.hidden, this.hidden, options]);
+  };
+  try {
+    expect(insertMermaid(editor)).toBe(true);
+    const next = dom.querySelectorAll('pre')[1];
+    expect(calls).toEqual([[next, true, false, { block: 'nearest', inline: 'nearest' }]]);
+    expect(next.querySelector('code')!.contains(window.getSelection()!.anchorNode)).toBe(true);
+  } finally { HTMLElement.prototype.scrollIntoView = scroll; }
+});
+it('空段插入后即使光标坐标没有变化也展开源码，再滚到插入点', () => {
   const { editor, dom } = setup('');
-  expect(insertMermaid(editor)).toBe(true);
-  expect(dom.querySelector('pre').hidden).toBe(false);
-  expect(dom.querySelector('.blue-diagram-toggle').textContent).toBe('完成');
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  const revealed: HTMLElement[] = [];
+  HTMLElement.prototype.scrollIntoView = function () {
+    if (!this.hidden) revealed.push(this);
+  };
+  try {
+    expect(insertMermaid(editor)).toBe(true);
+    const pre = dom.querySelector('pre')!;
+    expect(revealed).toContain(pre);
+    expect(pre.hidden).toBe(false);
+    expect(dom.querySelector('.blue-diagram-toggle').textContent).toBe('完成');
+    expect(editor.view.hasFocus()).toBe(true);
+    expect(pre.querySelector('code')!.contains(window.getSelection()!.anchorNode)).toBe(true);
+  } finally { HTMLElement.prototype.scrollIntoView = scroll; }
 });
 it.each(['```MeRmAiD', '~~~MERMAID'])('手写 %s 保留拼写并展开', fence => {
   const { editor, dom } = setup('');

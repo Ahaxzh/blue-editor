@@ -24,6 +24,7 @@ import { fmtVer, openUpdateDialog } from './updateDialog';
 export interface SettingsDialogDeps {
   getSettings: () => AppSettings;
   onAutoSaveChange: () => void;
+  onSoftLineBreaksChange: (on: boolean) => void;
   onRestoreSessionChange: (on: boolean) => void;
   showToast: (msg: string) => void;
   // 字号 / 行距 / 版心仍由 main 持有
@@ -64,6 +65,15 @@ export function applyShowReadingTime(show: boolean): void {
 function savePreference(patch: Partial<AppSettings>) {
   Object.assign(d().getSettings(), patch);
   void bridge.settingsSet(patch).catch(() => d().showToast('没能保存设置，请重试'));
+}
+
+export function syncSoftLineBreaksControls(on: boolean) {
+  $<HTMLInputElement>('set-soft-line-breaks').checked = on;
+  $('btn-soft-line-breaks').setAttribute('aria-checked', String(on));
+}
+
+export function setSoftLineBreaks(on: boolean) {
+  d().onSoftLineBreaksChange(on);
 }
 
 export function setReadingTime(show: boolean) {
@@ -148,6 +158,7 @@ export function syncSettingsDialog(): void {
   $<HTMLTextAreaElement>('set-custom-css').value = settings.customCss || '';
   setCssStatus(evaluateCustomCssStatus(settings.customCss || ''));
   $<HTMLInputElement>('set-show-publish').checked = settings.showPublishButton !== false;
+  syncSoftLineBreaksControls(settings.softLineBreaks !== false);
   $<HTMLInputElement>('set-show-reading-time').checked = settings.showReadingTime !== false;
   const auto = $<HTMLInputElement>('set-auto-save');
   auto.disabled = wasSettingsLoadFailed();
@@ -182,6 +193,7 @@ async function refreshThemesAndToast(): Promise<void> {
 
 /** 设置中心的专属事件绑定 */
 export function bindSettingsDialogEvents(): void {
+  $('set-soft-line-breaks').addEventListener('change', e => setSoftLineBreaks((e.target as HTMLInputElement).checked));
   $('set-show-reading-time').addEventListener('change', e => setReadingTime((e.target as HTMLInputElement).checked));
   $('set-auto-save').addEventListener('change', e => setAutoSave((e.target as HTMLInputElement).checked));
   document.querySelectorAll<HTMLElement>('[data-asset-mode]').forEach(btn => {
