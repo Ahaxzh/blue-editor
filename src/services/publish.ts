@@ -6,6 +6,8 @@ import {
   Document,
   HeadingLevel,
   Packer,
+  Math as WordMath, MathRun, MathFraction, MathSubScript, MathSuperScript, MathSubSuperScript, MathRadical,
+  type MathComponent,
   ImageRun,
   Paragraph,
   ShadingType,
@@ -17,6 +19,7 @@ import {
   sectionMarginDefaults,
   sectionPageSizeDefaults,
 } from 'docx';
+import katex from 'katex';
 import { generateJSON, type JSONContent } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import ImageExtension from '@tiptap/extension-image';
@@ -199,10 +202,14 @@ function formatPlatformHost(
     host.querySelectorAll('a').forEach((a) => {
       const href = a.getAttribute('href') || '';
       const txt = document.createDocumentFragment();
-      const walker = document.createTreeWalker(a, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (node.nodeType === Node.TEXT_NODE) txt.append(node.textContent || '');
-        else if (node.nodeName === 'BR') txt.append(document.createElement('br'));
+      if (a.querySelector('math, .katex, [data-latex]')) {
+        txt.append(...Array.from(a.childNodes));
+      } else {
+        const walker = document.createTreeWalker(a, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (node.nodeType === Node.TEXT_NODE) txt.append(node.textContent || '');
+          else if (node.nodeName === 'BR') txt.append(document.createElement('br'));
+        }
       }
       if (!/^https?:/i.test(href)) {
         a.replaceWith(txt);
@@ -221,14 +228,16 @@ function formatPlatformHost(
 
   if (refs.length) {
     const sec = document.createElement('section');
-    sec.innerHTML =
-      '<h3 style="font-size:15px;margin:20px 0 8px;color:#475569">参考资料</h3>' +
-      refs
-        .map(
-          (u, i) =>
-            `<p style="font-size:13px;line-height:1.6;color:#64748b;margin:4px 0;word-break:break-all">[${i + 1}] ${u}</p>`
-        )
-        .join('');
+    const title = document.createElement('h3');
+    title.style.cssText = 'font-size:15px;margin:20px 0 8px;color:#475569';
+    title.textContent = '参考资料';
+    sec.append(title);
+    refs.forEach((url, i) => {
+      const item = document.createElement('p');
+      item.style.cssText = 'font-size:13px;line-height:1.6;color:#64748b;margin:4px 0;word-break:break-all';
+      item.textContent = `[${i + 1}] ${url}`;
+      sec.append(item);
+    });
     host.appendChild(sec);
   }
 
@@ -635,8 +644,75 @@ async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun 
   }
 }
 
+// Word 不能直接排版网页中的 MathML。只转换能完整表示的结构，其他公式保留 LaTeX 原文。
+// 数学字母按大写、小写连续排列，早期已收录的字符仍使用原码位。
+const mathAlphabets: Record<string, [number, number | null, Record<string, string>?]> = {
+  'double-struck': [0x1d538, 0x1d7d8, { C: 'ℂ', H: 'ℍ', N: 'ℕ', P: 'ℙ', Q: 'ℚ', R: 'ℝ', Z: 'ℤ' }],
+  script: [0x1d49c, null, { B: 'ℬ', E: 'ℰ', F: 'ℱ', H: 'ℋ', I: 'ℐ', L: 'ℒ', M: 'ℳ', R: 'ℛ', e: 'ℯ', g: 'ℊ', o: 'ℴ' }],
+  'bold-script': [0x1d4d0, null],
+  fraktur: [0x1d504, null, { C: 'ℭ', H: 'ℌ', I: 'ℑ', R: 'ℜ', Z: 'ℨ' }],
+  'bold-fraktur': [0x1d56c, null],
+  'sans-serif': [0x1d5a0, 0x1d7e2],
+  monospace: [0x1d670, 0x1d7f6],
+};
+
+function wordMathRun(element: Element): MathRun {
+  const text = element.textContent ?? '';
+  const variant = element.getAttribute('mathvariant');
+  switch (variant) {
+    case null: return new MathRun(text);
+    case 'normal': return new MathRun({ text, style: 'plain' });
+    case 'bold': case 'italic': return new MathRun({ text, style: variant });
+    case 'bold-italic': return new MathRun({ text, style: 'boldItalic' });
+  }
+  const alphabet = mathAlphabets[variant];
+  if (!alphabet) throw new Error(variant);
+  const [letters, digits, exceptions] = alphabet;
+  const symbols = Array.from(text, ch => {
+    if (exceptions?.[ch]) return exceptions[ch];
+    const code = ch.charCodeAt(0);
+    if (/[A-Z]/.test(ch)) return String.fromCodePoint(letters + code - 65);
+    if (/[a-z]/.test(ch)) return String.fromCodePoint(letters + 26 + code - 97);
+    if (digits && /[0-9]/.test(ch)) return String.fromCodePoint(digits + code - 48);
+    throw new Error(variant);
+  });
+  return new MathRun({ text: symbols.join(''), style: 'plain' });
+}
+
+function wordMathParts(element: Element): MathComponent[] {
+  const parts = [...element.children];
+  const child = (i: number) => wordMathParts(parts[i]);
+  switch (element.localName) {
+    case 'mrow': return parts.flatMap(wordMathParts);
+    case 'mi': case 'mn': case 'mo': case 'mtext': return [wordMathRun(element)];
+    case 'msub': return [new MathSubScript({ children: child(0), subScript: child(1) })];
+    case 'msup': return [new MathSuperScript({ children: child(0), superScript: child(1) })];
+    case 'msubsup': return [new MathSubSuperScript({ children: child(0), subScript: child(1), superScript: child(2) })];
+    case 'mfrac':
+      if (element.hasAttribute('linethickness')) break;
+      return [new MathFraction({ numerator: child(0), denominator: child(1) })];
+    case 'msqrt': return [new MathRadical({ children: parts.flatMap(wordMathParts) })];
+    case 'mroot': return [new MathRadical({ children: child(0), degree: child(1) })];
+  }
+  throw new Error(`Word 暂不支持 ${element.localName}`);
+}
+
+function wordMath(node: JSONContent) {
+  const latex = String(node.attrs?.latex ?? '');
+  if (node.attrs?.delim === 'paren' || node.attrs?.delim === 'bracket') {
+    try {
+      const html = katex.renderToString(latex, {
+        output: 'mathml', displayMode: node.type === 'mathBlock', trust: false, maxSize: 100,
+      });
+      const root = new DOMParser().parseFromString(html, 'text/html').querySelector('semantics')?.firstElementChild;
+      if (root) return new WordMath({ children: wordMathParts(root) });
+    } catch { /* 语法错误或无法完整转换时保留原文。 */ }
+  }
+  return new TextRun({ text: latex, italics: true, font: 'Cambria Math' });
+}
+
 function runsFromInline(images: Map<JSONContent, ImageRun | TextRun>, nodes?: JSONContent[], softLineBreaks?: boolean) {
-  const runs: (TextRun | ImageRun)[] = [];
+  const runs: (TextRun | ImageRun | WordMath)[] = [];
   for (const n of nodes || []) {
     if (n.type === 'image') {
       runs.push(images.get(n)!);
@@ -647,7 +723,7 @@ function runsFromInline(images: Map<JSONContent, ImageRun | TextRun>, nodes?: JS
       continue;
     }
     if (n.type === 'mathInline') {
-      runs.push(new TextRun({ text: n.attrs?.latex || '', italics: true, font: 'Cambria Math' }));
+      runs.push(wordMath(n));
       continue;
     }
     if (n.type !== 'text') continue;
@@ -858,7 +934,7 @@ function wordBlocks(
         new Paragraph({
           alignment: AlignmentType.CENTER,
           spacing: { before: 120, after: 120 },
-          children: [new TextRun({ text: n.attrs?.latex || '', italics: true, font: 'Cambria Math' })],
+          children: [wordMath(n)],
         })
       );
     }

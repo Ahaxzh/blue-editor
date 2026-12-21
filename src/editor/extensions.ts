@@ -241,6 +241,11 @@ export const MathInline = Node.create({
 
   addAttributes() {
     return {
+      delim: {
+        default: null,
+        parseHTML: (el) => el.dataset.delim === 'paren' ? 'paren' : null,
+        renderHTML: (attrs) => attrs.delim === 'paren' ? { 'data-delim': 'paren' } : {},
+      },
       latex: {
         default: 'E = mc^2',
         parseHTML: (el) => el.getAttribute('data-latex') || el.textContent || '',
@@ -328,6 +333,11 @@ export const MathBlock = Node.create({
 
   addAttributes() {
     return {
+      delim: {
+        default: null,
+        parseHTML: (el) => el.dataset.delim === 'bracket' ? 'bracket' : null,
+        renderHTML: (attrs) => attrs.delim === 'bracket' ? { 'data-delim': 'bracket' } : {},
+      },
       latex: {
         default: '\\int_{-\\infty}^{+\\infty} e^{-x^2} dx = \\sqrt{\\pi}',
         parseHTML: (el) => el.getAttribute('data-latex') || el.textContent || '',

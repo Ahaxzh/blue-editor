@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { createBlueEditor } from '../../editor/createEditor';
+import { describe, expect, it, vi } from 'vitest';
 import type { JSONContent } from '@tiptap/core';
 import {
   decodeRawHtmlB64,
@@ -25,6 +26,234 @@ describe('base64 原始 HTML 编解码', () => {
 
   it('非法 base64 返回空串', () => {
     expect(decodeRawHtmlB64('不是base64!')).toBe('');
+  });
+});
+
+describe('Issue #12 括号公式', () => {
+  function createMathEditor() {
+    const div = () => document.createElement('div');
+    return createBlueEditor({
+      element: div(), scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
+      getDocPath: () => null, isTypewriter: () => false, isFocusMode: () => false, getSoftLineBreaks: () => true,
+      onChange: vi.fn(), onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast: vi.fn(),
+    });
+  }
+
+  it('未闭合方括号遇到单行公式就停止查找结束符', () => {
+    const root = parseFragment(markdownToEditorHtml('\\[\n正文\n\n\\[x\\]\n\n后文\n\\]'));
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex'))).toEqual(['x']);
+    expect(root.textContent).toContain('正文');
+    expect(root.textContent).toContain('后文');
+  });
+
+  it('多行不等式按完整公式解析并渲染', () => {
+    const latex = '0\n<x\n<1';
+    const md = `\\[\n${latex}\n\\]`;
+    expect(parseFragment(markdownToEditorHtml(md)).querySelector('[data-latex]')?.getAttribute('data-latex')).toBe(latex);
+    const rendered = parseFragment(markdownToCleanHtml(md, { renderMath: true }));
+    expect(rendered.querySelector('.katex-display annotation')?.textContent).toBe(latex);
+  });
+
+  it('原文加载、点击修改块级和行内公式，两轮保存重开保留原界定符', () => {
+    const source = String.raw`建议将动作分解为两层策略。
+
+\[
+e\sim\pi_\theta(e\mid s)
+\]
+
+选择化学键操作。
+
+\[
+R\sim\pi_\phi(R\mid s,e)
+\]`;
+    const popup = document.createElement('div');
+    popup.innerHTML = '<div id="math-popover"><span id="math-pop-title"></span><textarea id="math-input"></textarea><div id="math-preview"></div><button id="math-save"></button><button id="math-cancel"></button></div>';
+    document.body.append(popup);
+    const host = createMathEditor();
+    try {
+      host.setMarkdown(source);
+      expect(host.getMarkdown().trim()).toBe(source);
+      const dom = host.editor.view.dom;
+      expect(dom.querySelectorAll('.math-block .katex')).toHaveLength(2);
+      const edit = (selector: string, value: string) => {
+        dom.querySelector<HTMLElement>(selector)!.click();
+        popup.querySelector('textarea')!.value = value;
+        popup.querySelector<HTMLButtonElement>('#math-save')!.click();
+        expect(dom.querySelector(`${selector} annotation`)?.textContent).toBe(value);
+      };
+      edit('.math-block', 'f(x)');
+      const changed = source.replace(String.raw`e\sim\pi_\theta(e\mid s)`, 'f(x)');
+      expect(host.getMarkdown().trim()).toBe(changed);
+      host.setMarkdown(changed + '\n\n行内 \\(x\\) 和 $y$');
+      edit('.math-inline', 'x^2');
+      for (let i = 0; i < 2; i++) {
+        const saved = host.getMarkdown();
+        expect(saved.trim()).toBe(changed + '\n\n行内 \\(x^2\\) 和 $y$');
+        host.setMarkdown(saved);
+        expect(dom.querySelectorAll('.katex')).toHaveLength(4);
+      }
+    } finally {
+      host.destroy();
+      popup.remove();
+    }
+  });
+
+  it('引用、列表、单行内嵌结束符、行内命令、转义、链接和图片描述', () => {
+    const root = parseFragment(markdownToEditorHtml(String.raw`> \[
+> a+b
+> \]
+
+- 文本
+  \[
+  a-b
+  \]
+
+   \[ x + y \]
+
+\(\left(f(x)\right) < b > c \\) + d\) [\(x\)](url) ![\(y\) $z$](a.png)`));
+    expect(root.querySelector('blockquote [data-delim="bracket"]')?.getAttribute('data-latex')).toBe('a+b');
+    expect(root.querySelector('li [data-delim="bracket"]')?.getAttribute('data-latex')).toBe('a-b');
+    expect(root.querySelector('a [data-delim="paren"]')?.getAttribute('data-latex')).toBe('x');
+    expect(root.querySelector('img')?.alt).toBe(String.raw`\(y\) $z$`);
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex'))).toEqual([
+      'a+b', 'a-b', 'x + y', String.raw`\left(f(x)\right) < b > c \\) + d`, 'x',
+    ]);
+  });
+
+  it('同一行的多对方括号保留中间链接，内部多余界定符不构成公式', () => {
+    const root = parseFragment(markdownToEditorHtml(String.raw`\[a\] [正文](url) \[b\]
+
+\[ x\] + y \]
+
+\[a\[b\]`));
+    expect(root.querySelector('[data-latex]')).toBeNull();
+    expect(root.querySelector('a[href="url"]')?.textContent).toBe('正文');
+  });
+
+  it.each(['```js\n\\]\n```', '~~~\n\\]\n~~~', '<div>\n\\]\n</div>', '<!--\n\\]\n-->'])('未闭合公式不跨越 %s', block => {
+    const root = parseFragment(markdownToEditorHtml(`\\[\n正文\n\n# 标题\n\n${block}`));
+    expect(root.querySelector('[data-latex]')).toBeNull();
+    expect(root.querySelector('h1')?.textContent).toBe('标题');
+    expect(root.textContent).toContain('正文');
+    if (!block.startsWith('<')) expect(root.querySelector('pre code')?.textContent?.trim()).toBe('\\]');
+  });
+
+  it('旧段落续行保留字面方括号，独立单行和紧接正文的多行公式仍可识别', () => {
+    const root = parseFragment(markdownToEditorHtml(String.raw`第一行
+\[foo\]
+
+\[x\]
+
+正文
+\[
+a < b \\
+c < d
+\]`));
+    expect(root.querySelector('p')?.textContent).toContain('[foo]');
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex'))).toEqual(['x', 'a < b \\\\\nc < d']);
+  });
+
+  it.each([
+    ['a\\)+b', '$a\\)+b$'], [String.raw`\verb|\)|+b`, String.raw`$\verb|\)|+b$`],
+    ['a\r\n+b', '\\(a +b\\)'], [String.raw`a\\)+b`, String.raw`\(a\\)+b\)`],
+    [String.raw`a\$+\)`, String.raw`$a\$+\)$`],
+  ])('行内公式编辑后保存重开不截断 %s', (latex, expected) => {
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [{ type: 'paragraph', content: [
+      { type: 'mathInline', attrs: { delim: 'paren', latex } },
+    ] }] });
+    expect(saved.trim()).toBe(expected);
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect(root.querySelector('[data-latex]')?.getAttribute('data-latex')).toBe(latex.replace('\r\n', ' '));
+  });
+
+  it.each([
+    ['a% comment\n+b', 'a +b'], ['50\\%\n+1', '50\\% +1'], ['a\\\\% comment\r\n+b', 'a\\\\ +b'],
+  ])('行内公式合并换行时只删除未转义的注释 %s', (latex, expected) => {
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [{ type: 'paragraph', content: [
+      { type: 'mathInline', attrs: { delim: 'paren', latex } },
+    ] }] });
+    expect(parseFragment(markdownToEditorHtml(saved)).querySelector('[data-latex]')?.getAttribute('data-latex')).toBe(expected);
+  });
+
+  it('两种行内界定符都冲突时保留字面源码', () => {
+    const latex = String.raw`a\)+$x$+[b](url)`;
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [{ type: 'paragraph', content: [
+      { type: 'mathInline', attrs: { delim: 'paren', latex } },
+    ] }] });
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect(root.querySelector('a, [data-latex]')).toBeNull();
+    expect(root.querySelector('p')?.textContent).toBe(latex);
+  });
+
+  it('双美元冲突时改用方括号', () => {
+    const latex = 'a\n$$\nb';
+    expect(editorJsonToMarkdown({ type: 'doc', content: [{ type: 'mathBlock', attrs: { latex } }] }).trim())
+      .toBe(`\\[\n${latex}\n\\]`);
+  });
+
+  it('两种结束符同时冲突时连续保存重开两次都保留正文和下一条公式', () => {
+    const host = createMathEditor();
+    try {
+      host.editor.commands.setContent({ type: 'doc', content: [
+        { type: 'mathBlock', attrs: { delim: 'bracket', latex: 'a\n\\]\n$$\nb' } },
+        { type: 'paragraph', content: [{ type: 'text', text: '后续正文' }] },
+        { type: 'mathBlock', attrs: { latex: 'z' } },
+      ] });
+      for (let i = 0; i < 2; i++) {
+        host.setMarkdown(host.getMarkdown());
+        expect(host.editor.getJSON().content?.slice(0, 3)).toMatchObject([
+          { type: 'mathBlock', attrs: { latex: 'a\n\\]\n    $$\nb' } },
+          { type: 'paragraph', content: [{ text: '后续正文' }] },
+          { type: 'mathBlock', attrs: { latex: 'z' } },
+        ]);
+      }
+    } finally {
+      host.destroy();
+    }
+  });
+
+  it('块公式内部单独一行结束符改用双美元，重开保留全文', () => {
+    const latex = 'a\n  \\]  \nb';
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [{ type: 'mathBlock', attrs: { delim: 'bracket', latex } }] });
+    expect(saved.trim()).toBe(`$$\n${latex}\n$$`);
+    expect(parseFragment(markdownToEditorHtml(saved)).querySelector('[data-latex]')?.getAttribute('data-latex')).toBe(latex);
+  });
+
+  it('代码、HTML、链接地址、双反斜杠、空公式和未闭合公式不吞正文', () => {
+    const root = parseFragment(markdownToEditorHtml([
+      '```\n\\[x\\] \\(x\\)\n```', '`\\[x\\] \\(x\\)`', '<div>\\(x\\)</div>',
+      String.raw`\\(x\)`, String.raw`[\(a](url\))`, String.raw`[文字](a\(x\))`,
+      String.raw`\(  \)`, String.raw`\[ \]`, '    \\[x\\]', '\\(跨行\n正文\\)', '\\[\n仍是正文', '# 标题',
+    ].join('\n\n')));
+    expect(root.querySelector('[data-latex]')).toBeNull();
+    expect(root.textContent).toContain('仍是正文');
+    expect(root.querySelector('h1')?.textContent).toBe('标题');
+    expect(root.querySelectorAll('code')).toHaveLength(3);
+  });
+
+  it('未闭合的起始符不抢走后续公式的结束符', () => {
+    const root = parseFragment(markdownToEditorHtml(String.raw`\(未闭合 \(x\)
+
+\[
+正文
+
+\[
+y
+\]`));
+    expect(root.textContent).toContain('正文');
+    expect([...root.querySelectorAll('[data-latex]')].map(el => el.getAttribute('data-latex'))).toEqual(['x', 'y']);
+  });
+
+  it('普通段落的字面反斜杠和续行方括号不会变成块公式', () => {
+    const lines = [String.raw`\[foo\]`, '[文本](地址) [尾]', String.raw`\[`, '正文', String.raw`\]`];
+    const content = lines.flatMap((text, i) => [
+      ...(i ? [{ type: 'hardBreak', attrs: { soft: true } }] : []), { type: 'text', text },
+    ]);
+    const saved = editorJsonToMarkdown({ type: 'doc', content: [{ type: 'paragraph', content }] });
+    const root = parseFragment(markdownToEditorHtml(saved));
+    expect(root.querySelector('[data-latex]')).toBeNull();
+    root.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+    expect(root.querySelector('p')?.textContent).toBe(lines.join('\n'));
   });
 });
 
@@ -417,5 +646,17 @@ describe('文档软换行', () => {
     expect(renderRawHtmlPreview(raw, undefined, true)).toContain('甲<br>乙');
     const md = '```mermaid\ngraph TD\nA-->B\n```\n\n$$\nx\n+y\n$$\n\n`甲` $x$';
     expect(markdownToCleanHtml(md, { renderMath: true, softLineBreaks: true })).toBe(markdownToCleanHtml(md, { renderMath: true, softLineBreaks: false }));
+  });
+
+  it('行内公式含 \\verb 内字面百分号与换行时不截断内容', () => {
+    for (const delim of ['paren', 'dollar'] as const) {
+      const attrs = delim === 'paren' ? { latex: '\\verb|50%|+x\n+1', delim: 'paren' } : { latex: '\\verb*+50%++x\n+1' };
+      const saved = editorJsonToMarkdown({ content: [{ type: 'paragraph', content: [{ type: 'mathInline', attrs }] }] });
+      const expectedLatex = delim === 'paren' ? '\\verb|50%|+x +1' : '\\verb*+50%++x +1';
+      expect(saved).toBe(delim === 'paren' ? `\\(${expectedLatex}\\)\n` : `$${expectedLatex}$\n`);
+      const parsed = parseFragment(markdownToEditorHtml(saved));
+      const node = parsed.querySelector('[data-type="math-inline"]');
+      expect(node?.getAttribute('data-latex')).toBe(expectedLatex);
+    }
   });
 });

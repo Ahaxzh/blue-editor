@@ -19,7 +19,62 @@ import {
   renderQuoteCard,
 } from '../publish';
 
+it('括号公式在分屏、网页、打印、三平台与 Word 中保留数学结构', async () => {
+  const md = String.raw`行内 \(x^2\)
+
+\[ e\sim\pi_\theta(e\mid s) \]
+
+\[
+\frac{a}{\sqrt{b}}
+\]`;
+  const pages = [await buildStandaloneHtml('', md, null), await buildPrintHtml('', md, null)];
+  for (const root of [renderSplitPreview(md).fragment, ...pages.map(html => new DOMParser().parseFromString(html, 'text/html').body)]) {
+    expect(root.querySelectorAll('.katex')).toHaveLength(3);
+    expect(root.querySelectorAll('.katex-display')).toHaveLength(2);
+  }
+  for (const platform of ['wechat', 'zhihu', 'juejin'] as const) {
+    const article = await buildPlatformArticle(md, platform, 'blue');
+    const body = new DOMParser().parseFromString(article.html, 'text/html').body;
+    expect(body.querySelectorAll('math')).toHaveLength(3);
+    expect(body.querySelectorAll('math[display="block"]')).toHaveLength(2);
+  }
+  const xml = strFromU8(unzipSync(await exportDocxBytes(md))['word/document.xml']);
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  expect(doc.getElementsByTagName('m:oMath')).toHaveLength(3);
+  for (const tag of ['m:sSup', 'm:sSub', 'm:f', 'm:rad']) expect(doc.getElementsByTagName(tag)).toHaveLength(1);
+  expect(doc.getElementsByTagName('m:oMath')[1].textContent).toBe('e∼πθ(e∣s)');
+});
+
+it('Word 原生公式区分数学字母、粗体和正体', async () => {
+  const md = String.raw`\(\mathbb{R}=R\) \(\mathbf{v}=v\) \(\mathrm{x}=x\) \(\mathcal{R}\mathfrak{R}\mathsf{R}\mathtt{R}\)`;
+  const xml = strFromU8(unzipSync(await exportDocxBytes(md))['word/document.xml']);
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const equations = [...doc.getElementsByTagName('m:oMath')];
+  expect(equations.map(eq => eq.textContent)).toEqual(['ℝ=R', 'v=v', 'x=x', 'ℛℜ𝖱𝚁']);
+  for (const [i, style] of [[1, 'b'], [2, 'p']] as const) {
+    const runs = equations[i].getElementsByTagName('m:r');
+    expect(runs[0].getElementsByTagName('m:sty')[0].getAttribute('m:val')).toBe(style);
+    expect(runs[2].getElementsByTagName('m:sty')).toHaveLength(0);
+  }
+});
+
 describe('buildPlatformHtml', () => {
+  it('公众号脚注把网址里的标签当作原文显示', () => {
+    const md = '<div><a href="https://example.com/&lt;em&gt;x&lt;/em&gt;">链接</a></div>';
+    const { html } = buildPlatformHtml(md, 'wechat', 'blue');
+    const body = new DOMParser().parseFromString(html, 'text/html').body;
+    expect(body.querySelector('h3 + p')?.textContent).toBe('[1] https://example.com/<em>x</em>');
+    expect(body.querySelector('em')).toBeNull();
+  });
+
+  it('公众号去掉外链时保留分数结构和脚注', () => {
+    const { html } = buildPlatformHtml(String.raw`[\(\frac{a}{b}\)](https://example.com)`, 'wechat', 'blue');
+    const body = new DOMParser().parseFromString(html, 'text/html').body;
+    expect(body.querySelector('a')).toBeNull();
+    expect(body.querySelectorAll('math mfrac')).toHaveLength(1);
+    expect(body.querySelector('math')?.parentElement?.nextElementSibling?.textContent).toBe('[1]');
+    expect(body.textContent).toContain('https://example.com');
+  });
   it.each(['wechat', 'zhihu', 'juejin'] as const)('%s：公式只输出一份原生 MathML，块级公式可横向滚动', (platform) => {
     const md = '$E = mc^2$\n\n$$ \\int_{-\\infty}^{+\\infty} e^{-x^2} dx = \\sqrt{\\pi} $$';
     const { html, plain } = buildPlatformHtml(md, platform, 'blue');

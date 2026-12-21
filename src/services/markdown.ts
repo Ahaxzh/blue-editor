@@ -1,6 +1,7 @@
 // 高保真 Markdown ↔ TipTap/ProseMirror 双向转换层（毫秒级解析与序列化）
 
 import MarkdownIt from 'markdown-it';
+import htmlBlocks from 'markdown-it/lib/common/html_blocks.mjs';
 import katex from 'katex';
 import type { JSONContent } from '@tiptap/core';
 import { isAllowedImage, sanitizeSafeHtml } from './htmlSanitizer';
@@ -111,17 +112,19 @@ mdHtmlParser.renderer.rules.html_inline = (tokens, idx) => {
 
 // 由分词器识别公式。代码、HTML 块和链接目标由各自的规则直接读取。
 mdHtmlParser.inline.ruler.before('escape', 'math_inline', (state, silent) => {
-  if (!state.env.mathToNodes || state.src[state.pos] !== '$') return false;
   const { src, pos, posMax } = state;
-  let end = pos + 1;
-  for (; end < posMax && src[end] !== '$'; end++) {
-    if (src[end] === '\n') return false;
-    if (src[end] === '\\' && /[\\$`[\]]/.test(src[end + 1])) {
+  if (!state.env.mathToNodes || (src[pos] !== '$' && !src.startsWith('\\(', pos))) return false;
+  const close = src[pos] === '$' ? '$' : '\\)';
+  const start = pos + close.length;
+  let end = start;
+  for (; end < posMax && !src.startsWith(close, end); end++) {
+    if (src[end] === '\n' || (close === '\\)' && src.startsWith('\\(', end))) return false;
+    if (src[end] === '\\' && end + 1 < posMax && /[\\$`[\]]/.test(src[end + 1])) {
       end++;
       continue;
     }
     // 试读链接文字时，解析范围还包括后面的地址和标题。
-    if (src.startsWith('](', end)) return false;
+    if (end + 1 < posMax && src.startsWith('](', end)) return false;
     if (src[end] === '`' || src[end] === '[' || src[end] === '<') {
       // 试读完整的代码或链接，保留公式中的普通方括号和不等式。
       state.pos = end;
@@ -136,44 +139,66 @@ mdHtmlParser.inline.ruler.before('escape', 'math_inline', (state, silent) => {
       end = markerEnd - 1;
     }
   }
-  if (end >= posMax || end === pos + 1) return false;
-  const latex = src.slice(pos + 1, end);
-  if (/^\s|\s$/.test(latex)) return false;
-  if (!silent) state.push('math_inline', 'span', 0).content = `$${latex}$`;
-  state.pos = end + 1;
+  if (end + close.length > posMax || end === start) return false;
+  const latex = src.slice(start, end);
+  if (close === '$' ? /^\s|\s$/.test(latex) : !latex.trim()) return false;
+  state.pos = end + close.length;
+  if (!silent) {
+    const token = state.push('math_inline', 'span', 0);
+    token.content = src.slice(pos, state.pos);
+    token.markup = close;
+  }
   return true;
 });
-mdHtmlParser.renderer.rules.math_inline = (tokens, i) =>
-  `<span data-type="math-inline" data-latex="${escapeAttr(tokens[i].content.slice(1, -1))}"></span>`;
+mdHtmlParser.renderer.rules.math_inline = (tokens, i) => {
+  const { markup, content } = tokens[i];
+  const delim = markup === '$' ? '' : ' data-delim="paren"';
+  return `<span data-type="math-inline"${delim} data-latex="${escapeAttr(content.slice(markup.length, -markup.length))}"></span>`;
+};
+
+const blockTag = new RegExp(`^</?(?:${htmlBlocks.join('|')}|pre|script|style|textarea)(?:\\s|/?>|$)`, 'i');
+
+function bracketBoundary(line: string): boolean {
+  return line.startsWith('\\[') || blockTag.test(line) ||
+    /^(?:`{3,}|~{3,}|@@BLUE_HTML_BLOCK_|<!--|<\?|<!DOCTYPE\b|<!\[CDATA\[)/i.test(line);
+}
 
 mdHtmlParser.block.ruler.before('fence', 'math_block', (state, start, end, silent) => {
   const from = state.bMarks[start] + state.tShift[start];
-  if (!state.env.mathToNodes || state.sCount[start] - state.blkIndent >= 4 || !state.src.startsWith('$$', from)) return false;
+  if (!state.env.mathToNodes || state.sCount[start] - state.blkIndent >= 4) return false;
+  const bracket = state.src.startsWith('\\[', from);
+  if (!bracket && !state.src.startsWith('$$', from)) return false;
+  const close = bracket ? '\\]' : '$$';
   const first = state.src.slice(from, state.eMarks[start]).trimEnd();
   let last = start;
-  let latex = first.match(/^\$\$([^$]+)\$\$$/)?.[1];
-  if (first === '$$') {
+  if (bracket && first !== '\\[' && state.parentType === 'paragraph') return false;
+  let latex = bracket ? first.match(/^\\\[((?:(?!\\[\[\]]).)+)\\\]$/)?.[1] : first.match(/^\$\$([^$]+)\$\$$/)?.[1];
+  if (first === (bracket ? '\\[' : '$$')) {
     for (last++; last < end; last++) {
       const pos = state.bMarks[last] + state.tShift[last];
       if (pos < state.eMarks[last] && state.sCount[last] < state.blkIndent) return false;
-      if (state.sCount[last] - state.blkIndent < 4 && state.src.slice(pos, state.eMarks[last]).trimEnd() === '$$') break;
+      if (state.sCount[last] - state.blkIndent >= 4) continue;
+      const line = state.src.slice(pos, state.eMarks[last]).trimEnd();
+      if (line === close) break;
+      if (bracket && bracketBoundary(line)) return false;
     }
     if (last === end) return false;
     // 引用和列表只调整各行的起点，原始字符串里仍有前缀。
     latex = state.getLines(start + 1, last, state.sCount[start], false);
   }
-  if (latex === undefined) return false;
+  if (latex === undefined || (bracket && !latex.trim())) return false;
   if (silent) return true;
   const token = state.push('math_block', 'div', 0);
   token.content = latex.trim();
+  token.markup = close;
   state.line = last + 1;
   token.map = [start, state.line];
   return true;
 }, { alt: ['paragraph'] });
 mdHtmlParser.renderer.rules.math_block = (tokens, i) =>
-  `<div data-type="math-block" data-latex="${escapeAttr(tokens[i].content)}"></div>`;
+  `<div data-type="math-block"${tokens[i].markup === '$$' ? '' : ' data-delim="bracket"'} data-latex="${escapeAttr(tokens[i].content)}"></div>`;
 
-// 图片描述保留转义后的符号和带美元符号的公式原文。
+// 图片描述保留转义后的符号和公式原文。
 const renderImage = mdHtmlParser.renderer.rules.image!;
 mdHtmlParser.renderer.rules.image = (tokens, i, options, env, renderer) => {
   for (const child of tokens[i].children ?? []) {
@@ -538,8 +563,36 @@ function serializeInline(nodes?: JSONContent[], mode: 'paragraph' | 'cell' | 'at
       result = result.replace(/[\p{L}\p{N}]$/u, entity);
     }
     updateMarks(next);
-    if (n.type === 'mathInline') result += `$${String(n.attrs?.latex ?? '')}$`;
-    else if (n.type === 'image') result += imageMarkdown(n);
+    if (n.type === 'mathInline') {
+      const source = String(n.attrs?.latex ?? '');
+      // 合并多行前跳过转义字符与 \verb 片段，去掉每行第一个未转义百分号起的注释。
+      const latex = /[\r\n]/.test(source) ? source.split(/\r\n?|\n/).map(line => {
+        for (let i = 0; i < line.length; i++) {
+          if (line[i] === '\\') {
+            const verb = line.slice(i).match(/^\\verb(?:\*([^\s\r\n])|([^A-Za-z*\s\r\n]))/);
+            const delim = verb?.[1] ?? verb?.[2];
+            if (verb && delim) {
+              const close = line.indexOf(delim, i + verb[0].length);
+              if (close >= 0) { i = close; continue; }
+              break;
+            }
+            i++;
+          } else if (line[i] === '%') return line.slice(0, i);
+        }
+        return line;
+      }).join(' ') : source;
+      const paren = `\\(${latex}\\)`;
+      const dollar = `$${latex}$`;
+      // 用同一套分词规则检查转义和结束符，避免保存后只读回半个公式。
+      const intact = (source: string) => {
+        const tokens = mdHtmlParser.parseInline(source, { mathToNodes: true })[0].children;
+        return tokens?.length === 1 && tokens[0].type === 'math_inline' && tokens[0].content === source;
+      };
+      const preferred = n.attrs?.delim === 'paren' ? paren : dollar;
+      const alternate = preferred === paren ? dollar : paren;
+      // 两种界定符都冲突时保留字面源码，避免其中的链接或 HTML 被当成正文标记。
+      result += intact(preferred) ? preferred : intact(alternate) ? alternate : latex.replace(/[\p{P}\p{S}]/gu, entity);
+    } else if (n.type === 'image') result += imageMarkdown(n);
     else if (n.type !== 'text') result += serializeInline(n.content, mode);
     else {
       let text = String(n.text ?? '');
@@ -570,7 +623,8 @@ function serializeInline(nodes?: JSONContent[], mode: 'paragraph' | 'cell' | 'at
 
 function serializeParagraph(nodes?: JSONContent[], blockStart = true): string {
   // 分隔行和 $$ 可能由相邻的多个节点拼成，等一段写完后再处理。
-  const candidate = serializeInline(nodes, 'paragraph', blockStart);
+  // 转义普通方括号时可能拼出块公式的起始符，改用实体保留字面含义。
+  const candidate = serializeInline(nodes, 'paragraph', blockStart).replace(/^( {0,3})\\\[(?=(?:.*\\\])?[ \t]*$)/gm, '$1&#91;');
   const body = candidate.replace(/^( {0,3})(?=\$\$|(?=[-:| \t]*\|)(?=[-:| \t]*-)[-:| \t]+$)/gm, '$1\\');
   if (!candidate.includes('\n') || !/^(?:[ \t|:#>+*=_`~$<\[\]-]|\d{1,9}[.)]|$)/m.test(candidate)) return body;
   // 只试读可能改变块结构的段落。单列表格甚至可以用没有竖线的分隔行。
@@ -649,7 +703,16 @@ function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockL
         break;
       }
       case 'mathBlock': {
-        parts.push(`$$\n${String(n.attrs?.latex ?? '')}\n$$`);
+        const lines = String(n.attrs?.latex ?? '').split(/\r\n?|\n/);
+        // 与解析器一致，缩进四列的行不会结束公式。
+        const visible = lines.filter(line => !/^ {0,3}(?:\t| {4})/.test(line)).map(line => line.trim());
+        const dollarConflict = visible.includes('$$');
+        const bracket = (n.attrs?.delim === 'bracket' || dollarConflict) &&
+          !visible.some(line => line === '\\]' || bracketBoundary(line));
+        const latex = !bracket && dollarConflict
+          ? lines.map(line => /^ {0,3}\$\$\s*$/.test(line) ? `    ${line}` : line).join('\n')
+          : lines.join('\n');
+        parts.push(bracket ? `\\[\n${latex}\n\\]` : `$$\n${latex}\n$$`);
         break;
       }
       case 'horizontalRule': {
