@@ -124,6 +124,10 @@ export interface AppSettings {
   skipUpdateVersion?: string;
   recentDir?: string;
   restoreSession?: boolean;
+  /** 启动时默认进入沉浸模式，默认 false */
+  launchImmersive?: boolean;
+  /** 关闭最后一个标签页时直接退出应用（仅桌面端），默认 false */
+  closeLastTabExits?: boolean;
   lastSession?: LastSession | null;
 }
 
@@ -669,6 +673,11 @@ export const bridge = {
   /** 整篇导出长图仅支持 Tauri 桌面端（Windows / macOS）；纯浏览器网页端返回 false */
   supportsArticleImage(): boolean {
     return isTauri() && (isWindows() || isMac());
+  },
+
+  /** 当前是否运行在桌面应用内（Tauri）；纯浏览器网页模式返回 false */
+  isDesktop(): boolean {
+    return isTauri();
   },
 
   /** 离屏渲染整篇文档为 PNG，返回原始二进制字节 */

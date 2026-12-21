@@ -500,6 +500,19 @@ html.platform-windows.is-tauri .win-controls {
   display: none;
 }
 
+/* 首帧防闪：public/boot.js 在样式与主脚本生效前按启动缓存先隐藏侧边栏或进入沉浸布局，主脚本应用真实状态后立即移除标记 */
+html.boot-sidebar-hidden #sidebar,
+html.boot-sidebar-hidden #sidebar-resizer,
+html.boot-immersive #sidebar,
+html.boot-immersive #sidebar-resizer {
+  display: none !important;
+}
+
+html.boot-immersive #topbar,
+html.boot-immersive #statusbar {
+  visibility: hidden;
+}
+
 .workspace-head {
   display: flex;
   align-items: center;
@@ -4128,7 +4141,7 @@ dialog::backdrop {
   gap: 14px;
 }
 
-.set-group, .set-pane > .set-toggle, .about-row {
+.set-group, .set-pane > .set-toggle, .set-section > .set-toggle, .about-row {
   background: var(--ui-card);
   padding: 14px;
   border-radius: var(--ui-radius-lg);
@@ -4140,6 +4153,83 @@ dialog::backdrop {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ui-text2);
+}
+
+/* 设置中心小节分组：简洁标题 + 说明，明暗皮肤下都保持清晰对比 */
+.set-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.set-section-title {
+  margin: 2px 4px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ui-text2);
+}
+
+.set-note {
+  margin: 2px 4px 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ui-muted);
+}
+
+/* 高级外观折叠区：独立类名，不影响正文 .raw-html-block-preview details 的样式 */
+.set-fold {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-card);
+  box-shadow: var(--ui-raised);
+}
+
+.set-fold > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--ui-radius-lg);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ui-text2);
+}
+
+.set-fold > summary::-webkit-details-marker { display: none; }
+
+.set-fold > summary::after {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+  opacity: 0.72;
+}
+
+.set-fold[open] > summary::after { transform: rotate(45deg); }
+.set-fold > summary:hover { color: var(--ui-text); }
+.set-fold > summary:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+.set-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 10px 10px;
+}
+
+.set-fold-body .set-group {
+  background: var(--ui-panel);
+  box-shadow: none;
 }
 
 /* 3列 × 2行带微缩界面图的皮肤卡片 */

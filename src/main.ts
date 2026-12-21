@@ -206,6 +206,25 @@ function showToast(msg: string): void {
   presentToast($('toast'), msg);
 }
 
+const BOOT_SIDEBAR_KEY = 'blue-editor:boot-sidebar';
+const BOOT_IMMERSIVE_KEY = 'blue-editor:boot-immersive';
+
+/** 同步写入首帧防闪缓存，供 public/boot.js 下次启动时在样式与主脚本生效前读取 */
+function syncBootCache(): void {
+  try {
+    // 侧边栏以持久化设置为准：Ctrl+Shift+F 等临时展开不改设置，不会污染下次启动的首帧状态
+    localStorage.setItem(BOOT_SIDEBAR_KEY, settings.sidebar !== false ? '1' : '0');
+    localStorage.setItem(BOOT_IMMERSIVE_KEY, settings.launchImmersive === true ? '1' : '0');
+  } catch {
+    // 无痕或存储受限环境下跳过，首帧防闪失效但不影响启动
+  }
+}
+
+/** 移除首帧防闪标记，交回真实界面状态控制 */
+function clearBootClasses(): void {
+  document.documentElement.classList.remove('boot-sidebar-hidden', 'boot-immersive');
+}
+
 function getActiveTab(): DocTab | null {
   return activeTabId ? tabs.find((t) => t.id === activeTabId) ?? null : null;
 }
@@ -349,7 +368,7 @@ const togglePeek = () => {
 
 // 舞台向两侧展开，排版容器保留侧栏占用的宽度。整栏只平移，不逐帧改变折行位置。
 let slide: Animation | undefined;
-function toggleImmersive() {
+function toggleImmersive(animate = true) {
   if (composing || blueEd.editor.view.composing) return;
   const place = capturePlace();
   const left = panes.getBoundingClientRect().left;
@@ -372,7 +391,7 @@ function toggleImmersive() {
   correct();
   const dx = left - panes.getBoundingClientRect().left;
   syncStage();
-  if (dx && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+  if (animate && dx && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
     slide = panes.animate([{ transform: `translateX(${dx}px)` }, { transform: 'translateX(0)' }],
       { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)' });
     slide.onfinish = () => { syncStage(); blueEd.refreshFloatingTools(); };
@@ -652,6 +671,20 @@ initSettingsDialog({
   onAutoSaveChange: () => tabs.forEach(scheduleAuto),
   setImmersiveWing,
   onRestoreSessionChange,
+  onLaunchImmersiveChange: (on) => {
+    settings.launchImmersive = on;
+    syncBootCache();
+    clearBootClasses();
+    settingWrite = settingWrite.then(() => bridge.settingsSet({ launchImmersive: on }))
+      .catch(() => showToast('没能保存设置，请重试'));
+    showToast(on ? '下次启动将默认进入沉浸模式' : '已关闭启动时默认进入沉浸模式');
+  },
+  onCloseLastTabExitsChange: (on) => {
+    settings.closeLastTabExits = on;
+    settingWrite = settingWrite.then(() => bridge.settingsSet({ closeLastTabExits: on }))
+      .catch(() => showToast('没能保存设置，请重试'));
+    showToast(on ? '关闭最后一个标签页时将直接退出应用' : '关闭最后一个标签页后会新建空白文档');
+  },
   getSettings: () => settings,
   showToast,
   getEditorFontSize: () => editorFontSize,
@@ -663,11 +696,6 @@ initSettingsDialog({
   getEditorWidth: () => editorWidth,
   applyEditorWidth,
   getDefaultEditorWidth: () => DEFAULT_EDITOR_WIDTH,
-  setFocusMode,
-  isFocusMode: () => focusMode,
-  setTypewriterMode,
-  isTypewriterMode: () => typewriterMode,
-  toggleSidebar,
 } satisfies SettingsDialogDeps);
 
 // ---------- 平台标识与无边框桌面窗口控制 ----------
@@ -776,8 +804,6 @@ function setFocusMode(on: boolean): void {
   if (!on) clearTypingState();
   settings.focusMode = on;
   $('btn-focus').setAttribute('aria-checked', String(on));
-  const box = $<HTMLInputElement>('set-focus-mode');
-  if (box) box.checked = on;
   blueEd.refreshFocusBlock();
   void bridge.settingsSet({ focusMode: on });
 }
@@ -821,8 +847,6 @@ function setTypewriterMode(on: boolean): void {
   document.body.classList.toggle('typewriter-mode', on);
   settings.typewriterMode = on;
   $('btn-typewriter').setAttribute('aria-checked', String(on));
-  const box = $<HTMLInputElement>('set-typewriter-mode');
-  if (box) box.checked = on;
   blueEd.refreshFocusBlock();
   void bridge.settingsSet({ typewriterMode: on });
 }
@@ -1108,14 +1132,14 @@ function toggleSidebar(force?: boolean, persist = true): void {
   if (immersiveMode) toggleImmersive();
   const next = force !== undefined ? force : sb.classList.contains('hidden');
   sb.classList.toggle('hidden', !next);
+  document.documentElement.classList.remove('boot-sidebar-hidden');
   $('btn-sidebar').classList.toggle('active', next);
   refreshLayout();
-  const box = $<HTMLInputElement>('set-sidebar');
-  if (box) box.checked = next;
   if (persist) {
     settings.sidebar = next;
     void bridge.settingsSet({ sidebar: next });
   }
+  syncBootCache();
 }
 
 function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
@@ -1447,12 +1471,18 @@ function watchClose(tab: DocTab) {
   };
 }
 
+/** 关闭最后一个标签页时是否直接退出：仅桌面端且用户在设置中明确开启 */
+function shouldExitOnLastTabClose(tab: DocTab): boolean {
+  return tabs.length === 1 && tabs[0] === tab && settings.closeLastTabExits === true && bridge.isDesktop();
+}
+
 async function closeTab(id: string): Promise<void> {
   const tab = tabs.find(t => t.id === id);
   if (isComposing()) return showToast('请先完成输入');
   if (!tab || closingTab || isClosingWindow || fileChanges || (tab === getActiveTab() && !flushSplit())) return;
   const guard = watchClose(tab);
   const { changed } = guard;
+  let exitAfterClose = false;
   closingTab = tab;
   stopAuto(tab);
   try {
@@ -1470,13 +1500,26 @@ async function closeTab(id: string): Promise<void> {
       return showToast('文档刚刚发生变化，已取消关闭');
     }
     if (choice === 'discard' && tab === getActiveTab()) blueEd.cancelPendingRawHtmlEdits();
-    removeTab(tab);
+    exitAfterClose = shouldExitOnLastTabClose(tab);
+    removeTab(tab, { createBlankIfEmpty: !exitAfterClose });
   } catch {
+    exitAfterClose = false;
     showToast('没能完成保存，已取消关闭');
   } finally {
     closingTab = null;
     if (tabs.includes(tab)) scheduleAuto(tab);
   }
+  // 等 closingTab 在 finally 复位后再走退出收尾，避免被 prepareExit 的“请先完成当前操作”守卫拦下。
+  if (exitAfterClose) await exitAfterLastTabClose();
+}
+
+/** 最后一个标签页已确认关闭后的退出收尾：清空会话快照、刷新设置并关闭窗口 */
+async function exitAfterLastTabClose(): Promise<void> {
+  // 此时 tabs 已清空：会话快照记下空列表，下次启动不再带出刚关掉的文档。
+  onSessionChange();
+  await prepareExit(undefined, { lastTabClosed: true });
+  // 退出被拦下或窗口关闭失败时补回空白文档，避免界面停在无标签状态。
+  if (!tabs.length && !isClosingWindow) createTab({ title: '未命名.md', content: '' });
 }
 
 async function saveBeforeClose(tab: DocTab) {
@@ -1526,7 +1569,7 @@ async function confirmClose(tab: DocTab, guard = watchClose(tab)): Promise<'save
   return discard ? 'discard' : 'saved';
 }
 
-function removeTab(tab: DocTab) {
+function removeTab(tab: DocTab, opts: { createBlankIfEmpty?: boolean } = {}) {
   const id = tab.id;
   const curIdx = tabs.indexOf(tab);
   if (curIdx === -1) return;
@@ -1535,7 +1578,12 @@ function removeTab(tab: DocTab) {
   clearTabDraft(tab);
   void releaseWatch(tab.path);
   if (!tabs.length) {
-    createTab({ title: '未命名.md', content: '' });
+    if (opts.createBlankIfEmpty !== false) {
+      createTab({ title: '未命名.md', content: '' });
+    } else {
+      activeTabId = '';
+      renderTabBar();
+    }
     return;
   }
   if (activeTabId === id) {
@@ -1682,7 +1730,7 @@ async function pauseFileChanges(affected: BaseTab[]) {
   }
 }
 
-async function prepareExit(install?: () => Promise<void>): Promise<void> {
+async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?: boolean } = {}): Promise<void> {
   if (isClosingWindow || closingTab || fileChanges || !bootReady || composing || blueEd.editor.view.composing ||
       $<HTMLDialogElement>('confirm-dialog').open || $<HTMLDialogElement>('input-dialog').open) {
     showToast('请先完成当前操作');
@@ -1732,7 +1780,10 @@ async function prepareExit(install?: () => Promise<void>): Promise<void> {
     }
   } catch (err) {
     if (installing) throw err;
-    showToast('未能完成保存或关闭窗口，文档已保留，请重试');
+    // 关闭最后一个标签页后标签已确认丢弃，只是窗口没能自动退出，不能提示「文档已保留」
+    showToast(opts.lastTabClosed
+      ? '标签已关闭，但窗口未能自动退出，请手动关闭窗口'
+      : '未能完成保存或关闭窗口，文档已保留，请重试');
   } finally {
     if (!destroyed) {
       $('shell').inert = false;
@@ -2579,7 +2630,7 @@ function bindEvents(): void {
 
   for (const btn of [peekTrigger, $('btn-immersive')]) btn.addEventListener('mousedown', e => e.preventDefault());
   peekTrigger.addEventListener('click', togglePeek);
-  $('btn-immersive').addEventListener('click', toggleImmersive);
+  $('btn-immersive').addEventListener('click', () => toggleImmersive());
   $('btn-sidebar').addEventListener('click', () => toggleSidebar());
   $('btn-new-tab').addEventListener('click', () => createTab({ title: '未命名.md', content: '' }));
   $('btn-cmd').addEventListener('click', () => openCmdPalette());
@@ -3125,6 +3176,18 @@ async function bootstrap(): Promise<void> {
 
   await bridge.onExternalFileChanged((ev) => void handleExternalFileChange(ev));
   await restoreStartup(startupFiles);
+  // 真实状态已应用：先刷新首帧防闪缓存并撤下启动标记，再做布局同步，避免防闪样式与沉浸布局叠加造成首帧跳动。
+  syncBootCache();
+  clearBootClasses();
+  // 启动默认沉浸：复用现有沉浸切换，顶栏按钮、沉浸两翼与 F11 退出都会保持同步；启动时跳过位移动画，正文首帧不横移。
+  if (settings.launchImmersive === true && !immersiveMode) {
+    try {
+      toggleImmersive(false);
+    } catch (err) {
+      console.error('启动进入沉浸模式失败：', err);
+    }
+  }
+  refreshLayout();
   await recoverDrafts().catch(err => showToast(`处理未保存草稿失败：${err}`));
 
   if (isTauri()) {
@@ -3184,4 +3247,8 @@ async function bootstrap(): Promise<void> {
   };
 }
 
-void bootstrap();
+void bootstrap().catch((err) => {
+  // 启动异常兜底：撤下首帧防闪标记，避免顶栏、底栏或侧边栏被永久隐藏。
+  clearBootClasses();
+  console.error('启动失败：', err);
+});

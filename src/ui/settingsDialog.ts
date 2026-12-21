@@ -38,13 +38,11 @@ export interface SettingsDialogDeps {
   getEditorWidth: () => number;
   applyEditorWidth: (px: number, opts?: { fullWidth?: boolean; persist?: boolean }) => void;
   getDefaultEditorWidth: () => number;
-  // 模式与侧栏
+  // 沉浸两翼
   setImmersiveWing: (wing: 'mist' | 'desk') => void;
-  setFocusMode: (on: boolean) => void;
-  isFocusMode: () => boolean;
-  setTypewriterMode: (on: boolean) => void;
-  isTypewriterMode: () => boolean;
-  toggleSidebar: (force?: boolean) => void;
+  // 启动与退出偏好
+  onLaunchImmersiveChange: (on: boolean) => void;
+  onCloseLastTabExitsChange: (on: boolean) => void;
 }
 
 let deps: SettingsDialogDeps | null = null;
@@ -168,10 +166,9 @@ export function syncSettingsDialog(): void {
   if (auto.disabled) $('set-auto-save-hint').textContent = '设置读取失败，本次已暂停自动保存';
   $<HTMLInputElement>('set-asset-name').value = settings.assetDirName || 'assets';
   syncAssetMode();
-  $<HTMLInputElement>('set-focus-mode').checked = d().isFocusMode();
-  $<HTMLInputElement>('set-typewriter-mode').checked = d().isTypewriterMode();
-  $<HTMLInputElement>('set-sidebar').checked = !$('sidebar').classList.contains('hidden');
   $<HTMLInputElement>('set-restore-session').checked = settings.restoreSession === true;
+  $<HTMLInputElement>('set-launch-immersive').checked = settings.launchImmersive === true;
+  $<HTMLInputElement>('set-close-last-tab-exits').checked = settings.closeLastTabExits === true;
   $<HTMLInputElement>('set-auto-update').checked = settings.autoCheckUpdate !== false;
   $('set-version').textContent = cachedAppVersion ? fmtVer(cachedAppVersion) : '—';
 }
@@ -216,6 +213,12 @@ export function bindSettingsDialogEvents(): void {
   });
   $<HTMLInputElement>('set-restore-session').addEventListener('change', (e) =>
     d().onRestoreSessionChange((e.target as HTMLInputElement).checked)
+  );
+  $<HTMLInputElement>('set-launch-immersive').addEventListener('change', (e) =>
+    d().onLaunchImmersiveChange((e.target as HTMLInputElement).checked)
+  );
+  $<HTMLInputElement>('set-close-last-tab-exits').addEventListener('change', (e) =>
+    d().onCloseLastTabExitsChange((e.target as HTMLInputElement).checked)
   );
   document.querySelectorAll<HTMLElement>('[data-wing]').forEach(btn => {
     btn.addEventListener('click', () => d().setImmersiveWing(btn.dataset.wing === 'desk' ? 'desk' : 'mist'));
@@ -299,15 +302,6 @@ export function bindSettingsDialogEvents(): void {
     applyShowPublishButton(show);
     d().showToast(show ? '已显示顶栏「发布 / 导出」按钮' : '已隐藏顶栏「发布 / 导出」按钮');
   });
-  $<HTMLInputElement>('set-focus-mode').addEventListener('change', (e) =>
-    d().setFocusMode((e.target as HTMLInputElement).checked)
-  );
-  $<HTMLInputElement>('set-typewriter-mode').addEventListener('change', (e) =>
-    d().setTypewriterMode((e.target as HTMLInputElement).checked)
-  );
-  $<HTMLInputElement>('set-sidebar').addEventListener('change', (e) =>
-    d().toggleSidebar((e.target as HTMLInputElement).checked)
-  );
   $<HTMLInputElement>('set-auto-update').addEventListener('change', (e) => {
     const on = (e.target as HTMLInputElement).checked;
     d().getSettings().autoCheckUpdate = on;
@@ -317,10 +311,6 @@ export function bindSettingsDialogEvents(): void {
   $('btn-check-update').addEventListener('click', () => {
     $<HTMLDialogElement>('settings-dialog').close();
     void openUpdateDialog(true);
-  });
-  $('btn-about-open-themes').addEventListener('click', async () => {
-    const dir = await bridge.themesOpenDir();
-    d().showToast(dir);
   });
   $('btn-about-github-star').addEventListener('click', () => {
     void openProjectRepo();
