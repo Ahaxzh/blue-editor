@@ -3,10 +3,14 @@ const properties = ['font', 'font-family', 'font-size', 'font-weight', 'font-sty
   'font-variant', 'font-feature-settings', 'font-kerning', 'line-height', 'letter-spacing', 'word-spacing',
   'tab-size', 'word-break', 'overflow-wrap', 'text-indent', 'text-transform', 'direction', 'line-break'];
 
-function layout(value: string, width: number, styles: string[]) {
+let version = 0;
+const versions = new WeakMap<HTMLTextAreaElement, number>();
+export function markSourceChanged(src: HTMLTextAreaElement) { versions.set(src, ++version); }
+function layout(value: string, width: number, styles: string[], wrap: string) {
   const div = document.createElement('div');
   div.setAttribute('aria-hidden', 'true');
   div.style.cssText = `position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none;box-sizing:content-box;width:${width}px;padding:0;border:0;margin:0;white-space:pre-wrap;`;
+  if (wrap === 'off') div.style.whiteSpace = 'pre';
   properties.forEach((name, i) => div.style.setProperty(name, styles[i]));
   // 仅在末尾空行补一个换行，让最后一行也有可测量的字符。
   const text = document.createTextNode(!value || value.endsWith('\n') ? value + '\n' : value);
@@ -27,7 +31,7 @@ function layout(value: string, width: number, styles: string[]) {
     if (!cache.has(pos)) cache.set(pos, top(pos) - origin);
     return cache.get(pos)!;
   }
-  return { div, value, starts, at };
+  return { div, value, starts, at, version: undefined as number | undefined };
 }
 
 const layouts = new Map<string, ReturnType<typeof layout>>();
@@ -41,9 +45,10 @@ export function sourceMirror(src: HTMLTextAreaElement) {
   const width = src.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
   const padding = parseFloat(css.paddingTop);
   const styles = properties.map(name => css.getPropertyValue(name));
-  const key = JSON.stringify([width, ...styles]);
+  const key = JSON.stringify([width, src.wrap, ...styles]);
+  const stamp = versions.get(src);
   let item = layouts.get(key);
-  const value = src.value;
+  const value = stamp && stamp === item?.version ? item.value : src.value;
   if (!item || !item.div.isConnected || item.value !== value) {
     item?.div.remove();
     layouts.delete(key);
@@ -52,9 +57,11 @@ export function sourceMirror(src: HTMLTextAreaElement) {
       entry.div.remove();
       layouts.delete(old);
     }
-    item = layout(value, width, styles);
-    layouts.set(key, item);
+    item = layout(value, width, styles, src.wrap);
   }
+  item.version = stamp;
+  layouts.delete(key);
+  layouts.set(key, item);
   return {
     offset: (pos: number) => padding + item.at(pos),
     line: (line: number) => padding + item.at(item.starts[line] ?? value.length),

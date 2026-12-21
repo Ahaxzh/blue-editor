@@ -1,7 +1,8 @@
 // 版本时光机（历史快照）与草稿箱
 
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::collections::HashMap;
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -9,6 +10,7 @@ use std::time::Instant;
 
 use crate::common::{
     drafts_dir, file_fingerprint, history_dir, history_root, ignores_case, lock_deadline, lock_file_until, normalize_doc_path_key,
+    open_for_read, read_path_limited, ReadLimitError, LARGE_FILE_BYTES, MAX_FILE_BYTES,
     now_ms, same_history_owner, wait_for_lock, DraftRecord, HistoryIndex, HistorySnapMeta, HIST_KEEP, HIST_MAX_AGE_MS,
 };
 
@@ -97,16 +99,25 @@ fn scan_snapshots(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(snaps)
 }
 
+pub(crate) const INDEX_TOO_LARGE: &str = "[TOO_LARGE] 历史索引过大";
+
+fn index_error(error: ReadLimitError) -> String {
+    match error {
+        ReadLimitError::TooLarge(_) | ReadLimitError::Grew => INDEX_TOO_LARGE.into(),
+        other => other.message("读取历史索引失败，已保留原件"),
+    }
+}
+
 // 当前索引用 index.json 的 path，也检查旧目录可能附带的 meta.json。
 fn history_metadata(dir: &Path) -> Result<(Option<String>, Option<serde_json::Value>), String> {
     let mut owner: Option<String> = None;
     let mut meta = None;
     for name in ["index.json", "meta.json"] {
         let path = dir.join(name);
-        let bytes = match fs::read(&path) {
+        let bytes = match read_path_limited(&path, MAX_FILE_BYTES) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound || (name == "index.json" && path.is_dir()) => continue,
-            Err(e) => return Err(format!("读取历史索引失败，已保留原件: {e}")),
+            Err(e) if e.missing() || (name == "index.json" && path.is_dir()) => continue,
+            Err(e) => return Err(index_error(e)),
         };
         let data = match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(data) => data,
@@ -165,7 +176,7 @@ fn load_index(dir: &Path, doc_path: &str) -> Result<(HistoryIndex, bool), String
     let path = dir.join("index.json");
     let snaps = scan_snapshots(dir).map_err(|e| format!("扫描历史快照失败: {e}"))?;
     let mut last_doc_snap_ts = None;
-    let repair = match fs::read(&path) {
+    let repair = match read_path_limited(&path, MAX_FILE_BYTES) {
         Ok(bytes) => match serde_json::from_slice::<HistoryIndex>(&bytes) {
             Ok(idx) => {
                 last_doc_snap_ts = idx.last_doc_snap_ts.filter(|ts| snaps.binary_search(ts).is_ok());
@@ -177,8 +188,8 @@ fn load_index(dir: &Path, doc_path: &str) -> Result<(HistoryIndex, bool), String
                 true
             }
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => true,
-        Err(e) => return Err(format!("读取历史索引失败，已保留原件: {e}")),
+        Err(e) if e.missing() => true,
+        Err(e) => return Err(index_error(e)),
     };
     Ok((HistoryIndex { path: doc_path.to_owned(), snaps, last_doc_snap_ts }, repair))
 }
@@ -229,6 +240,9 @@ fn store_snapshot(
     now: u64,
     deadline: Instant,
 ) -> Result<String, String> {
+    if content.len() as u64 >= LARGE_FILE_BYTES || raw.is_some_and(|b| b.len() as u64 >= LARGE_FILE_BYTES) {
+        return Err("[LARGE_FILE] 文件较大，已暂停历史备份".into());
+    }
     let _lock = lock_root(root, deadline)?;
     let dir = resolve_history_dir(root, doc_path)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建快照目录失败: {e}"))?;
@@ -244,14 +258,22 @@ fn store_snapshot(
     }
     let mut ts = now;
     if let Some(&last) = idx.snaps.last() {
-        let prev = fs::read(dir.join(format!("{last}.md"))).map_err(|e| format!("读取最新快照失败: {e}"))?;
+        let prev = read_path_limited(&dir.join(format!("{last}.md")), MAX_FILE_BYTES)
+            .map_err(|e| e.message("读取最新快照失败"))?;
         // 原版接近过期时重新备份，避免紧随其后的正文快照将唯一的原版清掉。
         let renew = kind == SnapshotKind::Backup
             && now.saturating_sub(last) >= HIST_MAX_AGE_MS - DOC_INTERVAL_MS;
         // 不同的无效字节可能解码成同一段文本，原始字节也相同才可复用。
-        if !renew && prev == content.as_bytes() && raw.is_none_or(|bytes| {
-            fs::read(dir.join(format!("{last}.raw"))).is_ok_and(|saved| saved == bytes)
-        }) {
+        let same = !renew && prev == content.as_bytes();
+        let same_raw = match raw {
+            Some(bytes) if same => match read_path_limited(&dir.join(format!("{last}.raw")), MAX_FILE_BYTES) {
+                Ok(saved) => saved == bytes,
+                Err(e) if e.missing() => false,
+                Err(e) => return Err(e.message("读取原始字节失败")),
+            },
+            _ => true,
+        };
+        if same && same_raw {
             let mark_doc = kind == SnapshotKind::Doc && idx.last_doc_snap_ts != Some(last);
             if mark_doc {
                 idx.last_doc_snap_ts = Some(last);
@@ -332,7 +354,8 @@ fn read_snapshot(root: &Path, doc_path: &str, ts: u64) -> Result<String, String>
     let _guard = lock_root(root, lock_deadline())?;
     let dir = resolve_history_dir(root, doc_path)?;
     check_owner(&dir, doc_path)?;
-    fs::read_to_string(dir.join(format!("{ts}.md"))).map_err(|e| format!("读取快照失败: {e}"))
+    let bytes = read_path_limited(&dir.join(format!("{ts}.md")), MAX_FILE_BYTES).map_err(|e| e.message("读取快照失败"))?;
+    String::from_utf8(bytes).map_err(|e| format!("读取快照失败: {e}"))
 }
 
 #[tauri::command]
@@ -394,15 +417,15 @@ fn move_history(root: &Path, src: &Path, old_path: &str, new_path: &str) -> Resu
     let (mut target, _) = load_index(&dst, new_path)?;
     for &old in &idx.snaps {
         let mut ts = old;
-        let bytes = fs::read(src.join(format!("{old}.md"))).map_err(|e| format!("读取原快照失败: {e}"))?;
+        let bytes = read_path_limited(&src.join(format!("{old}.md")), MAX_FILE_BYTES).map_err(|e| e.message("读取原快照失败"))?;
         while dst.join(format!("{ts}.md")).exists() || dst.join(format!("{ts}.raw")).exists() {
             ts = ts.checked_add(1).ok_or("历史时间戳超出范围")?;
         }
-        match fs::read(src.join(format!("{old}.raw"))) {
+        match read_path_limited(&src.join(format!("{old}.raw")), MAX_FILE_BYTES) {
             Ok(raw) => atomic_write_file(&dst.join(format!("{ts}.raw")), &raw)
                 .map_err(|e| format!("迁移原始字节失败: {e}"))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            Err(e) => return Err(format!("读取原始字节失败: {e}")),
+            Err(e) if e.missing() => (),
+            Err(e) => return Err(e.message("读取原始字节失败")),
         }
         atomic_write_file(&dst.join(format!("{ts}.md")), &bytes).map_err(|e| format!("迁移快照失败: {e}"))?;
         target.snaps.push(ts);
@@ -438,7 +461,11 @@ pub fn migrate_history(root: &Path, from: &str, to: &str, is_dir: bool) -> Resul
         let entry = entry.map_err(|e| format!("读取历史目录失败: {e}"))?;
         if !entry.file_type().is_ok_and(|ty| ty.is_dir()) { continue; }
         let src = entry.path();
-        let Ok(bytes) = fs::read(src.join("index.json")) else { continue };
+        let bytes = match read_path_limited(&src.join("index.json"), MAX_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.missing() => continue,
+            Err(e) => return Err(index_error(e)),
+        };
         let Ok(idx) = serde_json::from_slice::<HistoryIndex>(&bytes) else { continue };
         let key = normalize_doc_path_key(&idx.path);
         let Ok(relative) = Path::new(&key).strip_prefix(&prefix) else { continue };
@@ -482,10 +509,44 @@ struct DraftInstance {
     root: PathBuf,
     dir: PathBuf,
     lock: Option<fs::File>,
-    listed: std::collections::HashSet<String>,
+    listed: HashMap<String, (u64, PathBuf)>,
 }
 
 const DRAFT_LOCK: &str = ".instance.lock";
+const DRAFT_LIMIT: u64 = 6 * MAX_FILE_BYTES + 64 * 1024;
+
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSummary {
+    id: String,
+    path: Option<String>,
+    saved_at: u64,
+    base_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_path: Option<String>,
+}
+
+fn read_draft(path: &Path) -> Option<DraftRecord> {
+    let file = open_for_read(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > DRAFT_LIMIT { return None; }
+    // 解析器会检查尾部，额外一字节用来识别检查长度后的增长。
+    #[cfg(test)]
+    crate::common::grow_after_stat().ok()?;
+    let mut reader = BufReader::new(file.take(DRAFT_LIMIT + 1));
+    let rec: DraftRecord = serde_json::from_reader(&mut reader).ok()?;
+    let consumed = DRAFT_LIMIT + 1 - reader.get_ref().limit();
+    if consumed != meta.len() || rec.content.len() as u64 > MAX_FILE_BYTES
+        || rec.id.is_empty() || draft_id(&rec.id) != rec.id || path.file_stem()?.to_str()? != rec.id
+    { return None; }
+    Some(rec)
+}
 
 impl DraftInstance {
     fn open(root: PathBuf) -> Result<Self, String> {
@@ -526,31 +587,55 @@ impl DraftInstance {
         Ok(())
     }
 
-    fn list(&mut self) -> Result<Vec<DraftRecord>, String> {
+    fn list(&mut self) -> Result<Vec<DraftSummary>, String> {
         let mut out = Vec::new();
+        let mut latest = HashMap::<String, DraftSummary>::new();
+        let mut listed = HashMap::new();
         self.visit_inactive(|dir| {
-            for ent in fs::read_dir(dir).map_err(|e| format!("读取草稿失败: {e}"))?.flatten() {
-                if ent.path().extension().is_some_and(|ext| ext == "json")
-                    && ent.file_type().is_ok_and(|kind| kind.is_file())
-                {
-                    if let Ok(raw) = fs::read(ent.path()) {
-                        if let Ok(rec) = serde_json::from_slice::<DraftRecord>(&raw) {
-                            out.push(rec);
-                        }
-                    }
-                }
+            for ent in fs::read_dir(dir).map_err(|e| format!("读取草稿失败: {e}"))? {
+                let ent = ent.map_err(|e| format!("读取草稿失败: {e}"))?;
+                let file = ent.path();
+                if !file.extension().is_some_and(|ext| ext == "json")
+                    || !ent.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+                let Some(rec) = read_draft(&file) else {
+                    out.push(DraftSummary { recovery_path: Some(file.to_string_lossy().into_owned()), ..Default::default() });
+                    continue;
+                };
+                if latest.get(&rec.id).is_some_and(|d| d.saved_at >= rec.saved_at) { continue; }
+                let size = rec.content.len() as u64;
+                listed.insert(rec.id.clone(), (rec.saved_at, file));
+                latest.insert(rec.id.clone(), DraftSummary {
+                    id: rec.id, path: rec.path, saved_at: rec.saved_at, base_fingerprint: rec.base_fingerprint,
+                    preview: Some(rec.content.chars().take(24).collect()), content_bytes: Some(size),
+                    content: (size < LARGE_FILE_BYTES).then_some(rec.content), recovery_path: None,
+                });
             }
             Ok(())
         })?;
+        out.extend(latest.into_values());
         out.sort_by_key(|d| d.saved_at);
-        self.listed.extend(out.iter().map(|d| d.id.clone()));
+        self.listed = listed;
         Ok(out)
+    }
+
+    fn read(&self, id: &str, saved_at: u64) -> Result<DraftRecord, String> {
+        const CHANGED: &str = "草稿已变化或正在使用，请重新查看草稿列表";
+        let (ts, file) = self.listed.get(id).ok_or(CHANGED)?;
+        if *ts != saved_at || draft_id(id) != id { return Err(CHANGED.into()); }
+        let mut found = None;
+        self.visit_inactive(|dir| {
+            if file.parent() == Some(dir) {
+                found = read_draft(file).filter(|rec| rec.id == id && rec.saved_at == saved_at);
+            }
+            Ok(())
+        })?;
+        found.ok_or_else(|| CHANGED.into())
     }
 
     fn save(&mut self, rec: &DraftRecord) -> Result<(), String> {
         write_draft(&self.dir, rec)?;
         // 只有恢复后的新稿成功写入，才清理上次列出的旧副本。
-        if self.listed.contains(&rec.id) { self.remove_draft(&rec.id, false)?; }
+        if self.listed.contains_key(&rec.id) { self.remove_draft(&rec.id, false)?; }
         Ok(())
     }
 
@@ -561,7 +646,15 @@ impl DraftInstance {
             _ => Ok(()),
         };
         if include_current { remove(&self.dir)?; }
-        self.visit_inactive(remove)?;
+        if let Some((ts, _)) = self.listed.get(id) {
+            self.visit_inactive(|dir| {
+                // 同名的损坏、超限或更新过的副本不能随已恢复的旧稿删除。
+                if read_draft(&dir.join(&name)).is_some_and(|r| r.id == id && r.saved_at <= *ts) {
+                    remove(dir)?;
+                }
+                Ok(())
+            })?;
+        }
         self.listed.remove(id);
         Ok(())
     }
@@ -610,7 +703,15 @@ pub fn draft_save(
 
 fn write_draft(dir: &Path, rec: &DraftRecord) -> Result<(), String> {
     let json = serde_json::to_vec(rec).map_err(|e| format!("生成草稿失败: {e}"))?;
-    atomic_write_file(&dir.join(format!("{}.json", rec.id)), &json).map_err(|e| format!("保存草稿失败: {e}"))
+    let path = dir.join(format!("{}.json", rec.id));
+    if json.len() as u64 > DRAFT_LIMIT {
+        let mut recovery = sibling(&path, "recovery").into_os_string();
+        recovery.push(".json");
+        let recovery = PathBuf::from(recovery);
+        atomic_write_file(&recovery, &json).map_err(|e| format!("保存草稿失败: {e}"))?;
+        return Err(format!("草稿过大，完整恢复副本已保存到 {}，请复制后拆分", recovery.display()));
+    }
+    atomic_write_file(&path, &json).map_err(|e| format!("保存草稿失败: {e}"))
 }
 
 #[tauri::command]
@@ -619,8 +720,13 @@ pub fn draft_clear(state: tauri::State<'_, DraftState>, id: String) -> Result<()
 }
 
 #[tauri::command]
-pub fn draft_list(state: tauri::State<'_, DraftState>) -> Result<Vec<DraftRecord>, String> {
+pub fn draft_list(state: tauri::State<'_, DraftState>) -> Result<Vec<DraftSummary>, String> {
     state.with(DraftInstance::list)
+}
+
+#[tauri::command]
+pub fn draft_read(state: tauri::State<'_, DraftState>, id: String, saved_at: u64) -> Result<DraftRecord, String> {
+    state.with(|instance| instance.read(&id, saved_at))
 }
 
 #[cfg(test)]
@@ -810,6 +916,101 @@ mod tests {
         let idx = index(&root.dir());
         assert_eq!(idx.snaps.len(), 8);
         assert_eq!(idx.snaps, scan_snapshots(&root.dir()).unwrap());
+    }
+
+    #[test]
+    fn history_rejects_large_requests_and_preserves_oversized_sources() {
+        let root = TempDir::new();
+        let missing = root.0.join("history");
+        let large = "a".repeat(2_000_000);
+        assert!(save_snapshot(&missing, DOC, &large, SnapshotKind::Backup, 1).unwrap_err().starts_with("[LARGE_FILE]"));
+        assert!(save_backup_until(&missing, DOC, "a", Some(large.as_bytes()), 1, lock_deadline()).unwrap_err().starts_with("[LARGE_FILE]"));
+        assert!(!missing.exists());
+        let dst = "notes/b.md";
+        save_snapshot(&root.0, dst, "B", SnapshotKind::Doc, 1).unwrap();
+        save_snapshot(&root.0, DOC, "A", SnapshotKind::Doc, 1).unwrap();
+        for name in ["1.md", "1.raw", "meta.json", "index.json"] {
+            let file = root.dir().join(name);
+            fs::File::create(&file).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+            if name == "1.md" {
+                assert!(read_snapshot(&root.0, DOC, 1).unwrap_err().starts_with("[TOO_LARGE]"));
+            }
+            let err = save_backup_until(&root.0, DOC, "A", Some(b"A"), 2, lock_deadline()).unwrap_err();
+            assert!(err.starts_with("[TOO_LARGE]"), "{err}");
+            assert!(migrate_history(&root.0, DOC, dst, false).is_err());
+            assert_eq!(fs::metadata(&file).unwrap().len(), MAX_FILE_BYTES + 1);
+            if name == "1.md" { fs::write(file, "A").unwrap(); } else { fs::remove_file(file).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn draft_summaries_are_lazy_versioned_and_retryable() {
+        let root = TempDir::new();
+        let start = || DraftInstance::open(root.0.clone()).unwrap();
+        let mut reader = start();
+        let old = start();
+        let dir = old.dir.clone();
+        let mut rec = DraftRecord { id: "same".into(), saved_at: 1, path: None,
+            base_fingerprint: None, content: "旧稿".into() };
+        write_draft(&root.0, &rec).unwrap();
+        rec.content = "\u{1}".repeat(2_000_000);
+        rec.saved_at = 2;
+        write_draft(&dir, &rec).unwrap();
+        assert!(fs::metadata(dir.join("same.json")).unwrap().len() > MAX_FILE_BYTES);
+        assert_eq!(reader.list().unwrap()[0].content.as_deref(), Some("旧稿"));
+        assert!(reader.read("same", 2).is_err());
+        drop(old);
+        let list = reader.list().unwrap();
+        assert_eq!(list.len(), 1);
+        let json = serde_json::to_value(&list[0]).unwrap();
+        assert!(json.get("content").is_none());
+        assert_eq!(json["contentBytes"], 2_000_000);
+        assert_eq!(list[0].preview.as_ref().unwrap().chars().count(), 24);
+        assert!(reader.read("same", 1).is_err());
+        assert!(reader.read("../same", 2).is_err());
+        let lock = lock_file_until(&dir.join(DRAFT_LOCK), lock_deadline(), "测试").unwrap();
+        assert!(reader.read("same", 2).is_err());
+        drop(lock);
+        assert_eq!(reader.read("same", 2).unwrap().content, rec.content);
+        rec.saved_at = 3;
+        rec.content = "新版".into();
+        write_draft(&dir, &rec).unwrap();
+        assert!(reader.read("same", 2).is_err());
+        reader.remove_draft("same", true).unwrap();
+        assert!(dir.join("same.json").exists());
+    }
+
+    #[test]
+    fn unopenable_drafts_survive_cleanup() {
+        let root = TempDir::new();
+        let mut reader = DraftInstance::open(root.0.clone()).unwrap();
+        let growing = root.0.join("grow.json");
+        fs::write(&growing, r#"{"id":"grow","savedAt":1,"path":null,"content":"A"}"#).unwrap();
+        crate::common::GROW_AFTER_STAT.set(Some((growing.clone(), DRAFT_LIMIT + 1)));
+        assert_eq!(reader.list().unwrap()[0].recovery_path.as_deref(), growing.to_str());
+        assert_eq!(fs::metadata(&growing).unwrap().len(), DRAFT_LIMIT + 1);
+        fs::remove_file(growing).unwrap();
+        let broken = root.0.join("bad.json");
+        fs::write(&broken, "{").unwrap();
+        let huge = root.0.join("huge.json");
+        fs::File::create(&huge).unwrap().set_len(DRAFT_LIMIT + 1).unwrap();
+        let mut rec = DraftRecord { id: "large".into(), saved_at: 1, path: None,
+            base_fingerprint: None, content: " ".repeat(10_000_001) };
+        write_draft(&root.0, &rec).unwrap();
+        let old = root.0.join("large.json");
+        let size = fs::metadata(&old).unwrap().len();
+        rec.content = "\u{1}".repeat(10_020_000);
+        let err = write_draft(&root.0, &rec).unwrap_err();
+        assert!(err.contains("完整恢复副本"));
+        assert_eq!(fs::metadata(&old).unwrap().len(), size);
+        let list = reader.list().unwrap();
+        assert_eq!(list.len(), 4);
+        for item in list {
+            assert!(item.id.is_empty() && item.saved_at == 0 && item.content.is_none());
+            let path = PathBuf::from(item.recovery_path.unwrap());
+            reader.remove_draft(path.file_stem().unwrap().to_str().unwrap(), true).unwrap();
+            assert!(path.is_file());
+        }
     }
 
     #[test]

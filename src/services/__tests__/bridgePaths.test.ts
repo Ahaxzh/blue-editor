@@ -5,6 +5,17 @@ const share = '\\\\server\\share';
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('普通读取省略可选字段，保护保存和按需草稿传递准确参数', async () => {
+  const path = '/a.md';
+  const invoke = vi.fn().mockResolvedValue({ content: '正文', diskBytes: 6 });
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+  await bridge.readTextFile(path);
+  await bridge.readTextFile(path, true);
+  await bridge.draftRead('a', 88);
+  await bridge.writeTextFile(path, '正文', 'LF', { largeFileMode: true });
+  expect(invoke.mock.calls.map(call => call[1])).toEqual([{ path }, { path, smallOnly: true }, { id: 'a', savedAt: 88 }, expect.objectContaining({ largeFileMode: true })]);
+});
+
 it('重建文件与两种历史快照的参数原样交给桌面端', async () => {
   const invoke = vi.fn().mockResolvedValue('saved');
   vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });

@@ -114,7 +114,7 @@ describe('自动保存', () => {
 });
 
 describe('启动读取', () => {
-  it('最多并发四条，结果按原顺序返回，区分缺失与临时错误', async () => {
+  it('逐个读取，结果按原顺序返回，区分缺失与临时错误', async () => {
     vi.useFakeTimers();
     let busy = 0;
     let peak = 0;
@@ -129,18 +129,30 @@ describe('启动读取', () => {
     });
     await vi.runAllTimersAsync();
     const results = await read;
-    expect(peak).toBe(4);
+    expect(peak).toBe(1);
     expect(results.map(r => r.status === 'ok' ? r.value : r.status))
       .toEqual(['1', '2', 'not_found', '4', '5', 'timeout_or_error', 'not_found']);
     expect(shouldSaveAfterRestore(results.slice(0, 5), false)).toBe(true);
     expect(shouldSaveAfterRestore(results, false)).toBe(false);
   });
 
+  it('仅原活动稿正常读取，超限与临时跳过不会误判为丢失', async () => {
+    const read = vi.fn(async (path: string, small?: boolean) => {
+      if (small) throw path === '/a' ? '[LARGE_FILE] 暂时跳过' : '[TOO_LARGE] ENOENT';
+      return path;
+    });
+    const result = await readSessionFiles(['/a', '/b', '/c'], read, '/b');
+    expect(read.mock.calls).toEqual([['/a', true], ['/b'], ['/c', true]]);
+    expect(result.map(r => r.status)).toEqual(['large_skipped', 'ok', 'too_large']);
+    expect(shouldSaveAfterRestore(result, true)).toBe(false);
+  });
   it('全部超时不覆盖原记录，成功打开外部文件后可以写入', async () => {
     vi.useFakeTimers();
-    const read = readSessionFiles(['/a.md', '/b.md'], () => new Promise<never>(() => {}));
+    const request = vi.fn(() => new Promise<never>(() => {}));
+    const read = readSessionFiles(['/a.md', '/b.md'], request);
     await vi.advanceTimersByTimeAsync(SESSION_RESTORE_TIMEOUT_MS);
     const results = await read;
+    expect(request).toHaveBeenCalledTimes(1);
     expect(results.map(r => r.status)).toEqual(['timeout_or_error', 'timeout_or_error']);
     expect(shouldSaveAfterRestore(results, false)).toBe(false);
     expect(shouldSaveAfterRestore(results, true)).toBe(true);
@@ -198,6 +210,7 @@ it('真实入口：找回两类草稿，保存时继续输入不关标签，排�
     // jsdom 不计算文本范围的屏幕坐标，撤销时跳过自动滚动。
     app.editor.editor.view.setProps({ handleScrollToSelection: () => true });
     app.editor.editor.commands.undo();
+    split.dispatchEvent(new Event('pointerdown'));
     expect(split.value).toBe('_原稿_\n\n\n保留空行');
     el('btn-split').click();
     el('btn-source').click();

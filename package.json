@@ -1,6 +1,6 @@
 {
   "name": "blue-editor",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "Blue Editor — 极轻极快的中文所见即所得 Markdown 写作与发布台（Tauri 2 + ProseMirror）",
   "private": true,
   "type": "module",
@@ -33,7 +33,7 @@
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "@tiptap/core": "^2.11.5",
-    "@tiptap/extension-code-block-lowlight": "^2.11.5",
+    "@tiptap/extension-code-block": "^2.27.3",
     "@tiptap/extension-image": "^2.11.5",
     "@tiptap/extension-link": "^2.11.5",
     "@tiptap/extension-placeholder": "^2.11.5",

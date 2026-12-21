@@ -12,8 +12,9 @@ use std::sync::{LazyLock, Mutex};
 use tauri::Manager;
 
 use crate::common::{
-    app_data_dir, assets_dir_of, file_fingerprint, has_ext, history_dir, history_root,
+    assets_dir_of, file_fingerprint, has_ext, history_dir, history_root,
     lock_deadline, lock_file_until, normalize_doc_path_key, now_ms, validate_shared_asset_dir_name,
+    read_path_limited, read_handle_limited, read_small_file, ReadLimitError, LARGE_FILE_BYTES, MAX_FILE_BYTES,
     DirEntryItem, ImageBase64Resp, ListDirResp, ReadFileResp, WriteFileResp, IMG_EXTS, MD_EXTS,
 };
 use crate::snapshots::{migrate_history, save_backup_until, save_snapshot_until, SnapshotKind};
@@ -43,24 +44,35 @@ fn decode_with_status(buf: &[u8]) -> (String, &'static str, bool) {
 }
 
 #[tauri::command]
-pub async fn read_text_file(path: String) -> Result<ReadFileResp, String> {
-    tauri::async_runtime::spawn_blocking(move || read_text_file_sync(path))
+pub async fn read_text_file(path: String, small_only: Option<bool>) -> Result<ReadFileResp, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if small_only.unwrap_or(false) { read_text_file_with_options(path, true) } else { read_text_file_sync(path) }
+    })
         .await
         .map_err(|e| format!("读取文件失败: {e}"))?
 }
 
 fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
+    read_text_file_with_options(path, false)
+}
+
+fn document_error(e: ReadLimitError) -> String {
+    if e.missing() { "[MISSING] 原文件已不存在".into() } else { e.message("读取文件失败") }
+}
+
+fn read_text_file_with_options(path: String, small_only: bool) -> Result<ReadFileResp, String> {
     let p = PathBuf::from(&path);
     if !has_ext(&p, MD_EXTS) {
         return Err("仅支持打开 Markdown / 文本文件".to_string());
     }
-    let buf = fs::read(&p).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => "[MISSING] 原文件已不存在".to_owned(),
-        _ => format!("读取文件失败: {e}"),
-    })?;
+    let buf = if small_only { read_small_file(&p) } else { read_path_limited(&p, MAX_FILE_BYTES) }
+        .map_err(document_error)?;
     let (raw, encoding, had_errors) = decode_with_status(&buf);
     let eol = if raw.contains("\r\n") { "CRLF" } else { "LF" };
     let content = normalize_lf(raw);
+    if small_only && content.len() as u64 >= LARGE_FILE_BYTES {
+        return Err(document_error(ReadLimitError::LargeFile));
+    }
     let name = p
         .file_name()
         .and_then(|s| s.to_str())
@@ -70,6 +82,7 @@ fn read_text_file_sync(path: String) -> Result<ReadFileResp, String> {
     pending_auto().remove(&normalize_doc_path_key(&path));
     Ok(ReadFileResp {
         path,
+        disk_bytes: buf.len() as u64,
         fingerprint: file_fingerprint(&buf),
         name,
         content,
@@ -101,6 +114,7 @@ enum SaveMode {
 }
 
 struct SaveOptions<'a> {
+    large_file_mode: bool,
     mode: SaveMode,
     expected: Option<&'a str>,
     allow_create: bool,
@@ -118,6 +132,7 @@ pub async fn write_text_file(
     expected_fingerprint: Option<String>,
     allow_create: Option<bool>,
     create_only: Option<bool>,
+    large_file_mode: Option<bool>,
 ) -> Result<WriteFileResp, String> {
     let mode = match save_mode.as_deref() {
         None | Some("manual") => SaveMode::Manual,
@@ -128,13 +143,15 @@ pub async fn write_text_file(
     tauri::async_runtime::spawn_blocking(move || {
         let opts = SaveOptions {
             mode,
+            large_file_mode: large_file_mode.unwrap_or(false),
             expected: expected_fingerprint.as_deref(),
             allow_create: allow_create.unwrap_or(mode == SaveMode::Manual),
             create_only: create_only == Some(true),
             eol: eol.as_deref(),
         };
         let watcher = app.try_state::<FileWatcherState>();
-        write_with_history(&app_data_dir(&app)?, &path, content, opts, watcher.as_deref(), now_ms)
+        let dir = app.path().app_data_dir().map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+        write_with_history(&dir, &path, content, opts, watcher.as_deref(), now_ms)
     })
     .await
     .map_err(|e| format!("保存文件任务异常: {e}"))?
@@ -177,10 +194,7 @@ fn target_bytes(p: &Path, allow_create: bool, create_only: bool) -> Result<Optio
         ErrorKind::NotFound => "[MISSING] 原文件已不存在".into(),
         _ => format!("检查写入权限失败: {e}"),
     })?;
-    fs::read(p).map(Some).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => "[MISSING] 原文件已不存在".to_owned(),
-        _ => format!("读取保存前的原文件失败: {e}"),
-    })
+    read_path_limited(p, MAX_FILE_BYTES).map(Some).map_err(document_error)
 }
 
 #[cfg(windows)]
@@ -256,7 +270,6 @@ fn confirm_original(p: &Path, tmp: &Path, old: &[u8]) -> Result<(), String> {
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn check_replaced(backup: &Path, old: &[u8]) -> Result<(), String> {
-    use std::io::Read;
     let conflict = || format!("[CONFLICT] 新稿已写入，但原文件仍在使用、内容变化或无法核对，请检查外部版本备份 {}", backup.display());
     let mut options = fs::File::options();
     options.read(true);
@@ -279,8 +292,7 @@ fn check_replaced(backup: &Path, old: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     file.try_lock().map_err(|_| conflict())?;
     // old 已通过指纹核对，直接从受保护的句柄逐字节核对，失败时不标记删除。
-    let mut bytes = Vec::new();
-    Read::take(&mut file, meta.len() + 1).read_to_end(&mut bytes).map_err(|_| conflict())?;
+    let bytes = read_handle_limited(&mut file, meta.len().min(MAX_FILE_BYTES)).map_err(|_| conflict())?;
     if bytes != old { return Err(conflict()); }
     #[cfg(windows)]
     {
@@ -313,12 +325,11 @@ fn check_replaced(backup: &Path, old: &[u8]) -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cleanup_swapped_backup(path: &Path, file: &mut fs::File, before: &fs::Metadata, expected: &str) {
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     // 同一时钟刻度内等长改写可能不改变时间戳，删除前仍要从原句柄复核内容。
-    let mut bytes = Vec::new();
     if same_backup_metadata(path, before) && file.rewind().is_ok()
-        && Read::take(file, before.len() + 1).read_to_end(&mut bytes).is_ok()
-        && file_fingerprint(&bytes) == expected && same_backup_metadata(path, before)
+        && read_handle_limited(file, before.len().min(MAX_FILE_BYTES)).is_ok_and(|bytes| file_fingerprint(&bytes) == expected)
+        && same_backup_metadata(path, before)
     {
         let _ = fs::remove_file(path);
     }
@@ -342,7 +353,7 @@ fn replacement_error(p: &Path, tmp: &Path, backup: &Path, old: &[u8], err: io::E
             let _ = move_new(backup, p);
         }
         if fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !is_link(&m))
-            && fs::read(p).is_ok_and(|bytes| bytes == old)
+            && read_path_limited(p, MAX_FILE_BYTES).is_ok_and(|bytes| bytes == old)
             && fs::symlink_metadata(backup).is_err_and(|e| e.kind() == ErrorKind::NotFound)
         {
             let _ = fs::remove_file(tmp);
@@ -409,12 +420,21 @@ fn replace_existing(tmp: &Path, _: &Path, _: &[u8], _: impl FnOnce()) -> Result<
     Err("当前系统不支持安全交换正文，请另存为新文件".into())
 }
 
+const INDEX_AUTO_PAUSED: &str = "历史索引过大，自动保存已暂停，原文件未改动";
+const OUTPUT_TOO_LARGE: &str = "[OUTPUT_TOO_LARGE] 保存后超过 10 MB，原文件未改动。请拆分后保存，当前内容仍在编辑器中。";
+const LARGE_AUTO: &str = "[LARGE_FILE] 文件较大，请手动保存";
+
+fn check_output(len: usize) -> Result<(), String> {
+    if len as u64 > MAX_FILE_BYTES { Err(OUTPUT_TOO_LARGE.into()) } else { Ok(()) }
+}
+
 fn atomic_write_doc(
     p: &Path,
     old: Option<&[u8]>,
     out: &[u8],
     watcher: Option<&FileWatcherState>,
 ) -> Result<(), String> {
+    check_output(out.len())?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = p.with_file_name(format!(".blue-{}-{}-{id}.tmp", std::process::id(), now_ms()));
@@ -468,12 +488,27 @@ fn write_with_history(
     if !has_ext(p, MD_EXTS) {
         return Err("仅支持保存 Markdown / 文本文件".to_string());
     }
+    let content = normalize_lf(content);
+    check_output(content.len())?;
+    let crlf;
+    let out = if opts.eol == Some("CRLF") {
+        let extra = content.bytes().filter(|&b| b == b'\n').count();
+        check_output(content.len().checked_add(extra).ok_or(OUTPUT_TOO_LARGE)?)?;
+        crlf = content.replace('\n', "\r\n");
+        crlf.as_bytes()
+    } else {
+        content.as_bytes()
+    };
+    check_output(out.len())?;
+    let mut protected = opts.large_file_mode || out.len() as u64 >= LARGE_FILE_BYTES;
     let auto = opts.mode != SaveMode::Manual;
+    if auto && protected { return Err(LARGE_AUTO.into()); }
     if auto && opts.expected.is_none_or(|fp| fp.trim().is_empty()) {
         return Err("[CONFLICT] 自动保存缺少原文件指纹，请重新核对磁盘文件".into());
     }
     // 始终先锁正文，快照内部再锁历史；两个锁都不依赖会被替换的文件。
     let deadline = lock_deadline();
+    fs::create_dir_all(app_dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
     let _lock = lock_file_until(&app_dir.join(".doc-write.lock"), deadline, "文件")?;
     let root = app_dir.join("history");
     let key = normalize_doc_path_key(path);
@@ -481,10 +516,13 @@ fn write_with_history(
     let old = target_bytes(p, allow_create, opts.create_only)?;
     let mut snapshot_error = None;
     if let Some(raw) = &old {
+        let (decoded, encoding, had_errors) = decode_with_status(raw);
+        let original = normalize_lf(decoded);
+        protected |= raw.len() as u64 >= LARGE_FILE_BYTES || original.len() as u64 >= LARGE_FILE_BYTES;
+        if auto && protected { return Err(LARGE_AUTO.into()); }
         if auto && raw.contains(&0) {
             return Err("[ENCODING] 原文件含空字节，已取消自动保存，请确认编码后手动保存".into());
         }
-        let (decoded, encoding, had_errors) = decode_with_status(raw);
         let preserve_raw = encoding != "utf8" || had_errors || raw.contains(&0);
         if auto && encoding != "utf8" {
             return Err(format!("[ENCODING] 原文件编码为 {encoding}，自动保存仅支持无 BOM 的 UTF-8，请手动保存"));
@@ -493,12 +531,33 @@ fn write_with_history(
         if opts.expected.is_some_and(|expected| expected != current) {
             return Err("[CONFLICT] 磁盘文件已变化，请核对后再保存".into());
         }
-        let intermediate = pending_auto().get(&key) == Some(&current)
-            && history_dir(&root, path).join("index.json").is_file();
-        if !intermediate || preserve_raw {
-            let original = normalize_lf(decoded);
+        if protected && preserve_raw {
+            return Err("[ENCODING] 原编码需要保留，较大文件已暂停历史备份，请另存为新文件".into());
+        }
+        let intermediate = if !protected && pending_auto().get(&key) == Some(&current) {
+            // 跳过中间版本的备份时，仍要在覆盖正文前核对新旧历史元数据大小。
+            let dir = history_dir(&root, path);
+            let mut has_index = false;
+            for name in ["index.json", "meta.json"] {
+                if let Ok(meta) = fs::metadata(dir.join(name)) {
+                    if !meta.is_file() { continue; }
+                    if auto && meta.len() > MAX_FILE_BYTES { return Err(INDEX_AUTO_PAUSED.into()); }
+                    has_index |= name == "index.json";
+                }
+            }
+            has_index
+        } else { false };
+        if !protected && (!intermediate || preserve_raw) {
             let bytes = preserve_raw.then_some(raw.as_slice());
             if let Err(e) = save_backup_until(&root, path, &original, bytes, clock(), deadline) {
+                let e = if e == crate::snapshots::INDEX_TOO_LARGE {
+                    if opts.mode != SaveMode::Manual {
+                        return Err(INDEX_AUTO_PAUSED.into());
+                    }
+                    "历史索引过大".to_owned()
+                } else if e.starts_with("[TOO_LARGE]") {
+                    "历史备份文件过大".to_owned()
+                } else { e };
                 if preserve_raw {
                     return Err(format!("原始字节备份失败，已取消覆盖，请另存为新文件: {e}"));
                 }
@@ -511,24 +570,18 @@ fn write_with_history(
     } else if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
-    let content = normalize_lf(content);
-    let eol = opts.eol;
-    let crlf;
-    let out = if eol == Some("CRLF") {
-        crlf = content.replace('\n', "\r\n");
-        crlf.as_bytes()
-    } else {
-        content.as_bytes()
-    };
     let fingerprint = file_fingerprint(out);
     atomic_write_doc(p, old.as_deref(), out, watcher)?;
     let kind = if opts.mode == SaveMode::Auto { SnapshotKind::AutoDoc } else { SnapshotKind::Doc };
-    let status = match save_snapshot_until(&root, path, &content, kind, clock(), deadline) {
-        Ok(status) => status,
-        Err(e) => {
-            snapshot_error = Some(e);
+    let status = if protected {
+        "skipped".into()
+    } else {
+        save_snapshot_until(&root, path, &content, kind, clock(), deadline).unwrap_or_else(|e| {
+            snapshot_error = Some(if e == crate::snapshots::INDEX_TOO_LARGE {
+                "正文已保存，但历史索引过大，本次未写入历史记录".into()
+            } else { e });
             "failed".to_owned()
-        }
+        })
     };
     if status == "throttled" {
         pending_auto().insert(key, fingerprint.clone());
@@ -536,6 +589,7 @@ fn write_with_history(
         pending_auto().remove(&key);
     }
     Ok(WriteFileResp {
+        disk_bytes: out.len() as u64,
         fingerprint,
         snapshot_status: if snapshot_error.is_some() { "failed".into() } else { status },
         snapshot_error,
@@ -545,6 +599,7 @@ fn write_with_history(
 #[tauri::command]
 pub fn write_binary_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
     let p = PathBuf::from(&path);
+    if has_ext(&p, MD_EXTS) { return Err("导出文件不能覆盖文稿，请更换文件名".into()); }
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
@@ -739,7 +794,10 @@ pub async fn read_image_base64(path: String) -> Result<ImageBase64Resp, String> 
     }
     // 大图读取与编码放到阻塞线程，避免卡住界面
     tauri::async_runtime::spawn_blocking(move || -> Result<ImageBase64Resp, String> {
-        let buf = fs::read(&p).map_err(|e| format!("读取图片失败: {e}"))?;
+        let buf = read_path_limited(&p, MAX_FILE_BYTES).map_err(|e| match e {
+            ReadLimitError::TooLarge(_) | ReadLimitError::Grew => "[TOO_LARGE] 图片超过 10 MB，无法内嵌".into(),
+            _ => e.message("读取图片失败"),
+        })?;
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
@@ -856,9 +914,128 @@ mod drop_classify_tests {
         }
 
         fn save(&self, text: &str, mode: SaveMode, expected: Option<&str>, now: u64) -> Result<WriteFileResp, String> {
-            let opts = SaveOptions { mode, expected, allow_create: mode == SaveMode::Manual, create_only: false, eol: None };
+            let opts = SaveOptions { large_file_mode: false, mode, expected, allow_create: mode == SaveMode::Manual, create_only: false, eol: None };
             write_with_history(&self.0, self.path().to_str().unwrap(), text.into(), opts, None, || now)
         }
+    }
+
+    #[test]
+    fn opening_checks_disk_and_decoded_bytes() {
+        use crate::common::GROW_AFTER_STAT;
+        use std::io::Seek;
+        let dir = TempDir::new();
+        let path = dir.path();
+        let name = path.to_str().unwrap();
+        for size in [1_999_999, 2_000_000, 10_000_000, 10_000_001, 15_000_000] {
+            fs::File::create(&path).unwrap().set_len(size).unwrap();
+            for small in [false, true] {
+                let result = read_text_file_with_options(name.into(), small);
+                if size > MAX_FILE_BYTES {
+                    assert!(result.err().unwrap().starts_with("[TOO_LARGE]"));
+                } else if small && size >= LARGE_FILE_BYTES {
+                    assert!(result.err().unwrap().starts_with("[LARGE_FILE]"));
+                } else {
+                    let read = result.unwrap();
+                    assert_eq!(read.disk_bytes, size);
+                    assert_eq!(read.content.len() as u64, size);
+                }
+            }
+        }
+        fs::write(&path, [0xd6, 0xd0].repeat(700_000)).unwrap();
+        assert!(read_text_file_with_options(name.into(), true).err().unwrap().starts_with("[LARGE_FILE]"));
+        for small in [true, false] {
+            fs::write(&path, b"abc").unwrap();
+            GROW_AFTER_STAT.set(Some((path.clone(), 15_000_000)));
+            let mut file = fs::File::open(&path).unwrap();
+            if small {
+                assert!(matches!(read_small_file(&path), Err(ReadLimitError::LargeFile)));
+            } else {
+                assert!(matches!(read_handle_limited(&mut file, MAX_FILE_BYTES), Err(ReadLimitError::Grew)));
+                assert_eq!(file.stream_position().unwrap(), MAX_FILE_BYTES + 1);
+            }
+        }
+        assert!(read_path_limited(&dir.0, MAX_FILE_BYTES).is_err());
+        assert!(target_bytes(&path, true, false).unwrap_err().starts_with("[TOO_LARGE]"));
+        let tmp = dir.0.join("check.tmp");
+        fs::write(&tmp, b"new").unwrap();
+        assert!(confirm_original(&path, &tmp, b"abc").unwrap_err().starts_with("[TOO_LARGE]"));
+        assert!(!tmp.exists());
+        #[cfg(windows)]
+        {
+            fs::write(&tmp, b"new").unwrap();
+            let msg = replacement_error(&path, &tmp, &tmp.with_extension("bak"), b"abc", ErrorKind::Other.into());
+            assert!(msg.contains("未清理") && tmp.exists());
+        }
+    }
+
+    #[test]
+    fn output_budget_precedes_all_writes_and_counts_crlf() {
+        let dir = TempDir::new();
+        let path = dir.path();
+        let app = dir.0.join("data");
+        let watcher = FileWatcherState::default();
+        let save = |text| write_with_history(&app, path.to_str().unwrap(), text, SaveOptions {
+            mode: SaveMode::Manual, expected: None, allow_create: true, create_only: false,
+            large_file_mode: false, eol: Some("CRLF"),
+        }, Some(&watcher), now_ms);
+        let old = "a".repeat(9_950_000);
+        fs::write(&path, &old).unwrap();
+        let fp = file_fingerprint(old.as_bytes());
+        for text in [old.clone() + &"字".repeat(16_667), "\n".repeat(5_000_001)] {
+            assert!(save(text).unwrap_err().starts_with("[OUTPUT_TOO_LARGE]"));
+            assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+            assert_eq!(file_fingerprint(&fs::read(&path).unwrap()), fp);
+        }
+        assert!(atomic_write_doc(&path, None, &vec![0; 10_000_001], Some(&watcher)).unwrap_err().starts_with("[OUTPUT_TOO_LARGE]"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert!(!watcher.has_internal_write(&path));
+        let saved = save("\n".repeat(5_000_000)).unwrap();
+        assert_eq!(saved.disk_bytes, MAX_FILE_BYTES);
+        assert_eq!(saved.snapshot_status, "skipped");
+        let read = read_text_file_sync(path.to_str().unwrap().into()).unwrap();
+        assert_eq!(read.fingerprint, saved.fingerprint);
+        assert_eq!(read.content.len(), 5_000_000);
+        assert!(!app.join("history").exists());
+    }
+
+    #[test]
+    fn large_legacy_encodings_require_a_new_destination() {
+        let dir = TempDir::new();
+        let path = dir.path();
+        for (bom, pair) in [(&b""[..], [0xd6, 0xd0]), (b"\xff\xfe", [0x2d, 0x4e])] {
+            let mut bytes = bom.to_vec();
+            bytes.extend(pair.repeat(3_333_334));
+            fs::write(&path, &bytes).unwrap();
+            let text = read_text_file_sync(path.to_str().unwrap().into()).unwrap().content;
+            assert!(dir.save(&text, SaveMode::Manual, None, 1).unwrap_err().starts_with("[OUTPUT_TOO_LARGE]"));
+            assert!(dir.save("小稿", SaveMode::Manual, None, 1).unwrap_err().contains("另存为新文件"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!dir.0.join("history").exists());
+        }
+    }
+
+    #[test]
+    fn protected_saves_never_add_history() {
+        let dir = TempDir::new();
+        let mut text = "a".repeat(3_000_000);
+        let mut expected = None;
+        for n in 0..101 {
+            text.replace_range(..3, &format!("{n:03}"));
+            let saved = dir.save(&text, SaveMode::Manual, expected.as_deref(), n).unwrap();
+            assert_eq!(saved.snapshot_status, "skipped");
+            assert_eq!(saved.disk_bytes, 3_000_000);
+            expected = Some(saved.fingerprint);
+        }
+        for mode in [SaveMode::Auto, SaveMode::AutoClose] {
+            assert!(dir.save("小稿", mode, expected.as_deref(), 102).unwrap_err().starts_with("[LARGE_FILE]"));
+        }
+        assert_eq!(fs::read(dir.path()).unwrap(), text.as_bytes());
+        assert_eq!(dir.save("a", SaveMode::Manual, expected.as_deref(), 103).unwrap().snapshot_status, "skipped");
+        let opts = SaveOptions { mode: SaveMode::Manual, expected: None, allow_create: true,
+            create_only: false, large_file_mode: true, eol: None };
+        let saved = write_with_history(&dir.0, dir.path().to_str().unwrap(), "b".into(), opts, None, now_ms).unwrap();
+        assert_eq!(saved.snapshot_status, "skipped");
+        assert!(!dir.0.join("history").exists());
     }
 
     #[test]
@@ -930,14 +1107,14 @@ mod drop_classify_tests {
         be.extend(old.encode_utf16().flat_map(u16::to_be_bytes));
         for bytes in [GBK.encode(old).0.into_owned(), le, be] {
             fs::write(&path, bytes).unwrap();
-            let opts = SaveOptions { mode: SaveMode::Manual, expected: None, allow_create: true, create_only: false, eol: Some("CRLF") };
+            let opts = SaveOptions { mode: SaveMode::Manual, expected: None, allow_create: true, create_only: false, large_file_mode: false, eol: Some("CRLF") };
             let result = write_with_history(&dir.0, path.to_str().unwrap(), "新稿\r\n二\r三".into(), opts, None, now_ms).unwrap();
             let saved = dir.history(&path);
             assert_eq!(&saved[saved.len() - 2..], ["旧稿\n第二行\n末行", "新稿\n二\n三"]);
             assert_eq!(result.fingerprint, file_fingerprint(&fs::read(&path).unwrap()));
             assert_eq!(fs::read_to_string(&path).unwrap(), "新稿\r\n二\r\n三");
         }
-        let opts = SaveOptions { mode: SaveMode::Manual, expected: None, allow_create: true, create_only: false, eol: Some("LF") };
+        let opts = SaveOptions { mode: SaveMode::Manual, expected: None, allow_create: true, create_only: false, large_file_mode: false, eol: Some("LF") };
         write_with_history(&dir.0, path.to_str().unwrap(), "甲\r\n乙\r丙".into(), opts, None, now_ms).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "甲\n乙\n丙");
     }
@@ -948,7 +1125,7 @@ mod drop_classify_tests {
         let path = dir.path();
         let create = || {
             let opts = SaveOptions {
-                mode: SaveMode::Manual, expected: None, allow_create: true, create_only: true, eol: None,
+                large_file_mode: false, mode: SaveMode::Manual, expected: None, allow_create: true, create_only: true, eol: None,
             };
             write_with_history(&dir.0, path.to_str().unwrap(), "新稿".into(), opts, None, now_ms)
         };
@@ -972,7 +1149,7 @@ mod drop_classify_tests {
             let dir = TempDir::new();
             for create_only in [false, true] {
                 let opts = SaveOptions {
-                    mode, expected: Some("original"), allow_create: true, create_only, eol: None,
+                    large_file_mode: false, mode, expected: Some("original"), allow_create: true, create_only, eol: None,
                 };
                 let err = write_with_history(&dir.0, dir.path().to_str().unwrap(), "B".into(), opts, None, now_ms).unwrap_err();
                 assert!(err.starts_with("[MISSING]"), "{err}");
@@ -1219,7 +1396,7 @@ mod drop_classify_tests {
         let err = dir.save("B", SaveMode::Manual, None, 1).unwrap_err();
         assert!(err.starts_with("[SYMLINK]"), "{err}");
         let opts = SaveOptions {
-            mode: SaveMode::Manual, expected: None, allow_create: true, create_only: true, eol: None,
+            large_file_mode: false, mode: SaveMode::Manual, expected: None, allow_create: true, create_only: true, eol: None,
         };
         let err = write_with_history(&dir.0, dir.path().to_str().unwrap(), "B".into(), opts, None, now_ms).unwrap_err();
         assert!(err.starts_with("[CONFLICT]"), "{err}");
@@ -1246,7 +1423,7 @@ mod drop_classify_tests {
         fs::write(legacy.join("meta.json"), serde_json::json!({"file_path": upper}).to_string()).unwrap();
         fs::write(&lower, b"before").unwrap();
         let expected = file_fingerprint(b"before");
-        let opts = SaveOptions { mode: SaveMode::Auto, expected: Some(&expected), allow_create: false,
+        let opts = SaveOptions { large_file_mode: false, mode: SaveMode::Auto, expected: Some(&expected), allow_create: false,
             create_only: false, eol: None };
         let result = write_with_history(&dir.0, &lower, "after".into(), opts, None, || 2).unwrap();
         assert_eq!(result.snapshot_status, "saved");
@@ -1292,6 +1469,46 @@ mod drop_classify_tests {
         fs::write(dir.path(), "X").unwrap();
         dir.save("D", SaveMode::AutoClose, Some(&file_fingerprint(b"X")), 4).unwrap();
         assert_eq!(dir.history(&dir.path()), ["A", "B", "X", "D"]);
+    }
+
+    #[test]
+    fn oversized_history_index_stops_auto_save_without_changing_document() {
+        let dir = TempDir::new();
+        let saved = dir.save("A", SaveMode::Manual, None, 1).unwrap();
+        let index = history_dir(&dir.0.join("history"), dir.path().to_str().unwrap()).join("index.json");
+        fs::File::create(&index).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        for mode in [SaveMode::Auto, SaveMode::AutoClose] {
+            let err = dir.save("B", mode, Some(&saved.fingerprint), 2).unwrap_err();
+            assert_eq!(err, "历史索引过大，自动保存已暂停，原文件未改动");
+            assert_eq!(fs::read(dir.path()).unwrap(), b"A");
+            assert_eq!(fs::metadata(&index).unwrap().len(), MAX_FILE_BYTES + 1);
+        }
+    }
+
+    #[test]
+    fn throttled_history_metadata_size() {
+        for (name, mode) in ["index.json", "meta.json"].into_iter().flat_map(|name| {
+            [SaveMode::Auto, SaveMode::AutoClose, SaveMode::Manual].map(|mode| (name, mode))
+        }) {
+            let dir = TempDir::new();
+            fs::write(dir.path(), "A").unwrap();
+            let b = dir.save("B", SaveMode::Auto, Some(&file_fingerprint(b"A")), 1).unwrap();
+            let c = dir.save("C", SaveMode::Auto, Some(&b.fingerprint), 2).unwrap();
+            assert_eq!(c.snapshot_status, "throttled");
+            let index = history_dir(&dir.0.join("history"), dir.path().to_str().unwrap()).join(name);
+            fs::File::create(&index).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+            let result = dir.save("D", mode, Some(&c.fingerprint), 3);
+            if mode == SaveMode::Manual {
+                let saved = result.unwrap();
+                assert_eq!(fs::read(dir.path()).unwrap(), b"D");
+                assert_eq!(saved.snapshot_status, "failed");
+                assert_eq!(saved.snapshot_error.as_deref(), Some("正文已保存，但历史索引过大，本次未写入历史记录"));
+            } else {
+                assert_eq!(result.unwrap_err(), "历史索引过大，自动保存已暂停，原文件未改动");
+                assert_eq!(fs::read(dir.path()).unwrap(), b"C");
+            }
+            assert_eq!(fs::metadata(&index).unwrap().len(), MAX_FILE_BYTES + 1);
+        }
     }
 
     #[test]

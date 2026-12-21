@@ -57,7 +57,7 @@ export default defineConfig({
             '@tiptap/extension-task-item',
             '@tiptap/extension-link',
             '@tiptap/extension-image',
-            '@tiptap/extension-code-block-lowlight',
+            '@tiptap/extension-code-block',
           ],
           lowlight: ['lowlight'],
           katex: ['katex'],

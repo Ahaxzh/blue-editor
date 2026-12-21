@@ -4509,12 +4509,10 @@ dialog::backdrop {
   }
   #immersive-lamp::after { height: 7px; filter: blur(5px); opacity: .21; }
 
-  /* 让浏览器按内容居中扩展，不给会被 ProseMirror 重建的节点写行内样式。 */
-  #panes.wide-blocks .ProseMirror > :is(.tableWrapper, .code-block-wrap) {
-    width: max-content;
-    min-width: 100%;
-    max-width: min(980px, 100cqi - 32px);
-    justify-self: unsafe center;
+  /* 表格在外框内滚动，代码在 pre 内滚动，语言菜单仍能展开。 */
+  .ProseMirror > :is(.tableWrapper, .code-block-wrap) {
+    min-width: 0;
+    max-width: 100%;
   }
   #panes.wide-blocks .ProseMirror > .code-block-wrap pre code {
     display: block;

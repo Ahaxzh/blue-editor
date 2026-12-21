@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { AppSettings, DraftRecord, ReadFileResp, WriteFileResp } from '../../services/bridge';
+import type { AppSettings, DraftRecord, DraftSummary, ReadFileResp, WriteFileResp } from '../../services/bridge';
 import type { createBlueEditor } from '../../editor/createEditor';
 
 const el = (id: string) => document.getElementById(id)!;
@@ -26,8 +26,8 @@ afterEach(() => {
   vi.resetModules();
 });
 
-async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], encoding = 'utf8', content = disk.content,
-  options: { hadErrors?: boolean; draftChoice?: 'primary' | 'secondary' | 'cancel' } = {}) {
+async function boot(settings: AppSettings = {}, drafts: DraftSummary[] = [], encoding = 'utf8', content = disk.content,
+  options: { records?: DraftRecord[]; hadErrors?: boolean; draftChoice?: 'primary' | 'secondary' | 'cancel' } = {}) {
   const { bridge } = await import('../../services/bridge');
   const html = new DOMParser().parseFromString(readFileSync('index.html', 'utf8'), 'text/html');
   document.body.replaceChildren(...html.body.childNodes);
@@ -50,6 +50,7 @@ async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], enco
   vi.spyOn(bridge, 'settingsSet').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'consumeStartupFiles').mockResolvedValue([path]);
   const read = vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ ...disk, encoding, content, hadErrors: options.hadErrors });
+  const draftRead = vi.spyOn(bridge, 'draftRead').mockImplementation(async (id, savedAt) => options.records!.find(r => r.id === id && r.savedAt === savedAt)!);
   vi.spyOn(bridge, 'draftList').mockResolvedValue(drafts);
   const draft = vi.spyOn(bridge, 'draftSave').mockResolvedValue(undefined);
   const clear = vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
@@ -73,8 +74,145 @@ async function boot(settings: AppSettings = {}, drafts: DraftRecord[] = [], enco
   app.editor.editor.view.setProps({ handleScrollToSelection: () => true });
   cleanup.push(() => app.editor.destroy());
   vi.useFakeTimers();
-  return { app, bridge, write, read, draft, clear, snap, destroy, exit, preventDefault, external };
+  return { app, bridge, write, read, draft, draftRead, clear, snap, destroy, exit, preventDefault, external };
 }
+
+it.each(['保存', '切页', '退出'])('OCR192 H1 迟到保存后删除再%s仍使用当前正文', async action => {
+  const { app, write, draft, clear, exit, destroy } = await boot({ autoSave: false }, [], 'utf8', '甲\n');
+  click('btn-split');
+  const ed = app.editor.editor;
+  ed.commands.insertContent('乙');
+  let done!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { done = () => resolve(saved); }));
+  save();
+  edit('甲丙\n', 'split-source');
+  await tick(100);
+  done();
+  await tick();
+  ed.view.dispatch(ed.state.tr.delete(2, 3));
+  await tick(100);
+  expect(write.mock.calls[0][1]).toBe('乙甲\n');
+  expect(ed.getText()).toBe('甲');
+  expect(app.getMarkdown()).toBe('甲\n');
+  expect(field('split-source').value).toBe('甲\n');
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  if (action === '切页') {
+    click('btn-new-tab');
+    await tick();
+    document.querySelector<HTMLElement>('.tab-item')!.click();
+  } else if (action === '退出') {
+    const closing = exit();
+    await tick();
+    expect(destroy).not.toHaveBeenCalled();
+    expect((el('confirm-dialog') as HTMLDialogElement).open).toBe(true);
+    click('confirm-btn-cancel');
+    await tick(5);
+    await closing;
+  }
+  await tick(1700);
+  expect(app.getMarkdown()).toBe('甲\n');
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  expect(clear).not.toHaveBeenCalled();
+  expect(draft.mock.calls.at(-1)?.[2]).toBe('甲\n');
+  if (action === '保存') {
+    save(); await tick();
+    expect(write.mock.calls[1][1]).toBe('甲\n');
+    expect(document.querySelector('.tab-dirty')).toBeNull();
+  }
+});
+
+it.each(['正文', 'HTML', '重建'])('OCR192 H2 外部解析失败保留%s和草稿', async kind => {
+  const html = kind === 'HTML';
+  const { app, read, external, draft, snap, clear } = await boot({ autoSave: false }, [], 'utf8', html ? '<div>旧稿</div>' : '旧稿\n');
+  const input = html ? editHtml() : undefined;
+  if (!html) app.editor.editor.commands.insertContent('未保存');
+  const before = input ? input.value : app.getMarkdown();
+  el('wysiwyg-scroll').scrollTop = 77;
+  read.mockResolvedValueOnce({ ...disk, content: '另一个版本' });
+  external(); await tick();
+  const load = app.editor.setMarkdown.bind(app.editor);
+  const spy = vi.spyOn(app.editor, 'setMarkdown').mockImplementationOnce(() => {
+    if (kind === '重建') load('已换视图');
+    throw Error('解析失败');
+  });
+  click('ext-btn-primary'); await tick(1700);
+  expect(spy).toHaveBeenCalledTimes(kind === '重建' ? 2 : 1);
+  expect(snap.mock.calls[0][1].trim()).toBe(before.trim());
+  if (input) {
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe(before);
+  } else expect(app.getMarkdown()).toBe(before);
+  expect(el('wysiwyg-scroll').scrollTop).toBe(77);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  expect(el('external-change-banner').classList.contains('hidden')).toBe(false);
+  expect(draft.mock.calls.at(-1)?.[2]).toBe(snap.mock.calls[0][1]);
+  expect(clear).not.toHaveBeenCalled();
+});
+
+it.each(['前', '后'])('OCR192 H3 微任务%s到达的末次输入只切换一次', async when => {
+  const { app, write } = await boot({ autoSave: false });
+  click('btn-split');
+  const right = field('split-source');
+  const suspend = vi.spyOn(app.editor, 'suspendDocument');
+  const prefix = 'a'.repeat(1_999_997);
+  right.dispatchEvent(new Event('compositionstart'));
+  edit(prefix + '中', 'split-source');
+  right.dispatchEvent(new Event('compositionend'));
+  if (when === '后') await Promise.resolve();
+  expect(right.value.endsWith('中')).toBe(true);
+  expect(write).not.toHaveBeenCalled();
+  edit(prefix + '中国', 'split-source');
+  await tick(100);
+  save(); await tick();
+  expect(suspend).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledOnce();
+  expect(app.getMarkdown() === prefix + '中国').toBe(true);
+  expect(write.mock.calls[0][1] === prefix + '中国').toBe(true);
+});
+
+it('OCR192 M1 无标记的大段插入在进入富文本前切换保护', async () => {
+  const { app } = await boot({ autoSave: false }, [], 'utf8', '甲\n');
+  const ed = app.editor.editor, old = ed.state.doc;
+  ed.commands.insertContent('a'.repeat(2_000_000));
+  expect(ed.state.doc === old).toBe(true);
+  await tick();
+  expect(field('source-editor').value === 'a'.repeat(2_000_000) + '甲\n').toBe(true);
+});
+
+it.each([['aa', 'xxx', 1_999_996, true], ['中中', '中国', 1_999_988, true], ['中中', '中国', 1_999_987, false]] as const)(
+  'OCR192 M2 源码替换 %s 为 %s，保留 %i 字节', async (start, rep, size, blocked) => {
+    await boot({ autoSave: false });
+    click('btn-source');
+    edit(start + 'b'.repeat(size));
+    field('find-input').value = start[0];
+    field('replace-input').value = rep;
+    const write = vi.spyOn(field('source-editor'), 'setRangeText');
+    click('replace-all');
+    expect(write).toHaveBeenCalledTimes(blocked ? 0 : 2);
+    if (blocked) expect(el('toast').textContent).toContain('分次替换');
+  });
+
+it('OCR192 M2 富文本保留的普通段落文字已足以确认超限时不派发事务', async () => {
+  const { app } = await boot({ autoSave: false }, [], 'utf8', 'aabb\n');
+  field('find-input').value = 'a';
+  field('replace-input').value = 'x'.repeat(999_999);
+  const dispatch = vi.spyOn(app.editor.editor.view, 'dispatch');
+  click('replace-all');
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(el('toast').textContent).toContain('分次替换');
+  expect(app.getMarkdown()).toBe('aabb\n');
+});
+
+it('OCR192 L1 历史索引过大时保留正文并显示中文原因', async () => {
+  const { app, write } = await boot();
+  const reason = '历史索引过大，自动保存已暂停，原文件未改动';
+  write.mockRejectedValueOnce(reason);
+  app.editor.editor.commands.insertContent('新稿');
+  await tick(2100);
+  expect(el('toast').textContent).toBe(`自动保存失败：${reason}`);
+  expect(el('toast').textContent).not.toMatch(/TOO_LARGE|拆分/);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+});
 
 function editHtml(text = '<div>未完成</div>') {
   document.querySelector<HTMLButtonElement>('.raw-html-edit-btn')!.click();
@@ -320,6 +458,178 @@ it('写入 B 途中撤回 A，后续以 B 为基准再写 A', async () => {
   await tick(2000);
   expect(write.mock.calls.map(([_, text, , opts]) => [text, opts?.expectedFingerprint])).toEqual([['B', 'a'], [disk.content, 'b']]);
   expect(document.querySelector('.tab-dirty')).toBeNull();
+});
+
+it.each(['primary', 'cancel'] as const)('大草稿确认后才按保存时间取回，选择 %s', async draftChoice => {
+  const summary = { id: 'large', path, savedAt: 3, contentBytes: 2000000, preview: '草稿' };
+  const content = ' '.repeat(2000000);
+  const { draftRead, app, draft, clear } = await boot({}, [summary], 'utf8', disk.content, { draftChoice, records: [{ ...summary, content }] });
+  expect(draftRead.mock.calls).toEqual(draftChoice === 'primary' ? [['large', 3]] : []);
+  expect(clear).not.toHaveBeenCalled();
+  if (draftChoice === 'primary') {
+    expect(app.getMarkdown().length).toBe(2000000);
+    expect(draft.mock.calls[0][1]).toBeNull();
+    document.querySelector<HTMLElement>('.tab-item')!.click();
+  }
+  expect(app.getMarkdown()).toBe(disk.content);
+});
+
+it('右栏越线直接保留最新选区，取消退出不写盘', async () => {
+  const { app, write, exit, destroy } = await boot();
+  click('btn-split');
+  const load = vi.spyOn(app.editor, 'setMarkdown');
+  const right = field('split-source');
+  right.value = '蓝'.repeat(666667);
+  right.setSelectionRange(14, 39, 'backward');
+  right.scrollTop = 123;
+  right.dispatchEvent(new Event('input'));
+  const src = field('source-editor');
+  expect([src.textLength, src.selectionStart, src.selectionEnd, src.selectionDirection, src.scrollTop]).toEqual([666667, 14, 39, 'backward', 123]);
+  expect(load).not.toHaveBeenCalled();
+  expect(right.value).toBe('');
+  const closing = exit();
+  await tick();
+  click('confirm-btn-cancel');
+  await closing;
+  expect(write).not.toHaveBeenCalled();
+  expect(destroy).not.toHaveBeenCalled();
+});
+
+it('大粘贴按段落位置插入，保留原文和尾部光标', async () => {
+  const { app } = await boot({}, [], 'utf8', '甲乙');
+  const editor = app.editor.editor;
+  editor.commands.setTextSelection(2);
+  const event = new Event('paste', { bubbles: true, cancelable: true });
+  const text = 'a'.repeat(2000000);
+  Object.defineProperty(event, 'clipboardData', { value: { files: [], getData: (type: string) => type === 'text/plain' ? text : '' } });
+  editor.view.dom.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  expect(app.getMarkdown() === `甲${text}乙`).toBe(true);
+  expect(field('source-editor').selectionEnd).toBe(2000001);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+});
+
+it.each([false, true])('候选事务延迟切源码并复核当前版本（有新输入 %s）', async changed => {
+  const { app } = await boot({}, [], 'utf8', '甲');
+  const { editor } = app.editor;
+  const before = editor.state.doc;
+  editor.view.dispatch(editor.state.tr.insertText('a'.repeat(1999998), 1).setMeta('paste', true));
+  expect(editor.state.doc === before).toBe(true);
+  if (changed) editor.commands.insertContent('乙');
+  await tick();
+  expect(el('stat-words').textContent.includes('手动保存')).toBe(!changed);
+  if (changed) expect(app.getMarkdown()).toContain('乙');
+  else expect(app.getMarkdown().length).toBe(2000000);
+});
+
+it('保存期间切页，旧响应不能清新稿的红点或改变显示模式', async () => {
+  const { app, write } = await boot({ autoSave: false });
+  let finish!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(saved); }));
+  app.editor.editor.commands.insertContent('甲');
+  save();
+  click('btn-new-tab');
+  app.editor.editor.commands.insertContent('乙');
+  finish(); await tick();
+  expect(app.getMarkdown()).toContain('乙');
+  expect(document.querySelectorAll('.tab-dirty')).toHaveLength(1);
+  expect(document.querySelector('.tab-item.active .tab-dirty')).not.toBeNull();
+});
+
+it('换行扩张到两兆时只手动保存，沿用原路径补存上一次小稿', async () => {
+  const { read, external, write, snap, exit } = await boot();
+  read.mockResolvedValueOnce({ ...disk, eol: 'CRLF' });
+  external(); await tick();
+  click('btn-source');
+  write.mockResolvedValueOnce({ fingerprint: 'small', snapshotStatus: 'throttled' });
+  edit('上次的小稿');
+  await tick(2000);
+  expect(write).toHaveBeenCalledOnce();
+  edit('中'.repeat(666666) + '\n');
+  await tick(2000);
+  expect(write).toHaveBeenCalledOnce();
+  expect(el('stat-words').textContent).toContain('手动保存');
+  write.mockResolvedValueOnce({ fingerprint: 'large', snapshotStatus: 'skipped', diskBytes: 2000000 });
+  save(); await tick();
+  expect(write.mock.calls[1][3]).toMatchObject({ largeFileMode: true, expectedFingerprint: 'small' });
+  expect(snap.mock.calls).toEqual([[path, '上次的小稿', 'doc']]);
+  await exit();
+  expect(snap).toHaveBeenCalledOnce();
+});
+
+it('大快照先提示再读，备份小稿后恢复到源码', async () => {
+  const { bridge, snap, write } = await boot();
+  vi.spyOn(bridge, 'historyList').mockResolvedValue([{ ts: 9, size: 2000000 }]);
+  const history = vi.spyOn(bridge, 'historyRead').mockResolvedValue('a'.repeat(2000000));
+  click('btn-history'); await tick();
+  expect(history).not.toHaveBeenCalled();
+  expect(el('hist-diff').textContent).toContain('不显示对比');
+  click('btn-hist-restore'); await tick();
+  expect(history).not.toHaveBeenCalled();
+  click('confirm-btn-primary'); await tick(5);
+  expect(snap).toHaveBeenCalledWith(path, disk.content, 'backup');
+  expect(field('source-editor').textLength).toBe(2000000);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  await tick(2500);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('另存目标超过上限不会误标原稿冲突，原件超限则停止自动保存', async () => {
+  const { bridge, write, read } = await boot();
+  click('btn-source');
+  edit('保留本地');
+  vi.spyOn(bridge, 'pickSaveFile').mockResolvedValue('/notes/other.md');
+  read.mockRejectedValueOnce(new Error('[TOO_LARGE] 文件超过 10 MB'));
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true }));
+  await tick();
+  expect(write).not.toHaveBeenCalled();
+  expect(el('external-change-banner').classList.contains('hidden')).toBe(true);
+  write.mockRejectedValueOnce('[TOO_LARGE] 文件超过 10 MB');
+  save(); await tick(3000);
+  expect(write).toHaveBeenCalledOnce();
+  expect(el('external-change-banner').classList.contains('hidden')).toBe(false);
+  expect(field('source-editor').value).toBe('保留本地');
+  expect(el('toast').textContent).not.toContain('TOO_LARGE');
+});
+
+it('大稿只写草稿，保存途中输入仍脏，超限不写盘', async () => {
+  const { write, draft, snap } = await boot({}, [], 'utf8', '字'.repeat(666667));
+  edit('删到不足两兆');
+  await tick(3000);
+  expect(write).not.toHaveBeenCalled();
+  expect(draft).toHaveBeenCalledOnce();
+  let finish!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ fingerprint: 'b', snapshotStatus: 'skipped' }); }));
+  save();
+  expect(write.mock.calls[0][3]).toMatchObject({ largeFileMode: true, saveMode: 'manual' });
+  edit('保存期间');
+  finish();
+  await tick(3000);
+  expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  expect(draft).toHaveBeenLastCalledWith(expect.any(String), path, '保存期间', 'b');
+  edit('x'.repeat(10000001));
+  save();
+  await tick();
+  expect(write).toHaveBeenCalledOnce();
+  expect(el('toast').textContent).toContain('超过 10 MB');
+  expect(draft.mock.calls.at(-1)?.[2].length).toBe(10000001);
+  click('btn-new-tab');
+  await tick(3000);
+  expect(write).toHaveBeenCalledOnce();
+  expect(snap).not.toHaveBeenCalled();
+});
+
+it('接受外部同文大稿后变回小稿，恢复原分屏偏好', async () => {
+  const { read, external, snap } = await boot();
+  click('btn-split');
+  read.mockResolvedValueOnce({ ...disk, diskBytes: 2000000 });
+  external(); await tick();
+  expect(el('stat-words').textContent).toContain('手动保存');
+  expect(field('source-editor').value).toBe(disk.content);
+  read.mockResolvedValueOnce({ ...disk, content: '新稿', diskBytes: 6 });
+  external(); await tick();
+  expect(field('split-source').value).toBe('新稿');
+  expect(snap).not.toHaveBeenCalled();
 });
 
 it('输入法结束后重新计时，失焦失败只提示一次，有新输入再试', async () => {
@@ -739,4 +1049,38 @@ it('关闭用退出保存，销毁窗口失败后恢复编辑和计时', async (
   edit('继续');
   await tick(2000);
   expect(write.mock.calls[1][3]?.saveMode).toBe('auto');
+});
+
+it.each(['未输入', '已输入'])('R2HTML 外部解析失败后，%s的原表单仍可继续编辑', async state => {
+  const { app, read, external, draft, exit, destroy } =
+    await boot({ autoSave: false }, [], 'utf8', '<div>旧稿</div>\n');
+  document.querySelector<HTMLButtonElement>('.raw-html-edit-btn')!.click();
+  const input = document.querySelector<HTMLTextAreaElement>('.raw-html-source')!;
+  if (state === '已输入') {
+    input.value = '<div>未完成</div>';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  const before = input.value;
+  const md = await import('../../services/markdown');
+  const parse = vi.spyOn(md, 'markdownToEditorHtml').mockImplementationOnce(() => {
+    throw Error('解析器报错');
+  });
+  read.mockResolvedValueOnce({ ...disk, content: '外部' });
+  external(); await tick();
+  if (state === '已输入') {
+    click('ext-btn-primary'); await tick();
+  }
+  expect(parse).toHaveBeenCalled();
+  expect(input.isConnected).toBe(true);
+  expect(input.value).toBe(before);
+  input.value = '<div>刚输入新稿</div>';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(1800);
+  expect(app.editor.hasPendingRawHtmlEdit()).toBe(true);
+  expect(draft.mock.calls.at(-1)?.[2]).toContain('刚输入新稿');
+  const closing = exit(); await tick(5);
+  expect((el('confirm-dialog') as HTMLDialogElement).open).toBe(true);
+  click('confirm-btn-cancel'); await tick(10);
+  await closing;
+  expect(destroy).not.toHaveBeenCalled();
 });

@@ -108,17 +108,18 @@ function setup(dirty = false) {
   document.body.innerHTML = '<textarea id="source-editor"></textarea><div id="wysiwyg-scroll"></div><span id="stat-perf"></span>';
   const tab = { ...makeTab({ dirty }), editRevision: 0 };
   const showToast = vi.fn();
-  const apply = vi.fn(() => 1);
+  const apply = vi.fn((_tab: unknown, file: ReadFileResp) => { tab.content = file.content; tab.editRevision++; });
+  const invalidate = vi.fn();
   const read = vi.spyOn(bridge, 'readTextFile').mockResolvedValue(disk('磁盘稿'));
   const snap = vi.spyOn(bridge, 'historySnap').mockResolvedValue('saved');
   initExternalSync({
     getTabs: () => [tab], getActiveTab: () => tab, getActiveTabId: () => tab.id,
-    renderTabBar: vi.fn(), getCurrentMarkdown: () => tab.content, isSourceMode: () => false,
-    setEditorMarkdown: apply, refreshWordsAndOutline: vi.fn(), syncSplitPane: vi.fn(), showToast,
+    renderTabBar: vi.fn(), getCurrentMarkdown: () => tab.content,
+    applyDiskVersion: apply, onExternalInvalidated: invalidate, showToast,
     saveActiveTab: async () => true,
   });
   const change = () => handleExternalFileChange({ kind: 'modified', path: tab.path!, timestamp: 1 });
-  return { tab, apply, read, snap, showToast, change };
+  return { tab, apply, read, snap, showToast, change, invalidate };
 }
 
 afterEach(() => {
@@ -127,6 +128,19 @@ afterEach(() => {
 });
 
 describe('加载磁盘稿', () => {
+  it('同文变大也通知主控，超限不改稿且立即清缓存', async () => {
+    const { tab, read, apply, change, invalidate, snap, showToast } = setup();
+    const file = { ...disk(tab.content), diskBytes: 2_000_000, encoding: 'gbk' };
+    read.mockResolvedValueOnce(file).mockRejectedValueOnce('[TOO_LARGE] 文件超过 10 MB');
+    await change();
+    expect(apply).toHaveBeenCalledWith(tab, file, false, '原文', undefined);
+    await change();
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(snap).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/超过 10 MB/));
+    expect(showToast.mock.calls.flat().join('')).not.toContain('TOO_LARGE');
+  });
   it.each([true, false])('备份失败不覆盖当前稿（手动加载：%s）', async manual => {
     const { tab, apply, snap, showToast, change } = setup(manual);
     snap.mockRejectedValue('磁盘空间不足');

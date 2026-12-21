@@ -11,6 +11,7 @@ import type { DocTab } from './types';
 
 export interface FileTreeDeps {
   onSessionChange: () => void;
+  onTabRemoved?: (tab: DocTab) => void;
   pauseFileChanges: (affected: DocTab[]) => Promise<(() => void) | null>;
   clearTabDraft: (tab: DocTab) => void;
   getTabs: () => DocTab[];
@@ -599,6 +600,7 @@ export async function deleteTreeItem(itemPath: string, kind: 'file' | 'dir'): Pr
       const idx = tabs.findIndex((t) => t.id === id);
       if (idx !== -1) {
         const [removed] = tabs.splice(idx, 1);
+        d().onTabRemoved?.(removed);
         d().clearTabDraft(removed);
       }
     }

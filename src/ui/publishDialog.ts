@@ -20,6 +20,8 @@ import { $ } from './dom';
 export type PublishTab = 'wechat' | 'card' | 'export';
 
 export interface PublishDialogDeps {
+  isLargeFile?: () => boolean;
+  prepare?: () => boolean;
   getSoftLineBreaks?: () => boolean;
   getMarkdown: () => string;
   getActiveTab: () => { id?: string; title: string; path: string | null };
@@ -96,6 +98,22 @@ let preview: (PublishDocument & { article: PlatformArticle | null }) | null = nu
 let previewSequence = 0;
 let previewController: AbortController | undefined;
 
+export function invalidatePublish() {
+  if (!preview) return;
+  previewSequence++;
+  previewController?.abort();
+  previewController = undefined;
+  preview = null;
+  $('pub-preview').replaceChildren();
+  const dlg = $<HTMLDialogElement>('publish-dialog');
+  if (dlg.open) dlg.close();
+}
+function blocked() {
+  if (!d().isLargeFile?.() && d().prepare?.() === false) return true;
+  if (!d().isLargeFile?.()) return false;
+  d().showToast('大文件暂不支持整篇导出或发布，请先拆分');
+  return true;
+}
 function exportDocument(includeDom = false): PublishDocument {
   // 命令面板也能直接导出，关闭发布窗口后不能继续用上一次预览。
   return $<HTMLDialogElement>('publish-dialog').open && preview ? preview : captureDocument(includeDom);
@@ -179,6 +197,7 @@ function refreshCardCanvas(): void {
 }
 
 export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: string): void {
+  if (blocked()) return;
   const dlg = $<HTMLDialogElement>('publish-dialog');
   switchPublishTab(initialTab);
   const doc = captureDocument(true);
@@ -199,6 +218,10 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
 async function pickExportPath(name: string, filter: string, extension: string) {
   try {
     const path = await bridge.pickSaveFile(name, filter, [extension]);
+    if (path && !path.toLowerCase().endsWith('.' + extension)) {
+      d().showToast(`${extension === 'html' ? '网页' : filter}未保存，请检查保存位置后重试`);
+      return null;
+    }
     return path || (isTauri() ? null : name);
   } catch {
     d().showToast('无法打开保存窗口，请重试');
@@ -207,6 +230,7 @@ async function pickExportPath(name: string, filter: string, extension: string) {
 }
 
 export async function handleExportDocx(): Promise<void> {
+  if (blocked()) return;
   const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.docx';
   const picked = await pickExportPath(defName, 'Word 文档', 'docx');
@@ -271,6 +295,7 @@ async function printSnapshot(tab: PublishDocument): Promise<void> {
 }
 
 export async function handleExportPdf(): Promise<void> {
+  if (blocked()) return;
   const tab = exportDocument(true);
   const pubDlg = $<HTMLDialogElement>('publish-dialog');
   if (pubDlg.open) pubDlg.close();
@@ -313,6 +338,7 @@ export async function handleExportPdf(): Promise<void> {
 }
 
 export async function handleExportHtml(): Promise<void> {
+  if (blocked()) return;
   const tab = exportDocument();
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.html';
   const picked = await pickExportPath(defName, 'HTML 网页', 'html');
@@ -400,8 +426,8 @@ export function bindPublishDialogEvents(): void {
     const canvas = $<HTMLCanvasElement>('card-canvas');
     const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
     if (!blob) return;
-    const picked = await bridge.pickSaveFile(defName, 'PNG 图片', ['png']);
-    if (!picked && isTauri()) return;
+    const picked = await pickExportPath(defName, 'PNG 图片', 'png');
+    if (!picked) return;
     await bridge.writeBinaryFile(picked || defName, new Uint8Array(await blob.arrayBuffer()));
     d().showToast('高清金句卡片 PNG 已保存');
   });

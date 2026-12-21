@@ -3,6 +3,7 @@
 import MarkdownIt from 'markdown-it';
 import type { Editor } from '@tiptap/core';
 import { insertMermaid, MERMAID_EXAMPLE } from '../editor/mermaidInsert';
+import { LARGE_FILE_BYTES, utf8Bytes } from './largeFile';
 import { sourceMirror } from './sourceMirror';
 import { wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
@@ -35,6 +36,9 @@ import {
 import { openUpdateDialog } from './updateDialog';
 
 export interface FindCmdDeps {
+  isLargeFile?: () => boolean;
+  prepare?: () => boolean;
+  revision?: () => number | undefined;
   getActiveSourceInput?: () => HTMLTextAreaElement | null;
   getActiveTabId?: () => string;
   isSourceMode: () => boolean;
@@ -82,13 +86,39 @@ export function initFindAndCmd(next: FindCmdDeps): void {
 let findHits: Array<{ from: number; to: number; text: string }> = [];
 let findTerm = '';
 let findIdx = -1;
+let foundAt = '';
+const large = () => !!d().isLargeFile?.();
+const version = () => `${d().getActiveTabId?.()}/${d().revision?.()}`;
+const patternFor = (term: string) => new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+function findLarge(term: string, step: number, start?: number) {
+  const text = $<HTMLTextAreaElement>('source-editor').value;
+  const re = patternFor(term);
+  const prior = findTerm === term && foundAt === version() ? findHits[0] : undefined;
+  let match: RegExpExecArray | null = null;
+  if (step > 0) {
+    re.lastIndex = start ?? prior?.to ?? 0;
+    match = re.exec(text) ?? re.exec(text);
+  } else {
+    const before = prior?.from ?? text.length;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+      if (m.index >= before && match && match.index < before) break;
+      match = m;
+    }
+  }
+  foundAt = version();
+  findTerm = term;
+  findHits = match ? [{ from: match.index, to: match.index + match[0].length, text: match[0] }] : [];
+  findIdx = match ? 0 : -1;
+  $('find-count').textContent = match ? '已找到' : '未找到';
+  if (match) selectSourceRange(match.index, match.index + match[0].length);
+}
 
 export function openFindBar(): void {
   $('findbar').classList.remove('hidden');
   const inp = $<HTMLInputElement>('find-input');
   inp.focus();
   inp.select();
-  if (inp.value) {
+  if (inp.value && !large()) {
     rebuildFindHits(inp.value);
     jumpFind(1);
   }
@@ -114,17 +144,31 @@ export function resetFindHits(): void {
   const visible = !$('findbar').classList.contains('hidden');
   const term = visible ? $<HTMLInputElement>('find-input').value : '';
   rebuildFindHits(term);
-  if (term) jumpFind(1);
+  if (term && !large()) jumpFind(1);
 }
 
 export function revealSearchHit(term: string, line: number, markdown: string): void {
   $<HTMLInputElement>('find-input').value = term;
+  if (large() && term) {
+    let start = 0;
+    for (let i = 1; i < line; i++) {
+      const end = markdown.indexOf('\n', start);
+      if (end < 0) break;
+      start = end + 1;
+    }
+    return findLarge(term, 1, start);
+  }
   rebuildFindHits(term);
   if (!findHits.length) return;
   jumpFind(1 + Math.min(findHits.length - 1, hitIndexForLine(markdown, term, line)));
 }
 
 export function selectSourceRange(from: number, to: number, src = $<HTMLTextAreaElement>('source-editor')): void {
+  if (large()) {
+    src.focus();
+    src.setSelectionRange(from, to);
+    return;
+  }
   const input = $('find-input');
   if (document.activeElement !== input) src.focus({ preventScroll: true });
   src.setSelectionRange(from, to);
@@ -143,13 +187,14 @@ export function rebuildFindHits(term: string): void {
   findHits = [];
   findIdx = -1;
   findTerm = term;
+  if (large()) { $('find-count').textContent = ''; return; }
   if (!term) {
     $('find-count').textContent = '0/0';
     showFindMatch(null);
     return;
   }
   // 直接在原文上匹配，避免 İ 等字符转小写后改变后续位置。
-  const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const pattern = patternFor(term);
   const collect = (text: string, pos: number) => {
     for (const match of text.matchAll(pattern)) {
       const from = pos + match.index;
@@ -167,6 +212,7 @@ export function rebuildFindHits(term: string): void {
 export function jumpFind(step: number): void {
   const term = $<HTMLInputElement>('find-input').value;
   if (!term) return;
+  if (large()) return findLarge(term, step);
   if (!findHits.length) rebuildFindHits(term);
   if (!findHits.length) return;
   findIdx = ((findIdx + step) % findHits.length + findHits.length) % findHits.length;
@@ -176,6 +222,7 @@ export function jumpFind(step: number): void {
 }
 
 function replaceCurrentHit(): void {
+  if (d().prepare?.() === false || (large() && foundAt !== version())) return;
   if (findIdx < 0 || findIdx >= findHits.length) return;
   const rep = $<HTMLInputElement>('replace-input').value;
   const hit = findHits[findIdx];
@@ -191,12 +238,15 @@ function replaceCurrentHit(): void {
   if (src) {
     src.setRangeText(rep, hit.from, hit.to);
     src.dispatchEvent(new Event('input', { bubbles: true }));
-  } else view.dispatch(state.tr.insertText(rep, hit.from, hit.to));
+  } else view.dispatch(state.tr.insertText(rep, hit.from, hit.to).setMeta('blueBulkEdit', true));
+  if (large()) return findLarge(term, 1, hit.from + rep.length);
   rebuildFindHits(term);
   jumpFind(1);
 }
 
 function replaceAllHits(): void {
+  if (large()) return d().showToast('大文件暂不支持全部替换，请逐处替换');
+  if (d().prepare?.() === false || large()) return;
   const term = $<HTMLInputElement>('find-input').value;
   const rep = $<HTMLInputElement>('replace-input').value;
   if (!term) return;
@@ -209,18 +259,32 @@ function replaceAllHits(): void {
   const editor = src ? null : d().getEditorHost().editor;
   const state = editor?.state;
   const doc = state?.doc;
+  const count = findHits.length;
+  const inserted = count * utf8Bytes(rep);
+  const tooLarge = () => d().showToast('替换后的正文较大，请分次替换');
+  if (inserted >= LARGE_FILE_BYTES) return tooLarge();
   const value = src?.value;
+  let removed = 0;
+  const termBytes = utf8Bytes(term);
   // 源码框逐处写入，先核对整批，避免只改了一半才发现位置失效。
   for (const { from, to, text } of findHits) {
     const current = src ? value.slice(from, to)
       : to <= doc.content.size ? doc.textBetween(from, to, '\n') : '';
+    removed += text === term ? termBytes : utf8Bytes(text);
     if (current !== text) {
       d().showToast('正文已变化，请重新查找后再替换');
       resetFindHits();
       return;
     }
   }
-  const tr = state?.tr;
+  // 富文本只计可确定保留的普通段落文字，其他结构交给最终 Markdown 检查。
+  let bytes = 0;
+  if (src) bytes = utf8Bytes(value);
+  else doc.forEach(node => {
+    if (node.type.name === 'paragraph') bytes += utf8Bytes(node.textContent.trim());
+  });
+  if (bytes - removed + inserted >= LARGE_FILE_BYTES) return tooLarge();
+  const tr = state?.tr.setMeta('blueBulkEdit', true);
   for (let i = findHits.length - 1; i >= 0; i--) {
     const { from, to } = findHits[i];
     if (src) src.setRangeText(rep, from, to);
@@ -228,7 +292,7 @@ function replaceAllHits(): void {
   }
   if (src) src.dispatchEvent(new Event('input', { bubbles: true }));
   else editor.view.dispatch(tr);
-  d().showToast(`已替换 ${findHits.length} 处${src ? '' : '（可按 Ctrl+Z 撤销）'}`);
+  d().showToast(`已替换 ${count} 处${src ? '' : '（可按 Ctrl+Z 撤销）'}`);
   rebuildFindHits(term);
   if (findHits.length) showFindMatch(null);
 }
@@ -274,6 +338,7 @@ function updateCmdSelection(nextIdx: number): void {
 
 const sourceParser = new MarkdownIt({ html: true });
 function insertSourceDiagram(src: HTMLTextAreaElement, at: number) {
+  if (large()) return d().showToast('大文件已暂停插入图表');
   const value = src.value;
   const line = value.slice(0, at).split('\n').length - 1;
   // 解析副本多加一个换行，末尾空行也要计入未闭合围栏。插入位置仍按原文计算。
@@ -441,7 +506,7 @@ function collectCommands(): CmdEntry[] {
 }
 
 export function openCmdPalette(initialQuery = ''): void {
-  insertAtOpening = captureInsertion();
+  insertAtOpening = large() ? () => d().showToast('大文件已暂停插入图表') : captureInsertion();
   closeSkinPopover();
   closeTreeContextMenu();
   const dlg = $<HTMLDialogElement>('cmd-dialog');
@@ -526,10 +591,10 @@ function renderCmdList(query: string): void {
 export function bindFindAndCmdEvents(): void {
   $<HTMLInputElement>('find-input').addEventListener('input', (e) => {
     rebuildFindHits((e.target as HTMLInputElement).value);
-    jumpFind(1);
+    if (!large()) jumpFind(1);
   });
   $<HTMLInputElement>('find-input').addEventListener('keydown', (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       jumpFind(e.shiftKey ? -1 : 1);
@@ -553,6 +618,11 @@ export function bindFindAndCmdEvents(): void {
     }
     cmdPreviewActive = false;
     cmdExecuted = false;
+    if (!cmdDlg.open) {
+      cmdFiltered = [];
+      insertAtOpening = () => {};
+      $('cmd-list').replaceChildren();
+    }
     cmdOriginSnap = null;
   });
   cmdInput.addEventListener('input', () => {
@@ -560,6 +630,7 @@ export function bindFindAndCmdEvents(): void {
     renderCmdList(cmdInput.value);
   });
   cmdInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       updateCmdSelection(cmdSel + 1);

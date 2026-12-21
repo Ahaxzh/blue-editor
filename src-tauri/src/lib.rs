@@ -152,6 +152,7 @@ pub fn run() {
             snapshots::draft_save,
             snapshots::draft_clear,
             snapshots::draft_list,
+            snapshots::draft_read,
             settings_themes::settings_get,
             settings_themes::settings_set,
             settings_themes::session_is_owner,

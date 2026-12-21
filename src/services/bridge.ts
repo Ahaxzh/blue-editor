@@ -12,7 +12,9 @@ import { fileUrlToLocalPath, resolveLocalPath } from '../ui/paths';
 
 import type { LastSession } from '../ui/session';
 
+import { checkedFile, LARGE_FILE_BYTES, outputBytes } from '../ui/largeFile';
 export interface ReadFileResp {
+  diskBytes?: number;
   path: string;
   name: string;
   content: string;
@@ -25,7 +27,8 @@ export interface ReadFileResp {
 export type SaveMode = 'manual' | 'auto' | 'auto-close';
 export interface WriteFileResp {
   fingerprint: string;
-  snapshotStatus: 'saved' | 'unchanged' | 'throttled' | 'failed';
+  diskBytes?: number;
+  snapshotStatus: 'skipped' | 'saved' | 'unchanged' | 'throttled' | 'failed';
   snapshotError?: string | null;
 }
 
@@ -60,6 +63,9 @@ export interface HistorySnapMeta {
   size: number;
 }
 
+export type DraftSummary = Omit<DraftRecord, 'content'> & {
+  content?: string; contentBytes?: number; preview?: string; recoveryPath?: string;
+};
 export interface DraftRecord {
   id: string;
   path: string | null;
@@ -296,16 +302,22 @@ export const bridge = {
     return typeof picked === 'string' ? picked : null;
   },
 
-  async readTextFile(path: string): Promise<ReadFileResp> {
-    return invoke<ReadFileResp>('read_text_file', { path });
+  async readTextFile(path: string, smallOnly?: boolean): Promise<ReadFileResp> {
+    return checkedFile(await invoke<ReadFileResp>('read_text_file', smallOnly ? { path, smallOnly } : { path }), smallOnly);
   },
 
   async writeTextFile(path: string, content: string, eol: 'LF' | 'CRLF' = 'LF', opts: {
-    saveMode?: SaveMode; expectedFingerprint?: string | null; allowCreate?: boolean; createOnly?: boolean;
+    largeFileMode?: boolean; saveMode?: SaveMode; expectedFingerprint?: string | null; allowCreate?: boolean; createOnly?: boolean;
   } = {}): Promise<WriteFileResp> {
-    if (!isTauri()) return { fingerprint: '', snapshotStatus: 'unchanged' };
+    if (!isTauri()) {
+      const diskBytes = outputBytes(content, eol);
+      const large = opts.largeFileMode || diskBytes >= LARGE_FILE_BYTES;
+      if (large && opts.saveMode && opts.saveMode !== 'manual') throw new Error('[LARGE_FILE] 大文件请手动保存');
+      return { fingerprint: '', diskBytes, snapshotStatus: large ? 'skipped' : 'unchanged' };
+    }
     const { saveMode = 'manual', expectedFingerprint = null, allowCreate = false, createOnly = false } = opts;
-    return invoke<WriteFileResp>('write_text_file', { path, content, eol, saveMode, expectedFingerprint, allowCreate, createOnly });
+    return invoke<WriteFileResp>('write_text_file', { path, content, eol, saveMode, expectedFingerprint, allowCreate, createOnly,
+      ...(opts.largeFileMode ? { largeFileMode: true } : {}) });
   },
 
   /** 监听磁盘文件的外部变更；失败只影响提示，不影响正常编辑 */
@@ -414,9 +426,12 @@ export const bridge = {
     await invoke('draft_clear', { id });
   },
 
-  async draftList(): Promise<DraftRecord[]> {
+  async draftRead(id: string, savedAt: number): Promise<DraftRecord> {
+    return invoke<DraftRecord>('draft_read', { id, savedAt });
+  },
+  async draftList(): Promise<DraftSummary[]> {
     if (!isTauri()) return [];
-    return invoke<DraftRecord[]>('draft_list');
+    return invoke<DraftSummary[]>('draft_list');
   },
 
   async settingsGet(): Promise<AppSettings> {

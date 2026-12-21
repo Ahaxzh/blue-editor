@@ -1,4 +1,5 @@
 import { bridge, type NativeDragDropPayload } from '../services/bridge';
+import { errorCode } from './largeFile';
 import { isSamePath } from './paths';
 
 interface DropDeps {
@@ -77,15 +78,17 @@ export async function initNativeFileDrop(deps: DropDeps): Promise<() => void> {
         notes.push('未能打开拖入的文件夹');
       }
     }
-    let failures = 0;
+    let failures = 0, large = 0;
     for (const file of files.slice(0, 20)) {
       if (!canOpen()) return;
       try {
         if (await deps.openFileByPath(file, canOpen) === null) failures++;
-      } catch {
-        failures++;
+      } catch (err) {
+        if (errorCode(err) === 'TOO_LARGE') large++;
+        else failures++;
       }
     }
+    if (large) notes.push(`已跳过 ${large} 个超过 10 MB 的文件`);
     if (files.length > 20) notes.push('单次最多打开 20 个文档，其余已跳过');
     if (failures) notes.push(`${failures} 个文档未能打开`);
     if (skipped) notes.push(`已跳过 ${skipped} 个不支持或无法访问的项目`);

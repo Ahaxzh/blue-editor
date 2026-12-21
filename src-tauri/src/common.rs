@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
@@ -13,6 +14,87 @@ pub const HIST_KEEP: usize = 100;
 pub const HIST_MAX_AGE_MS: u64 = 90 * 24 * 3600 * 1000;
 /// 单个自定义 CSS 主题的体积上限（512 KB），防止误导入巨型文件拖垮渲染
 pub const THEME_CSS_MAX_BYTES: u64 = 512 * 1024;
+
+pub const LARGE_FILE_BYTES: u64 = 2_000_000;
+pub const MAX_FILE_BYTES: u64 = 10_000_000;
+
+#[derive(Debug)]
+pub enum ReadLimitError {
+    Io(io::Error),
+    TooLarge(u64),
+    Grew,
+    LargeFile,
+}
+
+impl From<io::Error> for ReadLimitError {
+    fn from(e: io::Error) -> Self { Self::Io(e) }
+}
+
+impl ReadLimitError {
+    pub fn missing(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub fn message(self, context: &str) -> String {
+        match self {
+            Self::Io(e) => format!("{context}: {e}"),
+            Self::TooLarge(size) => format!("[TOO_LARGE] 文件大小 {size} 字节，超过 10 MB 安全上限，请先拆分后再编辑。"),
+            Self::Grew => "[TOO_LARGE] 读取时文件已超过 10 MB，未打开".into(),
+            Self::LargeFile => "[LARGE_FILE] 文件较大，请手动打开".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GROW_AFTER_STAT: std::cell::Cell<Option<(PathBuf, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn grow_after_stat() -> io::Result<()> {
+    if let Some((path, size)) = GROW_AFTER_STAT.take() {
+        fs::File::options().write(true).open(path)?.set_len(size)?;
+    }
+    Ok(())
+}
+
+fn read_handle_for(file: &mut fs::File, limit: u64, small_only: bool) -> Result<Vec<u8>, ReadLimitError> {
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(io::Error::other("只能读取普通文件").into()); }
+    if meta.len() > limit { return Err(ReadLimitError::TooLarge(meta.len())); }
+    if small_only && meta.len() >= LARGE_FILE_BYTES { return Err(ReadLimitError::LargeFile); }
+    #[cfg(test)]
+    grow_after_stat()?;
+    let budget = if small_only { limit.min(LARGE_FILE_BYTES - 1) } else { limit };
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    Read::take(&mut *file, budget + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > budget {
+        return Err(if budget < limit { ReadLimitError::LargeFile } else { ReadLimitError::Grew });
+    }
+    Ok(buf)
+}
+
+pub fn read_handle_limited(file: &mut fs::File, limit: u64) -> Result<Vec<u8>, ReadLimitError> {
+    read_handle_for(file, limit, false)
+}
+
+pub fn open_for_read(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.read(true).open(path)
+}
+
+pub fn read_path_limited(path: &Path, limit: u64) -> Result<Vec<u8>, ReadLimitError> {
+    read_handle_limited(&mut open_for_read(path)?, limit)
+}
+
+pub fn read_small_file(path: &Path) -> Result<Vec<u8>, ReadLimitError> {
+    read_handle_for(&mut open_for_read(path)?, MAX_FILE_BYTES, true)
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -215,6 +297,7 @@ pub fn themes_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadFileResp {
+    pub disk_bytes: u64,
     pub path: String,
     pub name: String,
     pub content: String,
@@ -227,6 +310,7 @@ pub struct ReadFileResp {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteFileResp {
+    pub disk_bytes: u64,
     pub fingerprint: String,
     pub snapshot_status: String,
     pub snapshot_error: Option<String>,
@@ -359,6 +443,21 @@ pub fn get_startup_files(state: tauri::State<'_, OpenedFilesState>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_only_stops_at_the_protection_boundary() {
+        use std::io::Seek;
+        let path = std::env::temp_dir().join(format!("blue-limit-{}-{}", std::process::id(), now_ms()));
+        let mut file = fs::File::create_new(&path).unwrap();
+        GROW_AFTER_STAT.set(Some((path.clone(), MAX_FILE_BYTES + 1)));
+        assert!(matches!(read_handle_for(&mut file, MAX_FILE_BYTES, true), Err(ReadLimitError::LargeFile)));
+        assert_eq!(file.stream_position().unwrap(), LARGE_FILE_BYTES);
+        file.rewind().unwrap();
+        assert!(matches!(read_handle_for(&mut file, MAX_FILE_BYTES, true), Err(ReadLimitError::TooLarge(_))));
+        assert_eq!(file.stream_position().unwrap(), 0);
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn validates_shared_directory_before_trimming() {

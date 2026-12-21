@@ -3,6 +3,41 @@ import { describe, expect, it, vi } from 'vitest';
 import { editorJsonToMarkdown, markdownToCleanHtml, markdownToEditorHtml, matchSourceBlocks, renderSplitPreview, serializeWithLines } from '../../services/markdown';
 import { interpolate, locateScroll, scrollMap, ScrollIntent } from '../splitScroll';
 
+import { markSourceChanged, sourceMirror, clearMirrors } from '../sourceMirror';
+import { createSplitScroll } from '../splitScroll';
+
+it('同版复用镜像，改变宽度、字体、折行时重建，暂停保留而关闭释放', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} });
+  const scroll = createSplitScroll([], () => {});
+  const src = document.createElement('textarea');
+  document.body.append(src);
+  src.value = '甲\n乙';
+  let width = 500;
+  Object.defineProperty(src, 'clientWidth', { get: () => width });
+  const create = vi.spyOn(document, 'createRange');
+  markSourceChanged(src);
+  expect(sourceMirror(src).length).toBe(2);
+  const read = vi.spyOn(HTMLTextAreaElement.prototype, 'value', 'get');
+  scroll.stop(false);
+  sourceMirror(src);
+  expect(read).not.toHaveBeenCalled();
+  expect(create).toHaveBeenCalledOnce();
+  width++;
+  sourceMirror(src);
+  src.style.fontSize = '17px';
+  sourceMirror(src);
+  src.wrap = 'off';
+  sourceMirror(src);
+  expect(create).toHaveBeenCalledTimes(4);
+  expect(document.querySelectorAll('div[aria-hidden=true]')).toHaveLength(2);
+  scroll.stop();
+  expect(document.querySelectorAll('div[aria-hidden=true]')).toHaveLength(0);
+  src.remove();
+  clearMirrors();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
 const paragraph = (text: string, type = 'paragraph') => ({ type, content: text ? [{ type: 'text', text }] : [] });
 
 describe('分屏原文坐标', () => {

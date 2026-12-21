@@ -1,6 +1,5 @@
 // 工作区全文检索
 
-use std::fs;
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
@@ -49,10 +48,7 @@ fn search_in_dir(root: &str, query: &str, limit: Option<usize>) -> Result<Vec<Se
         if !entry.file_type().is_file() || !has_ext(entry.path(), MD_EXTS) {
             continue;
         }
-        if entry.metadata().map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
-            continue;
-        }
-        let Ok(buf) = fs::read(entry.path()) else {
+        let Ok(buf) = crate::common::read_path_limited(entry.path(), 2 * 1024 * 1024) else {
             continue;
         };
         let (text, _) = decode_bytes(&buf);
@@ -102,6 +98,9 @@ mod tests {
         assert_eq!(hits[0].name, "a.md");
         assert_eq!(hits[0].line, 2);
 
+        crate::common::GROW_AFTER_STAT.set(Some((dir.join("a.md"), 2 * 1024 * 1024 + 1)));
+        assert!(search_in_dir(&dir.to_string_lossy(), "needle", None).unwrap().is_empty());
+        assert_eq!(fs::metadata(dir.join("a.md")).unwrap().len(), 2 * 1024 * 1024 + 1);
         assert!(search_in_dir(&dir.to_string_lossy(), "  ", None).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

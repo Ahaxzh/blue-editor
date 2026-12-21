@@ -1,5 +1,6 @@
 // 版本时光机：历史快照列表、红绿逐行对比与恢复
 
+import { errorText, LARGE_FILE_BYTES, MAX_FILE_BYTES, utf8Bytes } from './largeFile';
 import DiffMatchPatch from 'diff-match-patch';
 import { bridge } from '../services/bridge';
 import { $ } from './dom';
@@ -13,7 +14,9 @@ export interface HistoryConfirmOptions {
 }
 
 export interface HistoryDialogDeps {
-  getActiveTab: () => { id: string; title: string; path: string | null } | null;
+  isLargeFile?: () => boolean;
+  prepare?: () => boolean;
+  getActiveTab: () => { editRevision?: number; writing?: boolean; id: string; title: string; path: string | null } | null;
   getMarkdown: () => string;
   onRestored: (content: string, tabId: string, docPath: string) => void;
   showToast: (msg: string) => void;
@@ -27,6 +30,7 @@ interface Session {
   previewSeq: number;
   selectedTs: number | null;
   identical: boolean;
+  large?: boolean;
   busy: boolean;
 }
 
@@ -121,21 +125,35 @@ async function selectHistorySnap(s: Session, ts: number, item: HTMLButtonElement
     btn.tabIndex = btn === item ? 0 : -1;
   });
   const diff = $('hist-diff');
+  const explain = (size: number) => {
+    s.large = true;
+    s.selectedTs = ts;
+    s.identical = size > MAX_FILE_BYTES;
+    showTip(diff, s.identical ? '这份快照超过 10 MB，无法直接恢复，原件已保留' : `这份快照较大（${(size / 1e6).toFixed(1)} MB），不显示对比，恢复后将用源码打开`);
+    updateControls(s);
+  };
+  s.large = false;
+  if (Number(item.dataset.size) >= LARGE_FILE_BYTES) return explain(Number(item.dataset.size));
   showTip(diff, '正在读取快照…');
   try {
     const snapText = await bridge.historyRead(s.docPath, ts);
     if (!current(s) || preview !== s.previewSeq) return;
+    const size = utf8Bytes(snapText);
+    if (size >= LARGE_FILE_BYTES) return explain(size);
     const markdown = deps.getMarkdown();
+    if (!current(s) || deps.isLargeFile?.()) return;
     renderDiffHtml(diff, snapText, markdown);
     s.identical = snapText === markdown;
     s.selectedTs = ts;
     updateControls(s);
   } catch (err) {
-    if (current(s) && preview === s.previewSeq) showTip(diff, `读取快照失败：${err}`);
+    if (current(s) && preview === s.previewSeq) showTip(diff, `读取快照失败：${errorText(err)}`);
   }
 }
 
 export async function openHistoryDialog(): Promise<void> {
+  if (!deps.isLargeFile?.() && deps.prepare?.() === false) return;
+  if (deps.isLargeFile?.()) return deps.showToast('大文件已暂停版本时光机');
   const tab = deps.getActiveTab();
   invalidateHistoryDialog();
   if (!tab?.path) {
@@ -163,6 +181,7 @@ export async function openHistoryDialog(): Promise<void> {
     snaps.forEach(({ ts, size }, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.dataset.size = String(size);
       btn.className = 'hist-item';
       const date = document.createElement('span');
       date.textContent = new Date(ts).toLocaleString();
@@ -182,7 +201,7 @@ export async function openHistoryDialog(): Promise<void> {
     });
     await selectHistorySnap(s, snaps[0].ts, list.firstElementChild as HTMLButtonElement);
   } catch (err) {
-    if (current(s)) showTip(diff, `读取历史记录失败：${err}`);
+    if (current(s)) showTip(diff, `读取历史记录失败：${errorText(err)}`);
   }
 }
 
@@ -207,9 +226,17 @@ async function runAction(action: 'restore' | 'clear'): Promise<void> {
       return;
     }
     // 新备份可能挤掉最老的一份，必须先读出所选版本。
+    const revision = deps.getActiveTab()?.editRevision;
+    const fresh = () => current(s) && !deps.isLargeFile?.() && !deps.getActiveTab()?.writing && deps.getActiveTab()?.editRevision === revision;
+    const confirmLarge = async () => await deps.showConfirmDialog({ title: '恢复这份大文件？', message: '会先备份当前稿，恢复后请在源码中手动保存。', primaryText: '恢复到源码', cancelText: '取消' }) === 'primary';
+    if (!fresh() || (s.large && !await confirmLarge()) || !fresh()) return;
     const content = await bridge.historyRead(s.docPath, s.selectedTs);
-    if (!current(s)) return;
+    if (!fresh()) return;
+    const size = utf8Bytes(content);
+    if (size > MAX_FILE_BYTES) throw new Error('快照超过 10 MB，原件已保留');
+    if (!s.large && size >= LARGE_FILE_BYTES && (!await confirmLarge() || !fresh())) return;
     const markdown = deps.getMarkdown();
+    if (!fresh()) return;
     if (content === markdown) {
       s.identical = true;
       renderDiffHtml($('hist-diff'), content, markdown);
@@ -218,7 +245,7 @@ async function runAction(action: 'restore' | 'clear'): Promise<void> {
     failure = '备份当前稿失败，已停止恢复，正文未改动';
     await bridge.historySnap(s.docPath, markdown, 'backup');
     if (!current(s)) return;
-    if (deps.getMarkdown() !== markdown) {
+    if (!fresh() || deps.getMarkdown() !== markdown || !fresh()) {
       showTip($('hist-diff'), '正文已变化，请重新选择快照再恢复');
       s.selectedTs = null;
       return;
@@ -230,11 +257,11 @@ async function runAction(action: 'restore' | 'clear'): Promise<void> {
       deps.onRestored(content, s.tabId, s.docPath);
       deps.showToast('已恢复到所选历史版本');
     } catch (err) {
-      deps.showToast(`${failure}：${err}`);
+      deps.showToast(`${failure}：${errorText(err)}`);
     }
   } catch (err) {
     if (!current(s)) return;
-    const message = `${failure}：${err}`;
+    const message = `${failure}：${errorText(err)}`;
     showTip($('hist-diff'), message);
     deps.showToast(message);
   } finally {

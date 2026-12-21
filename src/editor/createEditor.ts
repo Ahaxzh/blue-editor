@@ -1,10 +1,12 @@
 // 编辑器组装工厂：整合 TipTap 真所见即所得内核、图片自动压缩落盘、专注/打字机模式与大纲提取
 
 import { createDocument, Editor, type Range } from '@tiptap/core';
-import { closeHistory, isHistoryTransaction } from '@tiptap/pm/history';
+import { closeHistory, isHistoryTransaction, redoDepth, undoDepth } from '@tiptap/pm/history';
+import type { Node as PMNode } from '@tiptap/pm/model';
+import { isBulkEdit } from './codeHighlight';
 import { ReplaceStep } from '@tiptap/pm/transform';
 import { EditorState, Plugin, PluginKey, Selection } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
@@ -83,6 +85,8 @@ export interface EditorHostOptions {
   canInsertImage?: () => boolean;
   isTypewriter: () => boolean;
   isFocusMode: () => boolean;
+  onLargePaste?: (text: string, view: EditorView) => boolean;
+  onLargeCandidate?: (markdown: string, before: PMNode) => boolean;
   onChange: () => void;
   onSelectionChange: () => void;
   onOpenCard: (text: string) => void;
@@ -240,7 +244,6 @@ export function createBlueEditor(opts: EditorHostOptions) {
   function beginDocumentLoad() {
     loading = true;
     pauseDiagrams();
-    cancelPendingRawHtmlEdits();
     documentGeneration++;
     generation++;
   }
@@ -393,6 +396,15 @@ export function createBlueEditor(opts: EditorHostOptions) {
     ],
     editorProps: {
       handleDOMEvents: {
+        paste(view, event) {
+          const data = event.clipboardData;
+          if (!opts.onLargePaste || !view.editable || !data?.getData || event.target instanceof HTMLInputElement
+            || event.target instanceof HTMLTextAreaElement || Array.from(data.files ?? []).some(f => f.type.startsWith('image/'))) return false;
+          const text = data.getData('text/plain');
+          if (!text || !opts.onLargePaste(text, view)) return false;
+          event.preventDefault();
+          return true;
+        },
         beforeinput(view, event): boolean {
           // 浏览器菜单触发的撤销和重做也走同一套 HTML 提交检查。
           if (!rawHtmlEdits.size || !view.editable || event.target instanceof HTMLTextAreaElement) return false;
@@ -521,7 +533,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
   editor.registerPlugin(imageAnchors);
   editor.registerPlugin(new Plugin({
     filterTransaction(tr, state) {
-      if (loading || !tr.docChanged || isHistoryTransaction(tr)) return true;
+      const root = tr.getMeta('appendedTransaction');
+      if (loading || !tr.docChanged || isHistoryTransaction(tr) || (root && isHistoryTransaction(root))) return true;
       const before = state.doc.content, after = tr.doc.content;
       const start = before.findDiffStart(after);
       if (start === null) return true;
@@ -541,10 +554,12 @@ export function createBlueEditor(opts: EditorHostOptions) {
           || !inTableCell(state.doc.resolve(old.pos));
         return false;
       });
-      if (!added) return true;
+      // 主控只安排后续切换，过滤期间不能重新更新视图。
+      const bulk = isBulkEdit(tr) || tr.steps.some(step => step instanceof ReplaceStep && step.slice.size >= 4096);
+      if (!added && !(bulk && opts.onLargeCandidate?.(editorJsonToMarkdown(tr.doc.toJSON()), state.doc))) return true;
       // TipTap 仍按原事务的 docChanged 发出更新通知。
       tr.setMeta('preventUpdate', true);
-      opts.onToast(tableDiagramMessage);
+      if (added) opts.onToast(tableDiagramMessage);
       return false;
     },
   }));
@@ -580,6 +595,23 @@ export function createBlueEditor(opts: EditorHostOptions) {
   opts.scrollContainer.addEventListener('wheel', onScrollContainerWheel, { passive: true });
   opts.scrollContainer.addEventListener('pointerdown', cancelScroll);
 
+  function resetView(doc: PMNode) {
+    const fresh = EditorState.create({ doc, selection: Selection.atStart(doc), plugins: editor.state.plugins });
+    editor.view.updateState(fresh);
+    // 失焦切稿时 ProseMirror 不会改写浏览器原生选区，主动清掉残留高亮避免带进新文档
+    const domSel = !editor.view.hasFocus() ? window.getSelection() : null;
+    if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed
+      && (editor.view.dom.contains(domSel.anchorNode) || editor.view.dom.contains(domSel.focusNode))) {
+      domSel.removeAllRanges();
+    }
+  }
+
+  function hideTools() {
+    bubbleCtrl.hide();
+    tableCtrl.hide();
+    slashCtrl.close();
+  }
+
   return {
     editor,
     cancelScroll,
@@ -602,43 +634,64 @@ export function createBlueEditor(opts: EditorHostOptions) {
       });
       return anchors;
     },
-    /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
-    setMarkdown(md: string, targetScrollTop = 0): number {
+    suspendDocument(): void {
+      cancelPendingRawHtmlEdits();
       beginDocumentLoad();
       cancelScroll();
-      const t0 = performance.now();
       suppressChange = true;
       try {
-        const html = markdownToEditorHtml(md);
-        editor.commands.setContent(html, false);
-        // 载入新文档后重置历史撤销栈，防止切标签或首次排版修正 Ctrl+Z 串回旧文档
-        const fresh = EditorState.create({
-          doc: editor.state.doc,
-          selection: Selection.atStart(editor.state.doc),
-          plugins: editor.state.plugins,
+        hideTools();
+        const state = editor.state;
+        const empty = editor.schema.topNodeType.createAndFill()!;
+        // 删空的稿件仍可能通过撤销栈或图片锚点引用旧内容。
+        if (!state.doc.eq(empty) || undoDepth(state) || redoDepth(state) || imageAnchorKey.getState(state)?.size) resetView(empty);
+      } finally {
+        suppressChange = loading = false;
+      }
+    },
+    /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
+    setMarkdown(md: string, targetScrollTop = 0, cachedDoc?: PMNode): number {
+      const t0 = performance.now();
+      let doc = cachedDoc;
+      if (!doc || doc.type.schema !== editor.schema) {
+        const parsed = createDocument(markdownToEditorHtml(md), editor.schema, {}, {
+          errorOnInvalidContent: editor.options.enableContentCheck,
         });
-        editor.view.updateState(fresh);
+        // 只在内存中修表、补链接，避免高亮和历史插件处理整篇替换。
+        const previous = editor.state;
+        const normalizer = previous.reconfigure({ plugins: previous.plugins.filter(p => !!p.spec.appendTransaction) });
+        const tr = normalizer.tr.replaceWith(0, normalizer.doc.content.size, parsed)
+          .setMeta('preventUpdate', true).setMeta('addToHistory', false);
+        doc = normalizer.apply(tr).doc;
+      }
+      // 新文档准备好后再停用旧表单和图表，解析失败时原视图仍可编辑。
+      beginDocumentLoad();
+      cancelScroll();
+      suppressChange = true;
+      try {
+        cancelPendingRawHtmlEdits();
+        resetView(doc);
         refreshImages();
       } finally {
         suppressChange = false;
         endDocumentLoad(false);
       }
-      bubbleCtrl.hide();
-      tableCtrl.hide();
-      slashCtrl.close();
+      hideTools();
       const safeTop = Math.max(0, targetScrollTop);
       opts.scrollContainer.scrollTop = safeTop;
+      const appliedTop = opts.scrollContainer.scrollTop;
       const token = ++scrollSyncToken;
       updateFocusBlock(editor);
       updateTypewriterLine(editor);
       // 等字体/表格/代码块布局完成后再校正一次，期间用户一旦滚动即放弃
       restoreFrame = requestAnimationFrame(() => {
         restoreFrame = 0;
-        if (token === scrollSyncToken) opts.scrollContainer.scrollTop = safeTop;
+        if (token === scrollSyncToken && opts.scrollContainer.scrollTop === appliedTop) opts.scrollContainer.scrollTop = safeTop;
       });
       return Math.round((performance.now() - t0) * 10) / 10;
     },
     replaceMarkdownUndoable(md: string): void {
+      cancelPendingRawHtmlEdits();
       beginDocumentLoad();
       try {
         const doc = createDocument(markdownToEditorHtml(md), editor.schema);

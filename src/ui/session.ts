@@ -1,3 +1,4 @@
+import { errorCode } from './largeFile';
 import { isSamePath, normalizeLegacyDriveRoot } from './paths';
 
 export interface LastSession {
@@ -91,41 +92,44 @@ export function createSessionSaver(save: (session: LastSession) => Promise<boole
   };
 }
 
-export type ReadResult<T> = { status: 'ok'; value: T } | { status: 'not_found' | 'timeout_or_error' };
+export type ReadResult<T> = { status: 'ok'; value: T } | { status: 'not_found' | 'timeout_or_error' | 'large_skipped' | 'too_large' };
 
 export function isMissingFileError(err: unknown): boolean {
-  return /^(?:Error: )?\[MISSING\]|\bENOENT\b|\bnot_found\b|no such file|\(os error [23]\)/i.test(String(err));
+  const code = errorCode(err);
+  if (code) return code === 'MISSING';
+  return /\bENOENT\b|\bnot_found\b|no such file|\(os error [23]\)/i.test(String(err));
 }
 
-export async function readWithTimeout<T>(read: () => Promise<T>): Promise<ReadResult<T>> {
+export async function readWithTimeout<T>(read: () => Promise<T>, onTimeout?: () => void): Promise<ReadResult<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('读取超时')), SESSION_RESTORE_TIMEOUT_MS);
+      timer = setTimeout(() => { onTimeout?.(); reject(new Error('读取超时')); }, SESSION_RESTORE_TIMEOUT_MS);
     });
     return { status: 'ok', value: await Promise.race([read(), timeout]) };
   } catch (err) {
+    const code = errorCode(err);
+    if (code === 'TOO_LARGE') return { status: 'too_large' };
+    if (code === 'LARGE_FILE') return { status: 'large_skipped' };
     return { status: isMissingFileError(err) ? 'not_found' : 'timeout_or_error' };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function readSessionFiles<T>(paths: string[], read: (path: string) => Promise<T>) {
+export async function readSessionFiles<T>(paths: string[], read: (path: string, smallOnly?: boolean) => Promise<T>, active?: string | null) {
   const results: ReadResult<T>[] = [];
-  let cursor = 0;
-  async function worker() {
-    while (cursor < paths.length) {
-      const index = cursor++;
-      results[index] = await readWithTimeout(() => read(paths[index]));
-    }
+  let stopped = false;
+  for (const path of paths) {
+    results.push(stopped ? { status: 'timeout_or_error' } : await readWithTimeout(
+      () => isSamePath(active, path) ? read(path) : read(path, true), () => { stopped = true; }));
   }
-  await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker));
   return results;
 }
 
 export function shouldSaveAfterRestore(results: ReadResult<unknown>[], externalOpened: boolean): boolean {
   // 单个网络盘暂时不可用时也不主动删掉它的记录，等用户下次操作。
+  if (results.some(r => r.status === 'large_skipped' || r.status === 'too_large')) return false;
   return externalOpened || (results.some(r => r.status === 'not_found') &&
     !results.some(r => r.status === 'timeout_or_error'));
 }

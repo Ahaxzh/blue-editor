@@ -285,12 +285,12 @@ export function createSplitScroll(elements: HTMLElement[], cancel: () => void) {
     if (!pair || frame || pending) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      if (!pair || pending) return;
+      if (!pair || pending || pair.some(el => !el.clientWidth || el.hidden)) return;
       map = measure(pair[0], pair[1], getBlocks(), preview);
       follow();
     });
   }
-  function stop() {
+  function stop(release = true) {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
     pair = undefined;
@@ -298,7 +298,8 @@ export function createSplitScroll(elements: HTMLElement[], cancel: () => void) {
     preview = [];
     pending = false;
     takeSide(0);
-    clearMirrors();
+    getBlocks = () => [];
+    if (release) clearMirrors();
   }
   const resize = new ResizeObserver(invalidate);
   for (const el of elements) {

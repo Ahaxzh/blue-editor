@@ -22,6 +22,7 @@ import type { SettingsTab } from './types';
 import { fmtVer, openUpdateDialog } from './updateDialog';
 
 export interface SettingsDialogDeps {
+  isLargeFile?: () => boolean;
   getSettings: () => AppSettings;
   onAutoSaveChange: () => void;
   onSoftLineBreaksChange: (on: boolean) => void;
@@ -58,6 +59,7 @@ export function initSettingsDialog(next: SettingsDialogDeps): void {
 }
 
 export function applyShowReadingTime(show: boolean): void {
+  show = show && !deps?.isLargeFile?.();
   $('stat-read').classList.toggle('hidden', !show);
   $('stat-read-sep').classList.toggle('hidden', !show);
 }

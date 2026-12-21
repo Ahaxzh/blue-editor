@@ -172,6 +172,11 @@ impl FileWatcherState {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_internal_write(&self, path: &Path) -> bool {
+        self.shared_arc().lock().unwrap().suppress.contains_key(&file_key_of(path))
+    }
+
     fn watch_impl(&self, path: &str, sink: Sink) -> Result<(), String> {
         let p = PathBuf::from(path);
         let parent_raw = p
@@ -376,7 +381,7 @@ fn emit_for_key(sink: &Sink, shared: &Arc<Mutex<Shared>>, key: &str) {
     };
     // 不持锁读盘。文件删除或暂时无法读取时，不能假定它还是保存时的内容。
     let current = if check_content && kind == "modified" {
-        fs::read(&fs_path).ok().map(|bytes| fingerprint(&bytes))
+        crate::common::read_path_limited(&fs_path, crate::common::MAX_FILE_BYTES).ok().map(|bytes| fingerprint(&bytes))
     } else {
         None
     };
@@ -522,6 +527,9 @@ mod tests {
         emit_for_key(&sink, &shared, &key);
         assert!(rx.try_recv().is_err(), "内容一致时应忽略自身事件");
         fs::write(&file, "v2").unwrap();
+        emit_for_key(&sink, &shared, &key);
+        assert_eq!(rx.try_recv().unwrap(), "modified");
+        fs::File::options().write(true).open(&file).unwrap().set_len(15_000_000).unwrap();
         emit_for_key(&sink, &shared, &key);
         assert_eq!(rx.try_recv().unwrap(), "modified");
         assert!(shared.lock().unwrap().suppress[&key].until > Instant::now());
