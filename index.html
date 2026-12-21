@@ -803,6 +803,14 @@
 
           <section class="set-section" aria-labelledby="set-sec-startup">
             <h3 id="set-sec-startup" class="set-section-title">启动与关闭</h3>
+            <div id="set-windows-open-mode" class="set-group hidden">
+              <h2 id="windows-open-mode-heading">双击文件时</h2>
+              <div class="lh-presets" role="group" aria-labelledby="windows-open-mode-heading">
+                <button type="button" data-windows-open-mode="tab" class="active" aria-pressed="true">在现有窗口新标签页打开</button>
+                <button type="button" data-windows-open-mode="window" aria-pressed="false">在新窗口打开</button>
+              </div>
+              <small id="set-windows-open-mode-hint" class="muted-tip">从下次双击起生效，已打开的窗口保持不变。</small>
+            </div>
             <label class="set-toggle">
               <input id="set-restore-session" type="checkbox">
               <span>

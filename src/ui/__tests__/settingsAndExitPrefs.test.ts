@@ -48,6 +48,7 @@ afterEach(() => {
   document.documentElement.className = '';
   delete document.documentElement.dataset.skin;
   delete document.documentElement.dataset.immersiveWing;
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   localStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -57,10 +58,14 @@ afterEach(() => {
 
 interface BootOptions {
   desktop?: boolean;
+  tauri?: boolean;
+  windows?: boolean;
   startupFiles?: string[];
   contents?: Record<string, string>;
   failBoot?: boolean;
   motion?: boolean;
+  /** 测真实 bridge.settingsGet / settingsReadRaw 与 wasSettingsLoadFailed 状态，不绕过启动加载标志 */
+  realSettings?: boolean;
 }
 
 async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
@@ -92,8 +97,40 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
   const runtime = await import('../../services/bridge');
   const { bridge } = runtime;
   const prefs: AppSettings = { autoSave: false, autoCheckUpdate: false, ...settings };
-  vi.spyOn(bridge, 'settingsGet').mockResolvedValue(prefs);
+  let settingsGetImpl = async (): Promise<unknown> => prefs;
+  let tauriInvoke: ReturnType<typeof vi.fn> | undefined;
+  let settingsGet: ReturnType<typeof vi.spyOn> | undefined;
+  if (opts.realSettings) {
+    tauriInvoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'settings_get') return settingsGetImpl();
+      switch (cmd) {
+        case 'session_is_owner': return true;
+        case 'get_app_version': return '1.9.5';
+        case 'list_dir': return { path: String(args?.dir ?? ''), dirs: [], files: [] };
+        default: return undefined;
+      }
+    });
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      invoke: tauriInvoke,
+      transformCallback: () => 1,
+      unregisterCallback: () => {},
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    };
+    vi.spyOn(bridge, 'onOpenFiles').mockResolvedValue(() => {});
+    vi.spyOn(bridge, 'onNativeFileDrop').mockResolvedValue(() => {});
+    vi.spyOn(bridge, 'getAppVersion').mockResolvedValue('1.9.5');
+    vi.spyOn(bridge, 'watchFile').mockResolvedValue(undefined);
+    vi.spyOn(bridge, 'unwatchFile').mockResolvedValue(undefined);
+  } else {
+    settingsGet = vi.spyOn(bridge, 'settingsGet').mockResolvedValue(prefs);
+  }
+  const settingsReadRaw = opts.realSettings ? undefined : vi.spyOn(bridge, 'settingsReadRaw').mockResolvedValue(prefs);
+  const setSettingsGetImpl = (impl: () => Promise<unknown>) => { settingsGetImpl = impl; };
   const saveSettings = vi.spyOn(bridge, 'settingsSet').mockResolvedValue(undefined);
+  const windowsTake = vi.spyOn(bridge, 'windowsTakeOpenFiles').mockResolvedValue([]);
+  const windowsClosing = vi.spyOn(bridge, 'windowsSetClosing').mockResolvedValue(true);
+  if (opts.tauri !== undefined) vi.spyOn(bridge, 'isTauri').mockReturnValue(opts.tauri);
+  if (opts.windows !== undefined) vi.spyOn(bridge, 'isWindows').mockReturnValue(opts.windows);
   vi.spyOn(bridge, 'consumeStartupFiles').mockResolvedValue(opts.startupFiles ?? []);
   vi.spyOn(bridge, 'draftList').mockResolvedValue([]);
   vi.spyOn(bridge, 'draftSave').mockResolvedValue(undefined);
@@ -130,14 +167,14 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
   if (opts.failBoot) {
     await vi.waitFor(() => expect(error).toHaveBeenCalled());
     vi.useFakeTimers();
-    return { runtime, bridge, app: undefined as never, prefs, saveSettings, saveSession, write, read, destroy, draftClear, media, error };
+    return { runtime, bridge, app: undefined as never, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing };
   }
   await vi.waitFor(() => expect(win.__blueV1).toBeTruthy());
   const app = win.__blueV1!;
   app.editor.editor.view.setProps({ handleScrollToSelection: () => true });
   cleanup.push(() => app.editor.destroy());
   vi.useFakeTimers();
-  return { runtime, bridge, app, prefs, saveSettings, saveSession, write, read, destroy, draftClear, media, error };
+  return { runtime, bridge, app, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing };
 }
 describe('设置中心轻整理', () => {
   it('严格保持 3 个页签，第二个页签更名为「写作与文件」', () => {
@@ -545,5 +582,210 @@ describe('关闭最后一个标签页直接退出', () => {
     expect($('toast').textContent).not.toContain('文档已保留');
     expect(document.querySelectorAll('.tab-item')).toHaveLength(1);
     expect($('tabbar').textContent).toContain('未命名.md');
+  });
+});
+
+describe('Windows 双击打开方式设置', () => {
+  const winGroup = () => document.getElementById('set-windows-open-mode')!;
+  const modeBtn = (mode: 'tab' | 'window') => winGroup().querySelector<HTMLButtonElement>(`[data-windows-open-mode="${mode}"]`)!;
+  const expectMode = (mode: 'tab' | 'window') => {
+    expect(modeBtn('tab').classList.contains('active')).toBe(mode === 'tab');
+    expect(modeBtn('window').classList.contains('active')).toBe(mode === 'window');
+    expect(modeBtn('tab').getAttribute('aria-pressed')).toBe(String(mode === 'tab'));
+    expect(modeBtn('window').getAttribute('aria-pressed')).toBe(String(mode === 'window'));
+  };
+
+  it('HTML 在启动与关闭标题后提供整组隐藏的双击打开方式控件，原有 3 个开关顺序数量不变', () => {
+    const startup = page.getElementById('set-sec-startup')!.closest('.set-section')!;
+    const group = page.getElementById('set-windows-open-mode')!;
+    expect(group.classList.contains('hidden')).toBe(true);
+    expect(group.classList.contains('set-group')).toBe(true);
+    expect(group.previousElementSibling?.id).toBe('set-sec-startup');
+    const heading = group.querySelector('h2')!;
+    expect(heading.textContent).toBe('双击文件时');
+    expect(heading.id).toBeTruthy();
+    const presets = group.querySelector('.lh-presets')!;
+    expect(presets.getAttribute('role')).toBe('group');
+    expect(presets.getAttribute('aria-labelledby')).toBe(heading.id);
+    const buttons = [...presets.querySelectorAll<HTMLButtonElement>('button')];
+    expect(buttons.map(btn => [btn.type, btn.dataset.windowsOpenMode, btn.textContent])).toEqual([
+      ['button', 'tab', '在现有窗口新标签页打开'],
+      ['button', 'window', '在新窗口打开'],
+    ]);
+    expect(group.querySelector('small')!.textContent).toBe('从下次双击起生效，已打开的窗口保持不变。');
+    expect([...startup.querySelectorAll('.set-toggle input')].map(el => el.id)).toEqual([
+      'set-restore-session', 'set-launch-immersive', 'set-close-last-tab-exits',
+    ]);
+  });
+
+  it('仅 Windows 桌面显示并绑定：默认 tab，点击后只保存单字段并同步选中态', async () => {
+    const { app, prefs, saveSettings } = await boot({}, { desktop: true, tauri: true, windows: true });
+    await app.openSettingsDialog('writing');
+    expect(winGroup().classList.contains('hidden')).toBe(false);
+    expect(modeBtn('tab').disabled).toBe(false);
+    expect(modeBtn('window').disabled).toBe(false);
+    expectMode('tab');
+    modeBtn('window').click();
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ windowsOpenMode: 'window' });
+    expect(prefs.windowsOpenMode).toBe('window');
+    expectMode('window');
+    modeBtn('tab').click();
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ windowsOpenMode: 'tab' });
+    expect(prefs.windowsOpenMode).toBe('tab');
+    expectMode('tab');
+  });
+
+  it('保存中禁用两按钮，失败不改本地设置、还原原选择并提示重试', async () => {
+    const { app, prefs, saveSettings } = await boot({ windowsOpenMode: 'tab' }, { desktop: true, tauri: true, windows: true });
+    await app.openSettingsDialog('writing');
+    saveSettings.mockRejectedValueOnce(new Error('磁盘已满'));
+    modeBtn('window').click();
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ windowsOpenMode: 'window' });
+    expect(prefs.windowsOpenMode).toBe('tab');
+    expectMode('tab');
+    expect(modeBtn('tab').disabled).toBe(false);
+    expect(modeBtn('window').disabled).toBe(false);
+    expect($('toast').textContent).toBe('没能保存打开方式，请重试');
+
+    let resolveSave!: () => void;
+    saveSettings.mockImplementationOnce(() => new Promise<void>(resolve => { resolveSave = resolve; }));
+    modeBtn('window').click();
+    expect(modeBtn('tab').disabled).toBe(true);
+    expect(modeBtn('window').disabled).toBe(true);
+    expectMode('tab');
+    resolveSave();
+    await flush();
+    expect(modeBtn('tab').disabled).toBe(false);
+    expectMode('window');
+    expect(prefs.windowsOpenMode).toBe('window');
+  });
+
+  it.each([
+    ['macOS 桌面', { tauri: true, windows: false }],
+    ['Windows 普通浏览器', { tauri: false, windows: true }],
+  ])('%s 整组隐藏且不绑定事件', async (_name, platform) => {
+    const { app, saveSettings, prefs } = await boot({}, { desktop: platform.tauri, ...platform });
+    await app.openSettingsDialog('writing');
+    expect(winGroup().classList.contains('hidden')).toBe(true);
+    modeBtn('window').click();
+    await flush();
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(prefs.windowsOpenMode).toBeUndefined();
+    expect(modeBtn('window').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it.each([undefined, 'weird', 'WINDOW', null])('缺失或非法值 %s 统一回退为 tab', async (raw) => {
+    const settings: AppSettings = {};
+    if (raw !== undefined) (settings as Record<string, unknown>).windowsOpenMode = raw;
+    const { app } = await boot(settings, { desktop: true, tauri: true, windows: true });
+    await app.openSettingsDialog('writing');
+    expectMode('tab');
+  });
+
+  it('每次打开、切到写作页与弹窗重获焦点都刷新；写入开始作废尚未返回的旧读', async () => {
+    const { app, prefs, settingsReadRaw, saveSettings } = await boot({ windowsOpenMode: 'tab' }, { desktop: true, tauri: true, windows: true });
+    settingsReadRaw!.mockClear();
+    await app.openSettingsDialog('appearance');
+    expect(settingsReadRaw).toHaveBeenCalledTimes(1);
+
+    // 另一窗口改成「新窗口打开」后，切到写作页刷新
+    settingsReadRaw!.mockResolvedValueOnce({ ...prefs, windowsOpenMode: 'window' });
+    document.querySelector<HTMLElement>('.settab[data-set="writing"]')!.click();
+    await flush();
+    expect(settingsReadRaw).toHaveBeenCalledTimes(2);
+    expectMode('window');
+    expect(prefs.windowsOpenMode).toBe('window');
+
+    // 设置弹窗打开期间窗口重新获得焦点时刷新（B 窗口又改回 tab）
+    settingsReadRaw!.mockResolvedValueOnce({ ...prefs, windowsOpenMode: 'tab' });
+    window.dispatchEvent(new Event('focus'));
+    await flush();
+    expect(settingsReadRaw).toHaveBeenCalledTimes(3);
+    expectMode('tab');
+
+    // 弹窗关闭后窗口重获焦点不再刷新该字段
+    $<HTMLDialogElement>('settings-dialog').close();
+    window.dispatchEvent(new Event('focus'));
+    await flush();
+    expect(settingsReadRaw).toHaveBeenCalledTimes(3);
+
+    // 重新打开时刷新：旧读挂起期间用户点了保存，旧读晚到也不能覆盖刚保存的新选择
+    let resolveStale!: (value: AppSettings) => void;
+    settingsReadRaw!.mockImplementationOnce(() => new Promise<AppSettings>(resolve => { resolveStale = resolve; }));
+    const reopening = app.openSettingsDialog('writing');
+    await flush();
+    let resolveSave!: () => void;
+    saveSettings.mockImplementationOnce(() => new Promise<void>(resolve => { resolveSave = resolve; }));
+    modeBtn('window').click();
+    expect(modeBtn('tab').disabled).toBe(true);
+    resolveSave();
+    await flush();
+    expect(prefs.windowsOpenMode).toBe('window');
+    expectMode('window');
+    expect(modeBtn('window').disabled).toBe(false);
+    resolveStale({ ...prefs, windowsOpenMode: 'tab' });
+    await flush();
+    await reopening;
+    expectMode('window');
+    expect(prefs.windowsOpenMode).toBe('window');
+  });
+
+  it('读取失败时禁用两按钮并提示，之后刷新成功可恢复', async () => {
+    const { app, prefs, settingsReadRaw } = await boot({ windowsOpenMode: 'window' }, { desktop: true, tauri: true, windows: true });
+    settingsReadRaw!.mockRejectedValueOnce(new Error('读取失败'));
+    await app.openSettingsDialog('writing');
+    expect(modeBtn('tab').disabled).toBe(true);
+    expect(modeBtn('window').disabled).toBe(true);
+    expectMode('window');
+    expect($('toast').textContent).toBe('没能读取打开方式，请重试');
+    settingsReadRaw!.mockResolvedValueOnce({ ...prefs, windowsOpenMode: 'tab' });
+    window.dispatchEvent(new Event('focus'));
+    await flush();
+    expect(modeBtn('tab').disabled).toBe(false);
+    expect(modeBtn('window').disabled).toBe(false);
+    expectMode('tab');
+  });
+
+  it('运行期刷新读取失败不污染启动期 settingsLoadFailed，随后成功读回空对象立即恢复按钮与自动保存', async () => {
+    const booted = await boot(
+      { autoSave: true, windowsOpenMode: 'window' },
+      { desktop: true, tauri: true, windows: true, realSettings: true, startupFiles: ['/notes/a.md'] },
+    );
+    const { app, runtime, setSettingsGetImpl, write, read } = booted;
+    expect(runtime.wasSettingsLoadFailed()).toBe(false);
+    expect($('tabbar').textContent).toContain('a.md');
+
+    // 运行期刷新 settings_get 暂时失败一次
+    setSettingsGetImpl(async () => { throw new Error('模拟 settings_get 暂时失败'); });
+    await app.openSettingsDialog('writing');
+    expect(runtime.wasSettingsLoadFailed()).toBe(false);
+    expect(modeBtn('tab').disabled).toBe(true);
+    expect(modeBtn('window').disabled).toBe(true);
+    expect($('toast').textContent).toBe('没能读取打开方式，请重试');
+    const autoSave = box('set-auto-save');
+    expect(autoSave.disabled).toBe(false);
+    expect(autoSave.checked).toBe(true);
+
+    // 后端在无配置文件时成功返回空对象：重开设置立即恢复按钮、选中 tab，自动保存仍可用
+    setSettingsGetImpl(async () => ({}));
+    $<HTMLDialogElement>('settings-dialog').close();
+    await app.openSettingsDialog('writing');
+    expect(runtime.wasSettingsLoadFailed()).toBe(false);
+    expect(modeBtn('tab').disabled).toBe(false);
+    expect(modeBtn('window').disabled).toBe(false);
+    expectMode('tab');
+    expect(autoSave.disabled).toBe(false);
+    expect(autoSave.checked).toBe(true);
+    expect(runtime.wasSettingsLoadFailed()).toBe(false);
+
+    // 真实编辑后自动保存仍照常落盘
+    app.editor.editor.commands.insertContent('自动保存仍可用');
+    await vi.advanceTimersByTimeAsync(2_300);
+    await flush();
+    expect(write).toHaveBeenCalledWith('/notes/a.md', expect.stringContaining('自动保存仍可用'), 'LF', expect.objectContaining({ saveMode: 'auto' }));
+    expect(read).toHaveBeenCalled();
   });
 });

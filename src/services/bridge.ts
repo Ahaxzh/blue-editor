@@ -128,6 +128,8 @@ export interface AppSettings {
   launchImmersive?: boolean;
   /** 关闭最后一个标签页时直接退出应用（仅桌面端），默认 false */
   closeLastTabExits?: boolean;
+  /** Windows 双击文件时的打开方式：tab 在现有窗口新标签页打开（默认），window 在新窗口打开 */
+  windowsOpenMode?: 'tab' | 'window';
   lastSession?: LastSession | null;
 }
 
@@ -280,6 +282,18 @@ export const bridge = {
   async consumeStartupFiles(): Promise<string[]> {
     if (!isTauri()) return [];
     return invoke<string[]>('get_startup_files');
+  },
+
+  /** Windows 桌面：一次性取回原生层尚未交给前端的双击/命令行打开文件；其他环境返回空数组 */
+  async windowsTakeOpenFiles(): Promise<string[]> {
+    if (!isTauri() || !isWindows()) return [];
+    return invoke<string[]>('windows_take_open_files');
+  },
+
+  /** Windows 桌面：告知原生层当前是否正在关窗；仍有待交接文件时返回 false 并保持可接收 */
+  async windowsSetClosing(closing: boolean): Promise<boolean> {
+    if (!isTauri() || !isWindows()) return true;
+    return invoke<boolean>('windows_set_closing', { closing });
   },
 
   async pickOpenFile(): Promise<string | null> {
@@ -449,6 +463,13 @@ export const bridge = {
       console.error('读取设置失败，已回退默认设置：', e);
       return {};
     }
+  },
+
+  /** 运行期局部刷新专用：直接读取后端设置，失败只抛给调用方，绝不污染启动期 settingsLoadFailed 保护 */
+  async settingsReadRaw(): Promise<AppSettings> {
+    const value = isTauri() ? await invoke<AppSettings>('settings_get') : readLocalSettings();
+    if (!isPlainObject(value)) throw new Error('设置格式异常');
+    return value;
   },
 
   async settingsSet(patch: Partial<AppSettings>): Promise<void> {
@@ -678,6 +699,16 @@ export const bridge = {
   /** 当前是否运行在桌面应用内（Tauri）；纯浏览器网页模式返回 false */
   isDesktop(): boolean {
     return isTauri();
+  },
+
+  /** 当前是否运行在 Tauri 桌面容器内 */
+  isTauri(): boolean {
+    return isTauri();
+  },
+
+  /** 当前是否运行在 Windows 平台（普通浏览器与桌面端都会按平台返回） */
+  isWindows(): boolean {
+    return isWindows();
   },
 
   /** 离屏渲染整篇文档为 PNG，返回原始二进制字节 */

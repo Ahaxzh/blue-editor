@@ -1,6 +1,45 @@
 import { describe, expect, it } from 'vitest';
 import { inspectDocumentComplexity } from '../largeFile';
 
+function scanLinear(text: string) {
+  const A = globalThis.Array, S = String.prototype;
+  const { charCodeAt, indexOf, split } = S;
+  const budget = 24 * text.length + 256;
+  let work = 0;
+  const tick = (n = 1) => {
+    if ((work += n) > budget) throw new Error('扫描次数超出线性预算');
+  };
+  const counted = <T extends unknown[]>(a: T): T => new Proxy(a, {
+    get(target, key) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) tick();
+      return Reflect.get(target, key);
+    },
+  });
+  let result: ReturnType<typeof inspectDocumentComplexity>;
+  try {
+    globalThis.Array = new Proxy(A, {
+      construct(target, args) { return counted(Reflect.construct(target, args)); },
+    });
+    S.split = function (sep, limit) {
+      const a = split.call(this, sep, limit);
+      return sep === '\n' ? counted(a) : a;
+    } as typeof split;
+    S.charCodeAt = function (i) { tick(); return charCodeAt.call(this, i); };
+    S.indexOf = function (q, start = 0) {
+      const p = indexOf.call(this, q, start);
+      tick(1 + Math.max(0, (p < 0 ? this.length : p) - start));
+      return p;
+    };
+    result = inspectDocumentComplexity(text);
+  } finally {
+    globalThis.Array = A;
+    Object.assign(S, { charCodeAt, indexOf, split });
+  }
+  expect(work).toBeGreaterThan(0);
+  expect(work).toBeLessThanOrEqual(budget);
+  return result;
+}
+
 describe('inspectDocumentComplexity 越界回归', () => {
   it('引用块内的围栏代码整段跳过公式、表格与折叠统计', () => {
     const js = ['> ```js', ...Array.from({ length: 1_001 }, () => '> let s = "$x$";'), '> ```'];
@@ -124,37 +163,26 @@ describe('inspectDocumentComplexity 越界回归', () => {
     expect(inspectDocumentComplexity('行内 \\(a+b\\) 与 $c$').mathCount).toBe(2);
   });
 
-  it('未闭合 $$、\\[ 与 <details> 的大文本保持线性扫描，耗时不失控且不误报', () => {
+  it('未闭合公式和折叠标签按输入长度线性扫描且不误报', () => {
     const unclosedDollar = Array.from({ length: 12_000 }, (_, i) => `$$ 未闭合公式 ${i} 没有结尾`).join('\n');
-    let started = performance.now();
-    const dollar = inspectDocumentComplexity(unclosedDollar);
-    let cost = performance.now() - started;
+    const dollar = scanLinear(unclosedDollar);
     expect(dollar.mathCount).toBe(0);
     expect(dollar.isComplex).toBe(false);
-    expect(cost).toBeLessThan(20);
 
     const unclosedBracket = Array.from({ length: 20_000 }, () => '\\[').join('\n');
-    started = performance.now();
-    const bracket = inspectDocumentComplexity(unclosedBracket);
-    cost = performance.now() - started;
+    const bracket = scanLinear(unclosedBracket);
     expect(bracket.mathCount).toBe(0);
-    expect(cost).toBeLessThan(20);
+    expect(bracket.isComplex).toBe(false);
 
     const fakeDetails = `${'<details '.repeat(50_000)}\n${'甲'.repeat(500_010)}`;
-    started = performance.now();
-    const details = inspectDocumentComplexity(fakeDetails);
-    cost = performance.now() - started;
+    const details = scanLinear(fakeDetails);
     expect(details.detailsChars).toBe(0);
     expect(details.isComplex).toBe(false);
-    expect(cost).toBeLessThan(20);
 
     const codeDetails = `行内 \`${'<details>'.repeat(20_000)}\` 后文\n${'乙'.repeat(500_010)}`;
-    started = performance.now();
-    const codeResult = inspectDocumentComplexity(codeDetails);
-    cost = performance.now() - started;
+    const codeResult = scanLinear(codeDetails);
     expect(codeResult.detailsChars).toBe(0);
     expect(codeResult.isComplex).toBe(false);
-    expect(cost).toBeLessThan(20);
   });
 
   it('常规文档、围栏代码、折叠块与空文档保持原有统计语义', () => {

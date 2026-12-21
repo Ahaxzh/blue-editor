@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { createBlueEditor } from '../../editor/createEditor';
 import type { AppSettings, ListDirResp, ReadFileResp } from '../../services/bridge';
 import { inspectDocumentComplexity, utf8Bytes } from '../largeFile';
+import { isSamePath, isSameWindowsExternalPath } from '../paths';
 import { SESSION_RESTORE_TIMEOUT_MS } from '../session';
 
 const rawIndex = readFileSync('index.html', 'utf8');
@@ -39,6 +40,9 @@ interface BootOptions {
   readImpl?: (path: string, smallOnly?: boolean) => Promise<ReadFileResp>;
   listDir?: (dir: string) => Promise<ListDirResp>;
   desktop?: boolean;
+  tauri?: boolean;
+  windows?: boolean;
+  takeOpenFiles?: () => Promise<string[]>;
   rafQueue?: boolean;
   /** 启动流程可能停在弹窗/等帧/读盘上：为 false 时先返回，由测试在合适时机再等待 appReady */
   waitForApp?: boolean;
@@ -104,7 +108,12 @@ async function boot(opts: BootOptions = {}) {
     return () => {};
   });
   const saveSession = vi.spyOn(bridge, 'sessionSave').mockResolvedValue(true);
+  const windowsTake = vi.spyOn(bridge, 'windowsTakeOpenFiles').mockResolvedValue([]);
+  if (opts.takeOpenFiles) windowsTake.mockImplementation(opts.takeOpenFiles);
+  const windowsClosing = vi.spyOn(bridge, 'windowsSetClosing').mockResolvedValue(true);
   if (opts.desktop) vi.spyOn(bridge, 'isDesktop').mockReturnValue(true);
+  if (opts.tauri !== undefined) vi.spyOn(bridge, 'isTauri').mockReturnValue(opts.tauri);
+  if (opts.windows !== undefined) vi.spyOn(bridge, 'isWindows').mockReturnValue(opts.windows);
   const readTextFile = vi.spyOn(bridge, 'readTextFile').mockImplementation(opts.readImpl ?? (async (path: string) => {
     return readFile(path, opts.contents?.[path] ?? '');
   }));
@@ -122,7 +131,7 @@ async function boot(opts: BootOptions = {}) {
   });
   const emitOpenFiles = (paths: string[]) => openFilesHandler?.(paths);
   const requestClose = () => closeRequestHandler?.({ preventDefault() {} });
-  const common = { runtime, bridge, prefs, saveSettings, saveSession, draftList, draftSave, readTextFile, listDir, writeTextFile, historySnap, windowDestroy, emitOpenFiles, requestClose, appReady };
+  const common = { runtime, bridge, prefs, saveSettings, saveSession, draftList, draftSave, readTextFile, listDir, writeTextFile, historySnap, windowDestroy, emitOpenFiles, requestClose, appReady, windowsTake, windowsClosing };
   if (opts.waitForApp === false) {
     cleanup.push(() => { const current = win.__blueV1; if (current && !current.editor.editor.isDestroyed) current.editor.destroy(); });
     return { ...common, app: undefined as unknown as AppHandle };
@@ -1237,5 +1246,553 @@ describe('OCR 收起项回归：M1/M3 欢迎页替换与后台恢复后备启动
     expect(await opening).toBeTruthy();
     expect(el('doc-loading-bar').classList.contains('hidden')).toBe(true);
     expect(document.querySelector('.ProseMirror')?.textContent).toContain('重文档');
+  });
+});
+
+describe('Windows 双击热打开：取件合并、队列恢复与关窗握手', () => {
+  const winOpts = { desktop: true, tauri: true, windows: true };
+
+  it('事件只作取件提醒：taking/takeAgain 合并并发提醒，不追加事件 payload 也不重复入队', async () => {
+    const booted = await boot({
+      ...winOpts,
+      contents: { '/win/a.md': '# A\n\n正文', '/win/b.md': '# B\n\n正文' },
+    });
+    booted.windowsTake.mockClear();
+    let resolveFirst!: (paths: string[]) => void;
+    let resolveSecond!: (paths: string[]) => void;
+    booted.windowsTake
+      .mockImplementationOnce(() => new Promise<string[]>(resolve => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<string[]>(resolve => { resolveSecond = resolve; }))
+      .mockResolvedValue([]);
+    booted.emitOpenFiles(['/ignored/payload.md']);
+    await flushMicrotasks();
+    booted.emitOpenFiles(['/ignored/payload-2.md']);
+    await flushMicrotasks();
+    // 第一次取件尚未返回，后续提醒只记 takeAgain，不并发再调命令
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    resolveFirst(['/win/a.md']);
+    await vi.waitFor(() => expect(booted.windowsTake).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'a.md']));
+    // 取件途中再次到达提醒，同样合并到下一轮补取
+    booted.emitOpenFiles(['/ignored/payload-3.md']);
+    resolveSecond(['/win/a.md', '/win/b.md']);
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'a.md', 'b.md']));
+    expect(activeTitle()).toBe('b.md');
+    expect(booted.readTextFile.mock.calls.filter(call => call[0] === '/win/a.md')).toHaveLength(1);
+    expect(tabTitles().filter(title => title === 'a.md')).toHaveLength(1);
+    expect(booted.readTextFile.mock.calls.some(call => String(call[0]).includes('ignored'))).toBe(false);
+  });
+
+  it('启动取件完成与窗口重新获得焦点都会主动补取 Windows 待打开文件', async () => {
+    let pending = ['/win/start-extra.md'];
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['/win/a.md'],
+      readImpl: async path => readFile(path, `# ${path}`),
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md', 'start-extra.md']));
+    expect(activeTitle()).toBe('start-extra.md');
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    pending = ['/win/focus.md'];
+    window.dispatchEvent(new Event('focus'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md', 'start-extra.md', 'focus.md']));
+    expect(activeTitle()).toBe('focus.md');
+    expect(booted.windowsTake).toHaveBeenCalledTimes(2);
+  });
+
+  it('弹窗打开时保留队首暂停打开，关闭弹窗后自动接力', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      contents: { '/win/after-dialog.md': '# 弹窗后\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    await booted.app.openSettingsDialog('writing');
+    expect(el<HTMLDialogElement>('settings-dialog').open).toBe(true);
+    pending = ['/win/after-dialog.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks();
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(booted.readTextFile.mock.calls.some(call => call[0] === '/win/after-dialog.md')).toBe(false);
+    expect(tabTitles()).toEqual(['欢迎体验.md']);
+    el<HTMLDialogElement>('settings-dialog').close();
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'after-dialog.md']));
+    expect(activeTitle()).toBe('after-dialog.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('弹窗后');
+    expect(booted.readTextFile.mock.calls.filter(call => call[0] === '/win/after-dialog.md')).toHaveLength(1);
+  });
+
+  it('输入法组字期间暂缓并保留队首，组字结束后自动打开', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      contents: { '/win/after-compose.md': '# 组字后\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    const source = el<HTMLTextAreaElement>('source-editor');
+    source.dispatchEvent(new Event('compositionstart'));
+    pending = ['/win/after-compose.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks();
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(booted.readTextFile.mock.calls.some(call => call[0] === '/win/after-compose.md')).toBe(false);
+    expect(tabTitles()).toEqual(['欢迎体验.md']);
+    source.dispatchEvent(new Event('compositionend'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'after-compose.md']));
+    expect(activeTitle()).toBe('after-compose.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('组字后');
+  });
+
+  it('原生文件选择器打开期间暂缓并保留队首，关闭后自动接力打开', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      contents: { '/win/after-picker.md': '# 选择器后\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    let resolvePick!: (value: string | null) => void;
+    vi.spyOn(booted.bridge, 'pickOpenFile').mockImplementation(() => new Promise<string | null>(resolve => { resolvePick = resolve; }));
+    el('btn-open-file').click();
+    await flushMicrotasks();
+    pending = ['/win/after-picker.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks();
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(booted.readTextFile.mock.calls.some(call => call[0] === '/win/after-picker.md')).toBe(false);
+    expect(tabTitles()).toEqual(['欢迎体验.md']);
+    resolvePick(null);
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'after-picker.md']));
+    expect(activeTitle()).toBe('after-picker.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('选择器后');
+  });
+
+  it('外部队列仍在排空时 prepareExit 提示稍后再关并继续处理，不执行关窗握手', async () => {
+    let releaseRead!: (value: ReadFileResp) => void;
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      readImpl: async path => path === '/win/slow.md'
+        ? new Promise<ReadFileResp>(resolve => { releaseRead = resolve; })
+        : readFile(path, '# 快\n\n正文'),
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.windowsClosing.mockClear();
+    pending = ['/win/slow.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await vi.waitFor(() => expect(booted.readTextFile.mock.calls.some(call => call[0] === '/win/slow.md')).toBe(true));
+    await booted.requestClose();
+    expect(el('toast').textContent).toBe('正在打开文件，请稍后再关闭');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+    expect(booted.windowsClosing).not.toHaveBeenCalled();
+    releaseRead(readFile('/win/slow.md', '# 慢\n\n正文'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'slow.md']));
+    expect(activeTitle()).toBe('slow.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('慢');
+  });
+
+  it('prepareExit 调 windowsSetClosing(true) 返回 false 时中止关窗、恢复状态并主动取件', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['/win/a.md'],
+      contents: { '/win/a.md': '# A', '/win/b.md': '# B\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.windowsClosing.mockClear();
+    booted.windowsClosing.mockImplementation(async closing => closing ? false : true);
+    pending = ['/win/b.md'];
+    await booted.requestClose();
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md', 'b.md']));
+    expect(activeTitle()).toBe('b.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+    expect(booted.windowsClosing.mock.calls).toEqual([[true], [false]]);
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(el('toast').textContent).toBe('正在打开文件，请稍后再关闭');
+    expect(el('shell').inert).toBe(false);
+  });
+
+  it('取消关窗后调用 windowsSetClosing(false) 恢复并取件', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['/win/a.md'],
+      contents: { '/win/a.md': '# A', '/win/c.md': '# C\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.windowsClosing.mockClear();
+    booted.app.editor.editor.commands.insertContent('未保存修改');
+    expect(document.querySelector('.tab-dirty')).not.toBeNull();
+    pending = ['/win/c.md'];
+    const closing = booted.requestClose();
+    await vi.waitFor(() => expect(dialog().open).toBe(true));
+    expect(booted.windowsClosing.mock.calls).toEqual([[true]]);
+    el('confirm-btn-cancel').click();
+    await closing;
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md', 'c.md']));
+    expect(activeTitle()).toBe('c.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+    expect(booted.windowsClosing.mock.calls).toEqual([[true], [false]]);
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(el('shell').inert).toBe(false);
+  });
+
+  it('关闭最后一页时遇外部待开文件：取消自动退出、优先打开新文件且不误建空白', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      settings: { closeLastTabExits: true },
+      startupFiles: ['/win/a.md'],
+      contents: { '/win/a.md': '# A', '/win/b.md': '# B\n\n正文' },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.windowsClosing.mockClear();
+    pending = ['/win/b.md'];
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true }));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['b.md']));
+    expect(activeTitle()).toBe('b.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('正文');
+    expect(tabTitles()).not.toContain('未命名.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+    expect(booted.windowsClosing).not.toHaveBeenCalled();
+  });
+
+  it('Windows 外部打开折叠扩展前缀判等：复用已打开标签并保留未保存正文', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['C:\\notes\\a.md'],
+      readImpl: async path => {
+        if (path !== 'C:\\notes\\a.md') throw new Error(`不应重新读取 ${path}`);
+        return { ...readFile(path, '# 原正文\n\n第一段'), name: 'a.md' };
+      },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md']));
+    booted.readTextFile.mockClear();
+    booted.windowsTake.mockClear();
+    booted.app.editor.editor.commands.insertContent('未保存的修改');
+    expect(document.querySelector('.tab-dirty')).not.toBeNull();
+    pending = ['\\\\?\\C:\\notes\\a.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await vi.waitFor(() => expect(booted.windowsTake).toHaveBeenCalledTimes(1));
+    await flushMicrotasks(50);
+    expect(tabTitles()).toEqual(['a.md']);
+    expect(activeTitle()).toBe('a.md');
+    expect(booted.readTextFile).not.toHaveBeenCalled();
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('未保存的修改');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('原正文');
+    expect(document.querySelector('.tab-dirty')).not.toBeNull();
+  });
+
+  it('Windows 路径判等只折叠合法扩展前缀，卷 GUID 与特殊语义路径不折叠，原 normPath 语义不变', () => {
+    expect(isSameWindowsExternalPath('\\\\?\\C:\\notes\\a.md', 'C:\\notes\\a.md')).toBe(true);
+    expect(isSameWindowsExternalPath('\\\\?\\c:\\notes\\a.md', 'c:/notes/a.md')).toBe(true);
+    expect(isSameWindowsExternalPath('\\\\?\\UNC\\server\\share\\dir\\a.md', '\\\\server\\share\\dir\\a.md')).toBe(true);
+    expect(isSameWindowsExternalPath('\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\a.md', 'C:\\a.md')).toBe(false);
+    expect(isSameWindowsExternalPath('\\\\?\\C:\\a.md.', 'C:\\a.md')).toBe(false);
+    expect(isSameWindowsExternalPath('\\\\?\\C:\\CON', 'C:\\CON')).toBe(false);
+    expect(isSameWindowsExternalPath('\\\\?\\C:\\a.md:stream', 'C:\\a.md')).toBe(false);
+    expect(isSameWindowsExternalPath('\\\\?\\C:\\a\\..\\b.md', 'C:\\a\\..\\b.md')).toBe(false);
+    expect(isSamePath('\\\\?\\C:\\notes\\a.md', 'C:\\notes\\a.md')).toBe(false);
+  });
+
+  it('外部打开超过 10 MB 的文件显式提示并继续下一份，不传 smallOnly', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      readImpl: async path => path === '/win/huge.md'
+        ? readFile(path, '很小的占位', { diskBytes: 10_000_001 })
+        : readFile(path, '# 正常\n\n正文'),
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.readTextFile.mockClear();
+    pending = ['/win/huge.md', '/win/ok.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'ok.md']));
+    expect(activeTitle()).toBe('ok.md');
+    const hugeCall = booted.readTextFile.mock.calls.find(call => call[0] === '/win/huge.md');
+    expect(hugeCall).toEqual(['/win/huge.md']);
+    expect(el('toast').textContent).toBe('打开失败：文件超过 10 MB，请先拆分再打开');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('正常');
+  });
+});
+
+describe('OCR 必改项回归：H3/H4/H5/M2 外部打开、退出收尾、路径判等与取件重试', () => {
+  const winOpts = { desktop: true, tauri: true, windows: true };
+
+  it('H3 选择器打开期间到达的 external.md 不因随后选择 picked.md 被取消，三篇都在且 external 只出现一份', async () => {
+    let pending: string[] = [];
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['/notes/old.md'],
+      contents: {
+        '/notes/old.md': '# 旧文档\n\n旧正文',
+        '/notes/picked.md': '# 选中\n\n选中文档',
+        '/notes/external.md': '# 外部\n\n外部正文',
+      },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    expect(tabTitles()).toEqual(['old.md']);
+    booted.windowsTake.mockClear();
+    let resolvePick!: (value: string | null) => void;
+    vi.spyOn(booted.bridge, 'pickOpenFile').mockImplementation(() => new Promise<string | null>(resolve => { resolvePick = resolve; }));
+    el('btn-open-file').click();
+    await flushMicrotasks();
+    pending = ['/notes/external.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks();
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    expect(booted.readTextFile.mock.calls.some(call => call[0] === '/notes/external.md')).toBe(false);
+
+    resolvePick('/notes/picked.md');
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['old.md', 'picked.md', 'external.md']));
+    expect(tabTitles().filter(title => title === 'external.md')).toHaveLength(1);
+    expect(activeTitle()).toBe('external.md');
+    expect(booted.readTextFile.mock.calls.filter(call => call[0] === '/notes/external.md')).toHaveLength(1);
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('外部正文');
+  });
+
+  it.each([String.raw`C:\notes\a.md`, String.raw`\\?\C:\notes\a.md`])('R2-1 选择器重开 %s 等帧时新建页，保留原稿和草稿', async picked => {
+    const original = String.raw`\\?\C:\notes\a.md`;
+    const booted = await boot({
+      ...winOpts, rafQueue: true, settings: { autoSave: false }, startupFiles: [String.raw`C:\notes\b.md`],
+      readImpl: async path => readFile(path, path.endsWith('a.md') ? 'a'.repeat(410_000) : '短稿', { name: path.split('\\').pop()! }),
+    });
+    const opening = booted.app.openFileByPath(original);
+    await flushMicrotasks();
+    rafCallbacks.splice(0).forEach(cb => cb(0));
+    expect(await opening).toBeTruthy();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    booted.app.editor.editor.commands.insertContent('未保存的新输入');
+    const edited = booted.app.getMarkdown();
+    expect(edited).toContain('未保存的新输入');
+    clickTab('b.md');
+    vi.spyOn(booted.bridge, 'pickOpenFile').mockResolvedValue(picked);
+    el('btn-open-file').click();
+    await flushMicrotasks(60);
+    expect(activeTitle()).toBe('b.md');
+    expect(el('doc-loading-bar').classList.contains('hidden')).toBe(false);
+    el('btn-new-tab').click();
+    rafCallbacks.splice(0).forEach(cb => cb(16));
+    await vi.advanceTimersByTimeAsync(1_850);
+    expect(activeTitle()).toBe('未命名.md');
+    expect(tabTitles()).toEqual(['b.md', 'a.md', '未命名.md']);
+    expect(document.querySelector('.tab-dirty')?.closest('.tab-item')?.querySelector('.tab-title')?.textContent).toBe('a.md');
+    expect(booted.readTextFile.mock.calls.filter(([path]) => path.endsWith('a.md'))).toHaveLength(1);
+    expect(booted.draftSave.mock.calls.find(call => call[1] === original)?.[2]).toBe(edited);
+    expect(booted.writeTextFile).not.toHaveBeenCalled();
+    clickTab('a.md');
+    rafCallbacks.splice(0).forEach(cb => cb(32));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activeTitle()).toBe('a.md');
+    expect(booted.app.getMarkdown()).toBe(edited);
+  });
+
+  it.each([1, 2])('R2-2 从 %i 页启动，外部重稿等帧时关闭活动页，仍有可编辑的活动页', async count => {
+    const external = '/notes/external.md';
+    const booted = await boot({
+      ...winOpts, rafQueue: true, settings: { closeLastTabExits: true },
+      startupFiles: ['/notes/old1.md', '/notes/old2.md'].slice(0, count),
+      contents: { [external]: 'x'.repeat(410_000), '/notes/old1.md': '旧稿一', '/notes/old2.md': '旧稿二' },
+    });
+    expect(activeTitle()).toBe(`old${count}.md`);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    booted.windowsTake.mockResolvedValueOnce([external]);
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks(60);
+    expect(el('doc-loading-bar').classList.contains('hidden')).toBe(false);
+    expect(activeTitle()).toBe(`old${count}.md`);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true }));
+    await flushMicrotasks(80);
+    rafCallbacks.splice(0).forEach(cb => cb(16));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(tabTitles()).toEqual(count === 1 ? ['external.md'] : ['old1.md', 'external.md']);
+    expect(activeTitle()).toBe(count === 1 ? 'external.md' : 'old1.md');
+    expect(el('doc-loading-bar').classList.contains('hidden')).toBe(true);
+    expect(booted.app.editor.editor.isEditable).toBe(true);
+    expect(booted.app.getMarkdown()).toContain(count === 1 ? 'xxxxx' : '旧稿一');
+    booted.app.editor.editor.commands.insertContent('继续输入');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('继续输入');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+    expect(booted.readTextFile.mock.calls.filter(([path]) => path === external)).toHaveLength(1);
+  });
+
+  it('R2-2 外部重稿等帧时主动新建页，外部稿留在后台且不抢走新输入', async () => {
+    const external = '/notes/external.md';
+    const booted = await boot({
+      ...winOpts, rafQueue: true, startupFiles: ['/notes/old.md'], contents: { [external]: 'x'.repeat(410_000) },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    booted.windowsTake.mockResolvedValueOnce([external]);
+    booted.emitOpenFiles(['/reminder']);
+    await flushMicrotasks(60);
+    expect(el('doc-loading-bar').classList.contains('hidden')).toBe(false);
+    el('btn-new-tab').click();
+    booted.app.editor.editor.commands.insertContent('新页内容');
+    rafCallbacks.splice(0).forEach(cb => cb(16));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(tabTitles()).toEqual(['old.md', 'external.md', '未命名.md']);
+    expect(activeTitle()).toBe('未命名.md');
+    expect(booted.app.getMarkdown()).toContain('新页内容');
+  });
+
+  it('H3 外部读盘期间关闭活动页切到邻页，external.md 读完后仍正常打开并激活', async () => {
+    let pending: string[] = [];
+    let releaseExternal!: (value: ReadFileResp) => void;
+    const booted = await boot({
+      ...winOpts,
+      startupFiles: ['/notes/a.md', '/notes/b.md'],
+      readImpl: async path => {
+        if (path === '/notes/external.md') return new Promise<ReadFileResp>(resolve => { releaseExternal = resolve; });
+        return readFile(path, path === '/notes/a.md' ? '# A\n\n正文' : '# B\n\n正文');
+      },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    expect(tabTitles()).toEqual(['a.md', 'b.md']);
+    expect(activeTitle()).toBe('b.md');
+    booted.windowsTake.mockClear();
+    pending = ['/notes/external.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await vi.waitFor(() => expect(booted.readTextFile.mock.calls.some(call => call[0] === '/notes/external.md')).toBe(true));
+
+    document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md']));
+    expect(activeTitle()).toBe('a.md');
+
+    releaseExternal(readFile('/notes/external.md', '# 外部\n\n读盘完成'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['a.md', 'external.md']));
+    expect(activeTitle()).toBe('external.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('读盘完成');
+  });
+
+  it('H3 开启关闭最后标签退出时，外部读取中关闭唯一标签，读完后打开 external 且不退出不补空白', async () => {
+    let pending: string[] = [];
+    let releaseExternal!: (value: ReadFileResp) => void;
+    const booted = await boot({
+      ...winOpts,
+      settings: { closeLastTabExits: true },
+      startupFiles: ['/notes/a.md'],
+      readImpl: async path => {
+        if (path === '/notes/external.md') return new Promise<ReadFileResp>(resolve => { releaseExternal = resolve; });
+        return readFile(path, '# A\n\n正文');
+      },
+      takeOpenFiles: async () => { const out = pending; pending = []; return out; },
+    });
+    booted.windowsTake.mockClear();
+    booted.windowsClosing.mockClear();
+    pending = ['/notes/external.md'];
+    booted.emitOpenFiles(['/reminder']);
+    await vi.waitFor(() => expect(booted.readTextFile.mock.calls.some(call => call[0] === '/notes/external.md')).toBe(true));
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true }));
+    await vi.waitFor(() => expect(tabTitles()).toEqual([]));
+    expect(document.querySelectorAll('.tab-item')).toHaveLength(0);
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+
+    releaseExternal(readFile('/notes/external.md', '# 外部\n\n读完打开'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['external.md']));
+    expect(activeTitle()).toBe('external.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('读完打开');
+    expect(tabTitles()).not.toContain('未命名.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+  });
+
+  it('H4 最后一页退出被 windows_set_closing 拒绝后，等二次取件文件读盘完成，不提前补空白页', async () => {
+    let takeCalls = 0;
+    let releaseExternal!: (value: ReadFileResp) => void;
+    const booted = await boot({
+      ...winOpts,
+      settings: { closeLastTabExits: true },
+      startupFiles: ['/win/a.md'],
+      readImpl: async path => {
+        if (path === '/win/external.md') return new Promise<ReadFileResp>(resolve => { releaseExternal = resolve; });
+        return readFile(path, '# A\n\n正文');
+      },
+      takeOpenFiles: async () => {
+        takeCalls++;
+        if (takeCalls === 1) return []; // 启动后补取
+        if (takeCalls === 2) return []; // 关最后一页前第一次取件为空
+        if (takeCalls === 3) return ['/win/external.md']; // 退出被拒恢复接收后的补取
+        return [];
+      },
+    });
+    booted.windowsClosing.mockClear();
+    booted.windowsClosing.mockImplementation(async closing => closing ? false : true);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true }));
+    await vi.waitFor(() => expect(booted.readTextFile.mock.calls.some(call => call[0] === '/win/external.md')).toBe(true));
+    expect(booted.windowsClosing.mock.calls).toEqual([[true], [false]]);
+    expect(tabTitles()).toEqual([]);
+    expect(tabTitles()).not.toContain('未命名.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+
+    releaseExternal(readFile('/win/external.md', '# 外部\n\n正文'));
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['external.md']));
+    expect(activeTitle()).toBe('external.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('外部');
+    expect(tabTitles()).not.toContain('未命名.md');
+    expect(booted.windowDestroy).not.toHaveBeenCalled();
+  });
+
+  it('H5 Windows 会话 C:\\notes\\a.md 与启动参数 \\\\?\\C:\\notes\\a.md 统一判等，后台恢复只读一次且保留新输入', async () => {
+    const startupPath = '\\\\?\\C:\\notes\\a.md';
+    const sessionPath = 'C:\\notes\\a.md';
+    const booted = await boot({
+      ...winOpts,
+      rafQueue: true,
+      startupFiles: [startupPath],
+      settings: {
+        restoreSession: true,
+        lastSession: { workspaceDir: null, files: [sessionPath], activePath: sessionPath },
+      },
+      readImpl: async path => readFile(path, 'old', { name: 'a.md' }),
+    });
+    expect(tabTitles()).toEqual(['a.md']);
+    expect(activeTitle()).toBe('a.md');
+    booted.app.editor.editor.commands.setTextSelection(1);
+    booted.app.editor.editor.commands.insertContent('新输入');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('新输入old');
+
+    rafCallbacks.splice(0).forEach(cb => cb(0));
+    await vi.waitFor(() => expect(booted.draftList).toHaveBeenCalledTimes(1));
+    await settle(20);
+    expect(booted.readTextFile.mock.calls.map(call => call[0])).toEqual([startupPath]);
+    expect(tabTitles()).toEqual(['a.md']);
+    expect(tabTitles().filter(title => title === 'a.md')).toHaveLength(1);
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('新输入old');
+    const saved = booted.saveSession.mock.calls.at(-1)?.[0] as { files: string[] } | undefined;
+    if (saved) expect(saved.files).toEqual([startupPath]);
+  });
+
+  it('M2 取件期间再次收到提醒后首次取件失败，保留合并提醒并有限重试成功', async () => {
+    const booted = await boot({
+      ...winOpts,
+      contents: { '/win/late.md': '# 迟到\n\n正文' },
+    });
+    booted.windowsTake.mockClear();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let rejectFirst!: (err: Error) => void;
+    booted.windowsTake
+      .mockImplementationOnce(() => new Promise<string[]>((_, reject) => { rejectFirst = reject; }))
+      .mockResolvedValueOnce(['/win/late.md']);
+    booted.emitOpenFiles(['/first-reminder']);
+    await flushMicrotasks();
+    booted.emitOpenFiles(['/second-reminder']);
+    await flushMicrotasks();
+    expect(booted.windowsTake).toHaveBeenCalledTimes(1);
+    rejectFirst(new Error('模拟取件暂时失败'));
+    await vi.waitFor(() => expect(booted.windowsTake).toHaveBeenCalledTimes(2), { timeout: 1200 });
+    await vi.waitFor(() => expect(tabTitles()).toEqual(['欢迎体验.md', 'late.md']));
+    expect(activeTitle()).toBe('late.md');
+    expect(document.querySelector('.ProseMirror')?.textContent).toContain('迟到');
+    expect(warn).toHaveBeenCalled();
   });
 });
