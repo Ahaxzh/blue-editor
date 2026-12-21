@@ -8,7 +8,7 @@ import { checkedFile, errorCode, errorText, isLargeDocument, LARGE_FILE_BYTES, M
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { AllSelection, TextSelection } from '@tiptap/pm/state';
 import { createBlueEditor } from './editor/createEditor';
-import { refreshLineBreakDisplay } from './editor/extensions';
+import { lowlight, refreshLineBreakDisplay } from './editor/extensions';
 import {
   bridge,
   isMac,
@@ -501,6 +501,7 @@ initPublishDialog({
   isSourceMode: usesSource,
   getFallbackSkin: () => settings.skin,
   showToast,
+  highlighter: lowlight,
 });
 
 initHistoryDialog({
@@ -1547,7 +1548,7 @@ function removeTab(tab: DocTab) {
 }
 
 // ---------- 文件读写与草稿 ----------
-async function openFileByPath(filePath: string, canOpen?: () => boolean): Promise<DocTab | null> {
+async function openFileByPath(filePath: string, canOpen?: () => boolean, notFoundText?: string): Promise<DocTab | null> {
   try {
     if (isClosingWindow || isComposing() || (canOpen && !canOpen())) return null;
     const existing = tabs.find(tab => isSamePath(tab.path, filePath));
@@ -1568,7 +1569,8 @@ async function openFileByPath(filePath: string, canOpen?: () => boolean): Promis
     return getActiveTab() === tab ? tab : null;
   } catch (err) {
     if (canOpen && errorCode(err) === 'TOO_LARGE') throw err;
-    if (!canOpen) showToast(`打开失败：${errorText(err)}`);
+    if (notFoundText) showToast(errorCode(err) === 'TOO_LARGE' ? errorText(err) : notFoundText);
+    else if (!canOpen) showToast(`打开失败：${errorText(err)}`);
     return null;
   }
 }
@@ -2008,17 +2010,159 @@ function scheduleDraftSave(tab: DocTab): void {
   });
 }
 
+const DOC_LINK_TARGET_RE = /\.(?:md|markdown|mdown|txt)$/i;
+
+function decodeLinkAnchor(anchor: string): string {
+  try { return decodeURIComponent(anchor); } catch { return anchor; }
+}
+
+function anchorHeadingKey(text: string): string {
+  return text.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+}
+
+function anchorHeadingCompact(text: string): string {
+  return text.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function matchAnchorHeading<T>(items: readonly T[], textOf: (item: T) => string, decoded: string): T | undefined {
+  const lower = decoded.toLowerCase();
+  const key = anchorHeadingKey(decoded);
+  const compact = anchorHeadingCompact(decoded);
+  return items.find(h => textOf(h) === decoded)
+    ?? items.find(h => textOf(h).toLowerCase() === lower)
+    ?? items.find(h => !!key && anchorHeadingKey(textOf(h)) === key)
+    ?? items.find(h => !!compact && anchorHeadingCompact(textOf(h)) === compact);
+}
+
+function findPreviewAnchor(root: ParentNode, decoded: string): HTMLElement | null {
+  try {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      const byId = root.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
+      if (byId) return byId;
+    }
+  } catch {
+    // 非法选择器按标题文字继续查找
+  }
+  const headings = [...root.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')];
+  return matchAnchorHeading(headings, h => (h.textContent || '').replace(/\s+/g, ' ').trim(), decoded) ?? null;
+}
+
+// 源码模式会挂起富文本编辑器，标题定位改走源码行号与右侧分屏预览。
+function scrollToSourceAnchor(decoded: string): boolean {
+  const preview = $('split-preview');
+  let previewHit = false;
+  if (preview && !preview.classList.contains('hidden')) {
+    const target = findPreviewAnchor(preview, decoded);
+    if (target) {
+      target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      previewHit = true;
+    }
+  }
+  if (isLargeFile()) return previewHit;
+  const md = getCurrentMarkdown();
+  const starts = lineStarts(md);
+  const headings = extractPeekTargets(md).filter(t => t.kind === 'heading')
+    .map(t => ({ level: t.level, text: t.label, pos: starts[t.sourceLine] ?? 0 }));
+  const hit = matchAnchorHeading(headings, h => h.text, decoded);
+  if (!hit) return previewHit;
+  selectSourceRange(hit.pos, hit.pos, primarySource);
+  return true;
+}
+
+function scrollToDocumentAnchor(rawAnchor: string): boolean {
+  const decoded = decodeLinkAnchor(rawAnchor).trim();
+  if (!decoded) return false;
+  if (usesSource()) return scrollToSourceAnchor(decoded);
+  let anchorEl: HTMLElement | null = null;
+  try {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      anchorEl = blueEd.editor.view.dom.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
+    }
+  } catch {
+    anchorEl = null;
+  }
+  if (anchorEl) {
+    anchorEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    return true;
+  }
+  const headings = blueEd.getHeadings();
+  if (!headings.length) return false;
+  const hit = matchAnchorHeading(headings, h => h.text, decoded);
+  if (!hit) return false;
+  blueEd.scrollToPos(hit.pos);
+  return true;
+}
+
 async function handleOpenLink(href: string): Promise<void> {
-  if (/^(https?:|mailto:)/i.test(href)) {
-    await bridge.openExternal(href);
+  const raw = String(href || '').trim();
+  if (!raw) return;
+  if (raw.startsWith('#')) {
+    scrollToDocumentAnchor(raw.slice(1));
     return;
   }
-  const tab = getActiveTab();
-  if (!tab?.path) return;
-  const target = resolveLocalPath(tab.path, href);
-  if (/\.(md|markdown|mdown|txt)$/i.test(target)) {
-    await openFileByPath(target);
+  const linkUrl = /^\/\/[^/]/.test(raw) ? `https:${raw}` : raw;
+  if (/^(https?:|mailto:)/i.test(linkUrl)) {
+    // 应用自身页面绝不交给外部浏览器。
+    let host = '';
+    try { host = new URL(linkUrl).hostname.toLowerCase().replace(/\.$/, ''); }
+    catch { return; }
+    if (host === 'tauri.localhost' || host === 'asset.localhost') return;
+    await bridge.openExternal(linkUrl);
+    return;
   }
+  if (/^tauri:/i.test(raw)) return;
+
+  const hashIndex = raw.indexOf('#');
+  const rawPath = hashIndex >= 0 ? raw.slice(0, hashIndex) : raw;
+  const anchor = hashIndex >= 0 ? raw.slice(hashIndex + 1) : '';
+  if (!rawPath) return;
+  // 绝对路径和 file:// 不依赖当前文档保存位置，未命名文档也能直接打开。
+  const absolute = /^file:\/\//i.test(rawPath) || /^[a-z]:[\\/]/i.test(rawPath) ||
+    /^\/(?!\/)/.test(rawPath) || /^\\\\[^\\]/.test(rawPath);
+  let target: string;
+  if (absolute) {
+    target = resolveLocalPath(null, rawPath);
+  } else {
+    const tab = getActiveTab();
+    if (!tab?.path) {
+      showToast('当前文档还没保存，无法打开相对路径链接');
+      return;
+    }
+    target = resolveLocalPath(tab.path, rawPath);
+  }
+  if (!target || !DOC_LINK_TARGET_RE.test(target)) return;
+  const opened = await openFileByPath(target, undefined, '找不到链接指向的文件');
+  if (opened && anchor) scrollToDocumentAnchor(anchor);
+}
+
+// 源码分屏右侧是独立预览 DOM，链接点击、中键都统一交回 handleOpenLink，避免页面被导航离开编辑器。
+function splitPreviewAnchor(event: Event): HTMLAnchorElement | null {
+  const anchor = (event.target as Element | null)?.closest?.('a');
+  return anchor instanceof HTMLAnchorElement ? anchor : null;
+}
+
+function openSplitPreviewLink(event: Event, anchor: HTMLAnchorElement): void {
+  event.preventDefault();
+  event.stopPropagation();
+  const rawHref = anchor.getAttribute('href') || '';
+  if (!rawHref) return;
+  void handleOpenLink(rawHref);
+}
+
+function bindSplitPreviewLinks(): void {
+  const preview = $('split-preview');
+  preview.addEventListener('mousedown', (event) => {
+    if (event.button === 1 && splitPreviewAnchor(event)) event.preventDefault();
+  });
+  preview.addEventListener('click', (event) => {
+    const anchor = splitPreviewAnchor(event);
+    if (anchor) openSplitPreviewLink(event, anchor);
+  });
+  preview.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    const anchor = splitPreviewAnchor(event);
+    if (anchor) openSplitPreviewLink(event, anchor);
+  });
 }
 
 // ---------- 源码模式与左右分屏 ----------
@@ -2396,6 +2540,7 @@ function bindEvents(): void {
   bindExternalChangeBanner();
   bindFileTreeEvents();
   bindFindAndCmdEvents();
+  bindSplitPreviewLinks();
   bindSettingsDialogEvents();
 
   // 对话框关闭按钮与 closedby 低版本兼容兜底
@@ -2408,16 +2553,26 @@ function bindEvents(): void {
 
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     document.querySelectorAll<HTMLDialogElement>('dialog[closedby="any"]').forEach((dialog) => {
-      let pressedOutside = false;
+      let activeOutsidePointerId: number | null = null;
       const isOut = (e: PointerEvent) => {
         const r = dialog.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       };
       dialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = isOut(e);
+        const outside = e.isPrimary && e.button === 0 && dialog.open
+          && dialog.getAttribute('closedby') === 'any' && isOut(e);
+        activeOutsidePointerId = outside ? e.pointerId : null;
       });
       dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOut(e) && dialog.getAttribute('closedby') === 'any') dialog.close();
+        const startedOutside = activeOutsidePointerId !== null && e.pointerId === activeOutsidePointerId;
+        activeOutsidePointerId = null;
+        if (startedOutside && dialog.open && isOut(e) && dialog.getAttribute('closedby') === 'any') dialog.close();
+      });
+      dialog.addEventListener('pointercancel', () => {
+        activeOutsidePointerId = null;
+      });
+      dialog.addEventListener('close', () => {
+        activeOutsidePointerId = null;
       });
     });
   }
@@ -3001,6 +3156,7 @@ async function bootstrap(): Promise<void> {
   (window as unknown as Record<string, unknown>).__blueV1 = {
     editor: blueEd,
     openFileByPath,
+    handleOpenLink,
     setWorkspaceDir,
     applySkin,
     setThemeMode,

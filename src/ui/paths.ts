@@ -83,19 +83,24 @@ export function fileUrlToLocalPath(src: string): string {
   }
 }
 
+function decodePathRef(ref: string): string {
+  try {
+    return decodeURIComponent(ref);
+  } catch {
+    // 文件名里可能本来就有百分号，按原名查找。
+    return ref;
+  }
+}
+
 // 外部链接和缺少基准目录的相对引用没有可供本地读取的路径。
 export function resolveLocalPath(docPath: string | null, rawRef: string): string {
   if (/^file:\/\//i.test(rawRef)) return fileUrlToLocalPath(rawRef);
   const [ref] = rawRef.split(/[?#]/, 1);
   if (!ref) return '';
-  if (rootOf(slash(ref))) return localPath(ref);
+  // 绝对路径同样先按 URL 编码还原，兼容 Typora 导出的 %20 空格和中文文件名。
+  if (rootOf(slash(ref))) return localPath(decodePathRef(ref));
   if (!docPath || /^[a-z][a-z\d+.-]*:/i.test(ref)) return '';
-  let relative = ref;
-  try {
-    relative = decodeURIComponent(ref);
-  } catch {
-    // 文件名里可能本来就有百分号，按原名查找。
-  }
+  const relative = decodePathRef(ref);
   const dir = /[\\/]/.test(docPath) ? dirname(docPath) : '.';
   return localPath(withSlash(slash(dir)) + relative);
 }

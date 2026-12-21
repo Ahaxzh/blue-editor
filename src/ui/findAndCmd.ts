@@ -5,7 +5,7 @@ import type { Editor } from '@tiptap/core';
 import { insertMermaid, MERMAID_EXAMPLE } from '../editor/mermaidInsert';
 import { LARGE_FILE_BYTES, utf8Bytes } from './largeFile';
 import { sourceMirror } from './sourceMirror';
-import { wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
+import { bridge, wasSettingsLoadFailed, type AppSettings } from '../services/bridge';
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
 import { hitIndexForLine } from './tabSafety';
@@ -417,6 +417,9 @@ function collectCommands(): CmdEntry[] {
     },
     { title: '在底栏显示预计阅读时间', sub: settings.showReadingTime === false ? '点击显示' : '点击隐藏', run: () => setReadingTime(settings.showReadingTime === false) },
     { title: '单回车直接换行', sub: settings.softLineBreaks === false ? '标准 Markdown · 软换行 · 点击开启' : 'Typora · 软换行 · 点击关闭', run: () => setSoftLineBreaks(d().getSettings().softLineBreaks === false) },
+    ...(typeof bridge.supportsArticleImage === 'function' && bridge.supportsArticleImage() === true
+      ? [{ title: '导出为图片（PNG）', sub: '整篇长图，桌面版或手机版，可复制图片', run: () => openPublishDialog('image') }]
+      : []),
     { title: '自动保存', sub: wasSettingsLoadFailed() ? '设置读取失败，本次暂停' : settings.autoSave === false ? '点击开启' : '点击关闭', run: () => setAutoSave(settings.autoSave === false) },
     { title: '重置自定义 CSS（恢复默认外观）', sub: '清除外部主题与内联 CSS，防止写坏无法恢复', run: () => resetCustomAppearance() },
     { title: '插入 Mermaid 流程图', sub: '图表 · flowchart', run: insertAtOpening },

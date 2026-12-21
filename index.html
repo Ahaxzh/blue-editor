@@ -336,14 +336,15 @@
         </button>
       </div>
       <div class="pub-tabs" role="tablist">
-        <button type="button" class="ptab active" data-pub="wechat" role="tab" aria-selected="true">公众号 / 知乎 / 掘金</button>
-        <button type="button" class="ptab" data-pub="card" role="tab" aria-selected="false">小红书 / 朋友圈金句卡片</button>
-        <button type="button" class="ptab" data-pub="export" role="tab" aria-selected="false">导出 Word / PDF / HTML</button>
+        <button type="button" class="ptab active" data-pub="wechat" role="tab" aria-selected="true" aria-controls="pub-pane-wechat" title="公众号 / 知乎 / 掘金">多平台复制</button>
+        <button type="button" class="ptab" data-pub="card" role="tab" aria-selected="false" aria-controls="pub-pane-card" title="小红书 / 朋友圈金句卡片">金句卡</button>
+        <button type="button" class="ptab" data-pub="image" role="tab" aria-selected="false" aria-controls="pub-pane-image" hidden>导出图片</button>
+        <button type="button" class="ptab" data-pub="export" role="tab" aria-selected="false" aria-controls="pub-pane-export" title="导出 Word / PDF / HTML">文档导出</button>
       </div>
 
       <!-- Tab 1：多平台富文本一键复制 -->
       <div id="pub-pane-wechat" class="pub-pane">
-        <p class="pub-notice">多平台复制与导出采用独立的白底成稿样式，不受编辑器当前写作皮肤影响。</p>
+        <p class="pub-notice">多平台复制和 Word、PDF、网页导出使用独立排版，不受编辑器当前皮肤影响。</p>
         <div class="pub-controls">
           <label>目标平台
             <select id="pub-platform">
@@ -403,8 +404,38 @@
         </div>
       </div>
 
-      <!-- Tab 3：免 Pandoc 导出 -->
+      <!-- Tab 3：整篇文档导出为图片（长图） -->
+      <div id="pub-pane-image" class="pub-pane hidden">
+        <div class="aimg-toolbar">
+          <div class="pub-width-switch aimg-width-switch" role="group" aria-label="长图宽度">
+            <button type="button" class="mini-btn active" data-aimg-width="desktop" aria-pressed="true" title="桌面版：宽屏排版，适合电脑阅读">
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              <span>桌面版</span>
+            </button>
+            <button type="button" class="mini-btn" data-aimg-width="mobile" aria-pressed="false" title="手机版：竖屏排版，适合手机阅读与转发">
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>
+              <span>手机版</span>
+            </button>
+          </div>
+          <div class="aimg-actions">
+            <button id="btn-aimg-copy" type="button" class="secondary-btn" disabled>复制图片</button>
+            <button id="btn-aimg-save" type="button" class="primary-btn" disabled>保存 PNG</button>
+          </div>
+        </div>
+        <div id="aimg-status" class="aimg-status hidden" role="status" aria-live="polite"></div>
+        <div id="aimg-stage" class="aimg-stage">
+          <div id="aimg-skeleton" class="aimg-skeleton hidden" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div id="aimg-paper" class="aimg-paper hidden">
+            <img id="aimg-preview" alt="整篇文档长图预览" draggable="false">
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4：免 Pandoc 导出 -->
       <div id="pub-pane-export" class="pub-pane hidden">
+        <p id="pub-export-tip" class="pub-export-tip hidden">整篇导出图片仅在桌面版（Windows / macOS）可用，当前环境可以继续使用下面的文档导出。</p>
         <div class="export-grid">
           <div class="export-item">
             <h2>Word 文档 (.docx)</h2>

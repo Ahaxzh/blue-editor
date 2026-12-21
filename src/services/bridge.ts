@@ -666,4 +666,50 @@ export const bridge = {
     return invoke<string>('download_and_launch_installer', { url, fileName });
   },
 
+  /** 整篇导出长图仅支持 Tauri 桌面端（Windows / macOS）；纯浏览器网页端返回 false */
+  supportsArticleImage(): boolean {
+    return isTauri() && (isWindows() || isMac());
+  },
+
+  /** 离屏渲染整篇文档为 PNG，返回原始二进制字节 */
+  async renderArticlePng(params: { jobId: string; width: 375 | 800; body: string; css: string }): Promise<Uint8Array> {
+    const result = await invoke<ArrayBuffer | Uint8Array | ArrayBufferView | number[]>('render_article_png', {
+      jobId: params.jobId,
+      width: params.width,
+      body: params.body,
+      css: params.css,
+    });
+    if (result instanceof Uint8Array) return result;
+    if (result instanceof ArrayBuffer) return new Uint8Array(result);
+    if (result && typeof result === 'object' && Object.prototype.toString.call(result) === '[object ArrayBuffer]') {
+      return new Uint8Array(result as unknown as ArrayBuffer);
+    }
+    if (ArrayBuffer.isView(result)) {
+      return new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
+    }
+    if (Array.isArray(result)) return Uint8Array.from(result);
+    throw new Error('导出返回数据格式异常');
+  },
+
+  /** 取消正在进行的离屏长图任务；非桌面端静默返回 */
+  async cancelArticlePng(jobId: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke('cancel_article_png', { jobId });
+  },
+
+  /** 通过 JSON 参数保存 PNG（path + 分块 Base64），不依赖 raw fetch 通道 */
+  async saveArticlePng(path: string, bytes: Uint8Array): Promise<void> {
+    await invoke('save_article_png', { path, pngBase64: uint8ToBase64(bytes) });
+  },
+
 };
+
+/** 把字节数组每 32768 字节分块编码为标准 Base64，避免 String.fromCharCode 参数过多导致爆栈 */
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
