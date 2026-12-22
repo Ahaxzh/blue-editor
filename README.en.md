@@ -205,6 +205,7 @@ The older version included heavier features such as ECharts and Pandoc-based aca
 ## Contributors
 
 - **[@Ahaxzh](https://github.com/Ahaxzh)**: contributed through PR #18 — inline centered layout for plain Markdown badges, fit-to-width zoom and drag-to-pan for Mermaid diagrams, and a fix for the stray outline when a document opens with a centered HTML block.
+- **[@HEOJUNFO](https://github.com/HEOJUNFO)**: reported and reproduced the adjacent-line formatted span spacing bug via PR #10 and contributed regression test cases (fixed in v1.9.1).
 
 Issues and pull requests are always welcome.
 

@@ -207,6 +207,7 @@ npm run tauri:release       # 签名发布构建
 ## 致谢与贡献者
 
 - **[@Ahaxzh](https://github.com/Ahaxzh)**：通过 PR #18 贡献了纯 Markdown 徽章横排居中、Mermaid 适宽缩放拖拽，以及文档以居中网页块开头时不再出现细蓝框的修复。
+- **[@HEOJUNFO](https://github.com/HEOJUNFO)**：通过 PR #10 反馈并复现了相邻两行加粗、链接、行内代码或公式保存后粘连的问题，贡献了对应回归测试用例（已于 v1.9.1 修复）。
 
 欢迎通过 Issue 反馈问题与建议，或提交 PR 一起改进 Blue Editor。
 
