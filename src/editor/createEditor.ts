@@ -670,8 +670,14 @@ export function createBlueEditor(opts: EditorHostOptions) {
   opts.scrollContainer.addEventListener('wheel', onScrollContainerWheel, { passive: true });
   opts.scrollContainer.addEventListener('pointerdown', cancelScroll);
 
+  // 文档可能以原子块（原始 HTML、图片等）开头，Selection.atStart 会变成选中它的 NodeSelection，
+  // 在空块上渲染出一条细蓝框。用 textOnly 查找把光标放进第一个文本块。
+  function startTextSelection(doc: PMNode): Selection {
+    return Selection.findFrom(doc.resolve(0), 1, true) ?? Selection.atStart(doc);
+  }
+
   function resetView(doc: PMNode) {
-    const fresh = EditorState.create({ doc, selection: Selection.atStart(doc), plugins: editor.state.plugins });
+    const fresh = EditorState.create({ doc, selection: startTextSelection(doc), plugins: editor.state.plugins });
     editor.view.updateState(fresh);
     // 失焦切稿时 ProseMirror 不会改写浏览器原生选区，主动清掉残留高亮避免带进新文档
     const domSel = !editor.view.hasFocus() ? window.getSelection() : null;
@@ -775,7 +781,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
         const tr = closeHistory(editor.state.tr).setTime(0);
         tr.replaceWith(0, tr.doc.content.size, doc.content);
-        tr.setSelection(Selection.atStart(tr.doc));
+        tr.setSelection(startTextSelection(tr.doc));
         editor.view.dispatch(tr);
       } finally {
         endDocumentLoad(true);
