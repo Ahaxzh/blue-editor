@@ -1,6 +1,7 @@
 import type { PreviewAnchor } from '../services/markdown';
 import { mountMermaid, renderMermaid, type DiagramFrame } from '../services/mermaid';
 import { findMermaidBlocks } from '../services/mermaidDom';
+import { applyDiagramScale, diagramScale } from '../services/mermaidZoom';
 import { readDiagramTheme, subscribeDiagramTheme } from '../services/mermaidTheme';
 
 export interface SplitDiagrams {
@@ -35,6 +36,14 @@ function today() {
   return `${date.toDateString()}/${date.getTimezoneOffset()}`;
 }
 
+// 分屏预览没有缩放控件，按容器宽度自动缩小宽图，避免横向滚动条。
+function fitDiagram(entry: Entry) {
+  if (!entry.frame) return;
+  const svg = entry.box.querySelector('svg');
+  if (!svg) return;
+  applyDiagramScale(svg, entry.frame.width, entry.frame.height, diagramScale(entry.box, entry.frame.width, 'fit'));
+}
+
 export function prepareSplitDiagrams(
   fragment: DocumentFragment, anchors: PreviewAnchor[], previous: SplitDiagrams | null,
   options: SplitDiagramOptions = {}
@@ -62,9 +71,13 @@ export function prepareSplitDiagrams(
     box.setAttribute('aria-label', '图表预览');
     byPre.set(pre, box);
     const frame = old?.tabId === owner.tabId ? previous?.take(source, theme.key) : undefined;
-    if (frame) mountMermaid(frame, box);
-    else box.style.minHeight = '112px';
-    entries.set(box, { box, pre, source, frame, left: old?.left ?? 0, near: false, visible: false, done: !!frame });
+    const entry: Entry = { box, pre, source, frame, left: old?.left ?? 0, near: false, visible: false, done: !!frame };
+    entries.set(box, entry);
+    box.addEventListener('blue-diagram-layout', () => fitDiagram(entry));
+    if (frame) {
+      mountMermaid(frame, box);
+      fitDiagram(entry);
+    } else box.style.minHeight = '112px';
   }
   const firstBox = byPre.get(blocks[0].pre)!;
   for (const anchor of anchors) {
@@ -112,8 +125,9 @@ export function prepareSplitDiagrams(
       if (result.ok === true) {
         const left = box.scrollLeft;
         mountMermaid(result.frame, box);
-        box.scrollLeft = left;
         entry.frame = result.frame;
+        fitDiagram(entry);
+        box.scrollLeft = left;
       } else if (result.reason === 'cancelled') return;
       else {
         failedStart = result.reason === 'timeout' || result.reason === 'unavailable';

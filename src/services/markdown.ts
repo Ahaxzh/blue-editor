@@ -473,11 +473,6 @@ function buildEditorHtml(markdown: string): string {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
 
-  // 图片是块节点；单图外再套段落会在每次重载时多出一个空段。
-  tpl.content.querySelectorAll('p > img:only-child').forEach(img => {
-    if (img.parentElement?.childNodes.length === 1) img.parentElement.replaceWith(img);
-  });
-
   // 松散列表的正文包在段落里，前面可能有换行。只认本项开头的标记。
   upgradeTaskLists(tpl.content);
 

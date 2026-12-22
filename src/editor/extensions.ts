@@ -9,7 +9,7 @@ import { isMermaidLanguage } from '../services/mermaid';
 import { createDiagramBlock, type DiagramBlock, type DiagramOptions } from './mermaidView';
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 import { closeHistory, redo, undo } from '@tiptap/pm/history';
-import { AllSelection, Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
+import { AllSelection, NodeSelection, Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
 import { DOMSerializer, type Node as PMNode } from '@tiptap/pm/model';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { common, createLowlight } from 'lowlight';
@@ -490,8 +490,75 @@ export const Callout = Node.create({
 /** 记录当前展开的代码语言下拉关闭回调，确保同一时刻最多展开一个菜单 */
 let activeCodeLangClose: (() => void) | null = null;
 
+/** 判断一个文本块内部是否含有图片节点 */
+function blockHasImage(block: PMNode): boolean {
+  let found = false;
+  block.descendants(node => {
+    if (node.type.name === 'image') found = true;
+  });
+  return found;
+}
+
+/**
+ * 判断文档中 [from, to] 范围所在的文本块里是否含有图片。
+ * 光标折叠时检查光标所在的整个文本块；非折叠时逐个检查覆盖到的每个文本块，
+ * 遇到非文本块容器继续向下找。
+ */
+export function rangeHasImageInTextblock(doc: PMNode, from: number, to: number): boolean {
+  if (from === to) {
+    const $from = doc.resolve(from);
+    return $from.parent.isTextblock && blockHasImage($from.parent);
+  }
+  let found = false;
+  doc.nodesBetween(from, to, node => {
+    if (found) return false;
+    // 非文本块的容器继续向下找，文本块检查内部是否含图片后不再深入。
+    if (!node.isTextblock) return true;
+    if (blockHasImage(node)) found = true;
+    return false;
+  });
+  return found;
+}
+
+/**
+ * 判断选区将要转换为代码块的文本块里是否含有图片。
+ * 多范围选区（如表格多格选择）逐个检查每一个范围，避免只查主选区漏掉其它单元格；
+ * 直接选中图片节点自身时也视为包含图片。
+ */
+export function selectionHasImageInTextblock(state: EditorState): boolean {
+  const { doc, selection } = state;
+  if (selection instanceof NodeSelection && selection.node.type.name === 'image') return true;
+  return selection.ranges.some(range => rangeHasImageInTextblock(doc, range.$from.pos, range.$to.pos));
+}
+
+/** 含图片段落拒绝转代码块时的轻提示事件，由编辑器宿主统一转成提示条 */
+export const codeBlockImageBlockedEvent = 'blue-codeblock-image-blocked';
+
 /** 增强代码块：轻量 lowlight 语法高亮 + 可搜索语言弹窗 + 永远复制干净纯代码的一键复制按钮 */
 export const EnhancedCodeBlock = CodeBlock.extend<CodeBlockOptions & DiagramOptions>({
+  addCommands() {
+    const parent = this.parent?.() ?? {};
+    const refuse = (editor: Editor, notify: boolean) => {
+      if (notify) editor.view.dom.dispatchEvent(new Event(codeBlockImageBlockedEvent));
+      return false;
+    };
+    return {
+      ...parent,
+      setCodeBlock: attributes => props => {
+        // 转成代码块会丢掉段落里的图片，先拒绝并完整保留原文。
+        if (selectionHasImageInTextblock(props.state)) return refuse(props.editor, !!props.dispatch);
+        return parent.setCodeBlock?.(attributes)?.(props) ?? false;
+      },
+      toggleCodeBlock: attributes => props => {
+        // 多范围选区（如表格多格）不视为已在代码块内，仍需按全部选中文本块检查图片；
+        // 已在代码块中时是切回普通段落，直接放行。
+        const { $from, $to, ranges } = props.state.selection;
+        const inCodeBlock = ranges.length === 1 && $from.parent.type.name === 'codeBlock' && $from.sameParent($to);
+        if (!inCodeBlock && selectionHasImageInTextblock(props.state)) return refuse(props.editor, !!props.dispatch);
+        return parent.toggleCodeBlock?.(attributes)?.(props) ?? false;
+      },
+    };
+  },
   addKeyboardShortcuts() {
     return {
       ...this.parent?.(),
@@ -512,14 +579,27 @@ export const EnhancedCodeBlock = CodeBlock.extend<CodeBlockOptions & DiagramOpti
     return [...(this.parent?.() ?? []), codeHighlight(lowlight)];
   },
   addInputRules() {
-    return [...(this.parent?.() ?? []), textblockTypeInputRule({
+    // 内建围栏规则只认全小写语言名（```([a-z]+)? 与 ~~~([a-z]+)?），已完整覆盖小写 mermaid；
+    // 附带的大小写不敏感规则只负责混合大小写写法，避免小写输入被拦下后两条规则各提示一次。
+    const builtIn = this.parent?.() ?? [];
+    const rules = [...builtIn, textblockTypeInputRule({
       find: /^(?:```|~~~)(mermaid)\s$/i,
       type: this.type,
       getAttributes: match => ({ language: match[1] }),
-    })].map(rule => new InputRule({
+    })];
+    return rules.map((rule, index) => new InputRule({
       find: rule.find,
-      handler: props => isMermaidLanguage(props.match[1]) && inTableCell(props.state.selection.$from)
-        ? null : rule.handler(props),
+      handler: props => {
+        if (index >= builtIn.length && props.match[1] === 'mermaid') return null;
+        // 表格内禁止用输入规则直接生成 Mermaid 代码块。
+        if (isMermaidLanguage(props.match[1]) && inTableCell(props.state.selection.$from)) return null;
+        // 输入围栏符号会把当前段落转成代码块，段内含图片时必须拦下，保留刚输入的内容和图片。
+        if (rangeHasImageInTextblock(props.state.doc, props.range.from, props.range.to)) {
+          this.editor?.view?.dom.dispatchEvent(new Event(codeBlockImageBlockedEvent));
+          return null;
+        }
+        return rule.handler(props);
+      },
     }));
   },
   addNodeView() {
@@ -718,14 +798,10 @@ export const EnhancedCodeBlock = CodeBlock.extend<CodeBlockOptions & DiagramOpti
       copyBtn.type = 'button';
       copyBtn.className = 'code-copy-btn';
       copyBtn.setAttribute('aria-label', '复制代码');
+      copyBtn.title = '复制代码';
+      // 纯图标：成功/失败瞬时切换图标，文字保留在 title 与 aria 上。
       const setCopyState = (state: 'idle' | 'ok' | 'err') => {
-        if (state === 'ok') {
-          copyBtn.innerHTML = `${iconSvg('check', 13)}<span>已复制</span>`;
-        } else if (state === 'err') {
-          copyBtn.innerHTML = `${iconSvg('close', 13)}<span>复制失败</span>`;
-        } else {
-          copyBtn.innerHTML = `${iconSvg('copy', 13)}<span>复制</span>`;
-        }
+        copyBtn.innerHTML = iconSvg(state === 'ok' ? 'check' : state === 'err' ? 'close' : 'copy', 13);
       };
       setCopyState('idle');
 
@@ -913,38 +989,122 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
 interface BreakOptions { getSoftLineBreaks?: () => boolean }
 const breakKey = new PluginKey<{ on: boolean; decorations: DecorationSet }>('lineBreakDisplay');
 
-function breakDecorations(doc: PMNode, from = 0, to = doc.content.size) {
+// 连续徽章/小图段落：只含行内图片与软换行（或纯空白文本），至少两张图才按横排处理。
+function isBadgeRow(node: PMNode): boolean {
+  if (node.type.name !== 'paragraph') return false;
+  let images = 0;
+  for (const child of node.content.content) {
+    if (child.type.name === 'image') images++;
+    else if (child.type.name === 'hardBreak' && child.attrs.soft === true) continue;
+    else if (child.type.name === 'text' && !String(child.text ?? '').trim()) continue;
+    else return false;
+  }
+  return images >= 2;
+}
+
+function blockDecorations(doc: PMNode, join: boolean, from = 0, to = doc.content.size) {
   const items: Decoration[] = [];
   doc.nodesBetween(from, to, (node, pos) => {
-    if (node.type.name === 'hardBreak' && node.attrs.soft === true) {
-      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-soft-joined' }, { join: true }));
-    } else if (node.type.name === 'rawHtmlBlock' && /<details\b/i.test(node.attrs.raw)) {
-      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-details-joined' }, { details: true }));
+    if (node.type.name === 'hardBreak') {
+      if (join && node.attrs.soft === true) {
+        items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-soft-joined' }, { join: true }));
+      }
+    } else if (node.type.name === 'rawHtmlBlock') {
+      if (join && /<details\b/i.test(node.attrs.raw)) {
+        items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-details-joined' }, { details: true }));
+      }
+    } else if (isBadgeRow(node)) {
+      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-img-row' }, { row: true }));
     }
   });
   return items;
 }
 
-function mapBreakDecorations(tr: Transaction, old: DecorationSet) {
+// 单个 <div>/<p>/<center> 开标签（排除自闭合写法）与闭合标签；align 必须是独立属性名，
+// data-align="center" 之类的前缀属性不算居中。
+const alignOpenTag = /^<(div|p|center)\b([^>]*?)(\/?)>\s*$/i;
+const alignCloseTag = /^<\/(div|p|center)\s*>\s*$/i;
+const alignCenterAttr = /(?:^|\s)align\s*=\s*(?:"center"|'center'|center)(?=\s|$)/i;
+
+type AlignTag = { kind: 'open'; tag: string; center: boolean } | { kind: 'close'; tag: string };
+
+function parseAlignTag(raw: string): AlignTag | undefined {
+  const text = raw.trim();
+  const close = text.match(alignCloseTag);
+  if (close) return { kind: 'close', tag: close[1].toLowerCase() };
+  const open = text.match(alignOpenTag);
+  if (!open || open[3]) return undefined;
+  const tag = open[1].toLowerCase();
+  return { kind: 'open', tag, center: tag === 'center' || alignCenterAttr.test(open[2]) };
+}
+
+// README 的 <div align="center"> 与 </div> 常被空行拆成两个原始 HTML 块。
+// 浏览器会按未闭合标签把中间内容归入居中区域，这里在编辑器里还原同一语义：
+// 先整篇按同名标签配对，只有确实闭合的居中标签才给中间块加居中装饰，未闭合的不影响后文。
+function alignDecorations(doc: PMNode): DecorationSet {
+  const regions: { open: number; close: number }[] = [];
+  const stack: { tag: string; center: boolean; pos: number }[] = [];
+  doc.forEach((node, pos) => {
+    if (node.type.name !== 'rawHtmlBlock') return;
+    const parsed = parseAlignTag(String(node.attrs.raw ?? ''));
+    if (!parsed) return;
+    if (parsed.kind === 'open') {
+      stack.push({ tag: parsed.tag, center: parsed.center, pos });
+      return;
+    }
+    // 从栈顶向前找最近的同名标签配对，内层普通 </div> 不会提前关掉外层居中 div。
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].tag !== parsed.tag) continue;
+      const [frame] = stack.splice(i);
+      if (frame.center) regions.push({ open: frame.pos, close: pos });
+      break;
+    }
+  });
+  const items: Decoration[] = [];
+  if (!regions.length) return DecorationSet.create(doc, items);
+  doc.forEach((node, pos) => {
+    if (regions.some(region => pos > region.open && pos < region.close)) {
+      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-align-center' }));
+    }
+  });
+  return DecorationSet.create(doc, items);
+}
+
+const alignKey = new PluginKey<DecorationSet>('htmlAlignRegion');
+export const HtmlAlignRegion = Extension.create({
+  name: 'htmlAlignRegion',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: alignKey,
+      state: {
+        init: (_, state) => alignDecorations(state.doc),
+        apply(tr, prev) { return tr.docChanged ? alignDecorations(tr.doc) : prev; },
+      },
+      props: { decorations: state => alignKey.getState(state) },
+    })];
+  },
+});
+
+function mapBlockDecorations(tr: Transaction, old: DecorationSet, join: boolean) {
   const { doc, mapping } = tr;
-  // 每步的位置先映射到最终文档，扩到完整文本块后再重扫。属性变更可能没有映射范围。
+  // 每步的位置先映射到最终文档，扩到完整文本块（含块本身）后再重扫。属性变更可能没有映射范围。
   const ranges: { from: number; to: number }[] = [];
   mapping.maps.forEach((map, i) => {
     const rest = mapping.slice(i + 1);
     map.forEach((_a, _b, start, end) => {
       const left = doc.resolve(rest.map(start, -1));
       const right = doc.resolve(rest.map(end, 1));
-      ranges.push({ from: left.parent.isTextblock ? left.start() : left.pos, to: right.parent.isTextblock ? right.end() : right.pos });
+      ranges.push({ from: left.parent.isTextblock ? left.before() : left.pos, to: right.parent.isTextblock ? right.after() : right.pos });
     });
   });
   if (!ranges.length || ranges.some(r => r.from > r.to || (!r.from && r.to === doc.content.size))) {
-    return DecorationSet.create(doc, breakDecorations(doc));
+    return DecorationSet.create(doc, blockDecorations(doc, join));
   }
   let mapped = old.map(mapping, doc);
   for (const { from, to } of ranges) {
     if (from === to) continue;
     mapped = mapped.remove(mapped.find(from, to).filter(d => d.from < to && d.to > from));
-    mapped = mapped.add(doc, breakDecorations(doc, from, to));
+    mapped = mapped.add(doc, blockDecorations(doc, join, from, to));
   }
   return mapped;
 }
@@ -962,8 +1122,9 @@ export const LineBreakDisplay = Extension.create<BreakOptions>({
     } }];
   },
   addProseMirrorPlugins() {
+    // on = 保留软换行（默认）。徽章行装饰在两种模式下都需要：preserve 隐藏软换行折行，join 本就同排。
     const initial = (doc: PMNode, on: boolean) => ({
-      on, decorations: on ? DecorationSet.empty : DecorationSet.create(doc, breakDecorations(doc)),
+      on, decorations: DecorationSet.create(doc, blockDecorations(doc, !on)),
     });
     return [new Plugin({
       key: breakKey,
@@ -972,8 +1133,8 @@ export const LineBreakDisplay = Extension.create<BreakOptions>({
         apply(tr, prev) {
           const change = tr.getMeta(breakKey);
           if (change) return initial(tr.doc, change.on);
-          if (prev.on || !tr.docChanged) return prev;
-          return { on: false, decorations: mapBreakDecorations(tr, prev.decorations) };
+          if (!tr.docChanged) return prev;
+          return { on: prev.on, decorations: mapBlockDecorations(tr, prev.decorations, !prev.on) };
         },
       },
       props: {
@@ -1327,9 +1488,11 @@ export const SmartClipboard = Extension.create({
 
               const $from = state.doc.resolve(from);
               const $to = state.doc.resolve(to);
+              // 只有单范围选区才能走纯文本分支；表格多格选择会包含多个范围，必须走完整选区。
+              const singleRange = state.selection.ranges.length === 1;
 
-              // 1. 选区完全落在同一个代码块内 → 仅写纯代码文本
-              if ($from.parent.type.name === 'codeBlock' && $from.sameParent($to)) {
+              // 1. 单范围选区完全落在同一个代码块内 → 仅写纯代码文本
+              if (singleRange && $from.parent.type.name === 'codeBlock' && $from.sameParent($to)) {
                 const text = state.doc.textBetween(from, to, '\n', '\n');
                 event.clipboardData.setData('text/plain', text);
                 event.clipboardData.setData('text/html', '');
@@ -1337,12 +1500,17 @@ export const SmartClipboard = Extension.create({
                 return true;
               }
 
-              // 2. 选区完全落在行内代码 mark 内 → 仅写纯文本，不加反引号
+              // 2. 单范围选区完全落在行内代码 mark 内 → 仅写纯文本，不加反引号
               const codeMark = state.schema.marks.code;
-              if (codeMark && state.doc.rangeHasMark(from, to, codeMark) && $from.sameParent($to)) {
+              if (singleRange && codeMark && state.doc.rangeHasMark(from, to, codeMark) && $from.sameParent($to)) {
                 let allCode = true;
                 state.doc.nodesBetween(from, to, (n) => {
-                  if (n.isText && !codeMark.isInSet(n.marks)) allCode = false;
+                  if (!n.isInline) return true;
+                  // 只有带 code mark 的文本才算行内代码；图片、换行等节点立即退回富文本分支。
+                  if (!n.isText || !codeMark.isInSet(n.marks)) {
+                    allCode = false;
+                    return false;
+                  }
                 });
                 if (allCode) {
                   const text = state.doc.textBetween(from, to, '\n', '\n');
@@ -1353,13 +1521,16 @@ export const SmartClipboard = Extension.create({
                 }
               }
 
-              // 3. 普通富文本 / 跨块选区 → 干净纯文本 + 语义 HTML
+              // 3. 普通富文本 / 跨块 / 多范围选区（如表格多格）→ 干净纯文本 + 语义 HTML
               const slice = state.selection.content();
               const serializer = DOMSerializer.fromSchema(state.schema);
               const box = document.createElement('div');
               box.appendChild(serializer.serializeFragment(slice.content));
               const html = box.innerHTML;
-              const plain = state.doc.textBetween(from, to, '\n\n', '\n');
+              // 多范围选区的 from/to 只覆盖主选区，纯文本改从完整选区内容生成，避免丢失其它单元格。
+              const plain = singleRange
+                ? state.doc.textBetween(from, to, '\n\n', '\n')
+                : slice.content.textBetween(0, slice.content.size, '\n\n', '\n');
               event.clipboardData.setData('text/plain', plain);
               event.clipboardData.setData('text/html', html);
               event.preventDefault();

@@ -66,7 +66,10 @@ export type IconName =
   | 'star'
   | 'edit'
   | 'folderPlus'
-  | 'filePlus';
+  | 'filePlus'
+  | 'fitWidth'
+  | 'zoomOut'
+  | 'zoomIn';
 
 interface IconDef {
   body: string;
@@ -177,6 +180,15 @@ const ICON_DEFS: Record<IconName, IconDef> = {
   },
   copy: {
     body: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  },
+  fitWidth: {
+    body: '<path d="M4 9V6a2 2 0 0 1 2-2h3"/><path d="M15 4h3a2 2 0 0 1 2 2v3"/><path d="M20 15v3a2 2 0 0 1-2 2h-3"/><path d="M9 20H6a2 2 0 0 1-2-2v-3"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
+  },
+  zoomOut: {
+    body: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/><path d="M8 11h6"/>',
+  },
+  zoomIn: {
+    body: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/><path d="M11 8v6"/><path d="M8 11h6"/>',
   },
   check: {
     body: '<path d="m5 12.5 4.5 4.5L19 7"/>',

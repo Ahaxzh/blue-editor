@@ -19,6 +19,7 @@ import TaskItem from '@tiptap/extension-task-item';
 import {
   Callout,
   EnhancedCodeBlock,
+  HtmlAlignRegion,
   MathBlock,
   MathInline,
   LineBreakDisplay,
@@ -27,6 +28,7 @@ import {
   ResizableImage,
   refreshEditorImages,
   SmartClipboard,
+  codeBlockImageBlockedEvent,
 } from './extensions';
 import { inTableCell } from './mermaidInsert';
 import { isMermaidLanguage } from '../services/mermaid';
@@ -416,13 +418,15 @@ export function createBlueEditor(opts: EditorHostOptions) {
           };
         },
       }).configure({
-        inline: false,
+        // 行内图片：连续徽章/小图能留在同一段落横排，正文大图仍独占一行并可拖拽调宽。
+        inline: true,
         allowBase64: true,
         getDocPath: opts.getDocPath,
       }),
       MathInline,
       MathBlock,
       LineBreakDisplay.configure({ getSoftLineBreaks: opts.getSoftLineBreaks }),
+      HtmlAlignRegion,
       RawHtmlBlock.configure({
         getSoftLineBreaks: opts.getSoftLineBreaks,
         getDocPath: opts.getDocPath,
@@ -601,6 +605,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
   editor.view.dom.addEventListener('compositionend', compositionEnd, true);
   const onDiagramToast = () => opts.onToast('请把光标移到正文再插入');
   editor.view.dom.addEventListener('blue-diagram-insert-failed', onDiagramToast);
+  const onCodeBlockImageBlocked = () => opts.onToast('当前段落包含图片，不能直接转为代码块，请另起一段后再试');
+  editor.view.dom.addEventListener(codeBlockImageBlockedEvent, onCodeBlockImageBlocked);
   editor.registerPlugin(imageAnchors);
   editor.registerPlugin(new Plugin({
     filterTransaction(tr, state) {
@@ -667,8 +673,14 @@ export function createBlueEditor(opts: EditorHostOptions) {
   opts.scrollContainer.addEventListener('wheel', onScrollContainerWheel, { passive: true });
   opts.scrollContainer.addEventListener('pointerdown', cancelScroll);
 
+  // 文档可能以原子块（原始 HTML、图片等）开头，Selection.atStart 会变成选中它的 NodeSelection，
+  // 在空块上渲染出一条细蓝框。用 textOnly 查找把光标放进第一个文本块。
+  function startTextSelection(doc: PMNode): Selection {
+    return Selection.findFrom(doc.resolve(0), 1, true) ?? Selection.atStart(doc);
+  }
+
   function resetView(doc: PMNode) {
-    const fresh = EditorState.create({ doc, selection: Selection.atStart(doc), plugins: editor.state.plugins });
+    const fresh = EditorState.create({ doc, selection: startTextSelection(doc), plugins: editor.state.plugins });
     editor.view.updateState(fresh);
     // 失焦切稿时 ProseMirror 不会改写浏览器原生选区，主动清掉残留高亮避免带进新文档
     const domSel = !editor.view.hasFocus() ? window.getSelection() : null;
@@ -772,7 +784,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         // 单独记录这一次整篇替换，不和前后紧挨着的输入合并。
         const tr = closeHistory(editor.state.tr).setTime(0);
         tr.replaceWith(0, tr.doc.content.size, doc.content);
-        tr.setSelection(Selection.atStart(tr.doc));
+        tr.setSelection(startTextSelection(tr.doc));
         editor.view.dispatch(tr);
       } finally {
         endDocumentLoad(true);
@@ -839,6 +851,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       for (const name of inputEvents) editor.view.dom.removeEventListener(name, captureInput, true);
       editor.view.dom.removeEventListener('compositionend', compositionEnd, true);
       editor.view.dom.removeEventListener('blue-diagram-insert-failed', onDiagramToast);
+      editor.view.dom.removeEventListener(codeBlockImageBlockedEvent, onCodeBlockImageBlocked);
       editor.destroy();
     },
   };
