@@ -338,6 +338,9 @@ async function launchBrowser(browser) {
     '--disable-extensions',
     '--disable-default-apps',
     '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
     '--disable-component-update',
     '--disable-sync',
     '--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions',
@@ -378,6 +381,47 @@ async function attempt(fn) {
   }
 }
 
+// 等待字体与布局稳定：正常环境两帧动画后立刻返回；无头环境若动画帧停摆，300ms 兜底强制二次回流后返回，绝不挂死。
+async function waitForLayoutSettled(cdp) {
+  await cdp.evaluate(`(async () => {
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const nextFrames = () => new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      setTimeout(finish, 300);
+      requestAnimationFrame(() => requestAnimationFrame(finish));
+    });
+    if (document.fonts && document.fonts.ready) {
+      await Promise.race([document.fonts.ready.catch(() => {}), delay(3000)]);
+    }
+    void (document.body?.offsetHeight);
+    await nextFrames();
+    void (document.body?.offsetHeight);
+    return true;
+  })()`);
+}
+
+// 同步真实窗口尺寸与模拟视口一致；无头环境不支持窗口控制时静默降级。
+async function syncWindowBounds(cdp, viewport) {
+  try {
+    const { windowId } = await cdp.send('Browser.getWindowForTarget', {}, 3000);
+    if (typeof windowId !== 'number') return;
+    const bounds = { left: 0, top: 0, width: viewport.width, height: viewport.height };
+    try {
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { ...bounds, windowState: 'normal' } }, 3000);
+    } catch {
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }, 3000);
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds }, 3000);
+    }
+  } catch {
+    // 忽略窗口边界同步失败，仍由 Emulation.setDeviceMetricsOverride 保证精确视口
+  }
+}
+
 async function waitForAppReady(cdp, runToken, expectedTabTitle) {
   await waitFor('应用启动', async () => {
     const ready = await cdp.evaluate(`(() => {
@@ -389,11 +433,7 @@ async function waitForAppReady(cdp, runToken, expectedTabTitle) {
     })()`);
     return !!ready;
   }, { timeout: 25000, interval: 100 });
-  await cdp.evaluate(`(async () => {
-    if (document.fonts && document.fonts.ready) await document.fonts.ready;
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    return true;
-  })()`);
+  await waitForLayoutSettled(cdp);
 }
 
 async function injectOldKatexStyle(cdp) {
@@ -862,6 +902,8 @@ async function main() {
         }
       };
 
+      await cdp.send('Page.bringToFront').catch(() => {});
+      await syncWindowBounds(cdp, viewport);
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: viewport.width,
         height: viewport.height,
@@ -869,50 +911,57 @@ async function main() {
         mobile: false,
       });
       await cdp.send('Page.navigate', { url: `${preview.baseUrl}?run=${runToken}` });
-      await attempt(() => waitForAppReady(cdp, runToken, '欢迎体验.md'));
-      if (SIMULATE_OLD_KATEX) await attempt(() => injectOldKatexStyle(cdp));
-
-      record(1, '欢迎页积分公式零滚动条', await attempt(() => checkWelcomeFormula(cdp)));
-
-      const welcomeStretch = await attempt(() => checkNoHorizontalStretch(cdp, '欢迎页'));
-      const loadedFixture = await attempt(async () => {
-        await loadFixture(cdp, fixture);
-        await waitFor('fixture 文档载入', () => cdp.evaluate(`(() => {
-          const title = document.querySelector('.tab-item.active .tab-title');
-          const heading = document.querySelector('.ProseMirror h1');
-          return !!title && title.textContent === 'fixture.md' && !!heading && heading.textContent.includes('体检固定文档')
-            && !!document.querySelector('.ProseMirror .tableWrapper') && !!document.querySelector('.ProseMirror pre');
-        })()`), { timeout: 15000, interval: 100 });
-        await cdp.evaluate(`(async () => {
-          if (document.fonts && document.fonts.ready) await document.fonts.ready;
-          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          return true;
-        })()`);
-        await sleep(150);
+      const appReady = await attempt(async () => {
+        await waitForAppReady(cdp, runToken, '欢迎体验.md');
         return { pass: true, problems: [] };
       });
-      if (!loadedFixture.pass) {
-        record(2, '白纸与编辑区不撑宽', {
-          pass: false,
-          problems: [...(welcomeStretch.problems || []).map((p) => `[欢迎页] ${p}`), `[fixture] 载入失败：${loadedFixture.problems.join('；')}`],
-          details: { welcome: welcomeStretch.details, fixture: null },
-        });
+      if (!appReady.pass) {
+        const startupProblems = (appReady.problems || ['未知原因']).map((problem) => `欢迎页启动未就绪：${problem}`);
+        record(1, '欢迎页积分公式零滚动条', { pass: false, problems: startupProblems, details: null });
+        record(2, '白纸与编辑区不撑宽', { pass: false, problems: [...startupProblems, 'fixture 文档未载入'], details: null });
         record(3, '超宽表格与长代码只在各自容器内横滚', { pass: false, problems: ['fixture 文档未载入'], details: null });
         record(4, '真鼠标拖选点击「金句卡」不消失', { pass: false, problems: ['fixture 文档未载入'], details: null });
       } else {
-        const fixtureStretch = await attempt(() => checkNoHorizontalStretch(cdp, 'fixture 文档'));
-        const problems = [
-          ...(welcomeStretch.problems || []).map((p) => `[欢迎页] ${p}`),
-          ...(fixtureStretch.problems || []).map((p) => `[fixture] ${p}`),
-        ];
-        record(2, '白纸与编辑区不撑宽', {
-          pass: welcomeStretch.pass === true && fixtureStretch.pass === true,
-          problems,
-          summary: `欢迎页与 fixture 两态均无横向溢出；${welcomeStretch.summary || ''}；${fixtureStretch.summary || ''}`,
-          details: { welcome: welcomeStretch.details, fixture: fixtureStretch.details },
+        if (SIMULATE_OLD_KATEX) await attempt(() => injectOldKatexStyle(cdp));
+
+        record(1, '欢迎页积分公式零滚动条', await attempt(() => checkWelcomeFormula(cdp)));
+
+        const welcomeStretch = await attempt(() => checkNoHorizontalStretch(cdp, '欢迎页'));
+        const loadedFixture = await attempt(async () => {
+          await loadFixture(cdp, fixture);
+          await waitFor('fixture 文档载入', () => cdp.evaluate(`(() => {
+            const title = document.querySelector('.tab-item.active .tab-title');
+            const heading = document.querySelector('.ProseMirror h1');
+            return !!title && title.textContent === 'fixture.md' && !!heading && heading.textContent.includes('体检固定文档')
+              && !!document.querySelector('.ProseMirror .tableWrapper') && !!document.querySelector('.ProseMirror pre');
+          })()`), { timeout: 15000, interval: 100 });
+          await waitForLayoutSettled(cdp);
+          await sleep(150);
+          return { pass: true, problems: [] };
         });
-        record(3, '超宽表格与长代码只在各自容器内横滚', await attempt(() => checkWideBlocks(cdp)));
-        record(4, '真鼠标拖选点击「金句卡」不消失', await attempt(() => checkQuoteCardFlow(cdp)));
+        if (!loadedFixture.pass) {
+          record(2, '白纸与编辑区不撑宽', {
+            pass: false,
+            problems: [...(welcomeStretch.problems || []).map((p) => `[欢迎页] ${p}`), `[fixture] 载入失败：${loadedFixture.problems.join('；')}`],
+            details: { welcome: welcomeStretch.details, fixture: null },
+          });
+          record(3, '超宽表格与长代码只在各自容器内横滚', { pass: false, problems: ['fixture 文档未载入'], details: null });
+          record(4, '真鼠标拖选点击「金句卡」不消失', { pass: false, problems: ['fixture 文档未载入'], details: null });
+        } else {
+          const fixtureStretch = await attempt(() => checkNoHorizontalStretch(cdp, 'fixture 文档'));
+          const problems = [
+            ...(welcomeStretch.problems || []).map((p) => `[欢迎页] ${p}`),
+            ...(fixtureStretch.problems || []).map((p) => `[fixture] ${p}`),
+          ];
+          record(2, '白纸与编辑区不撑宽', {
+            pass: welcomeStretch.pass === true && fixtureStretch.pass === true,
+            problems,
+            summary: `欢迎页与 fixture 两态均无横向溢出；${welcomeStretch.summary || ''}；${fixtureStretch.summary || ''}`,
+            details: { welcome: welcomeStretch.details, fixture: fixtureStretch.details },
+          });
+          record(3, '超宽表格与长代码只在各自容器内横滚', await attempt(() => checkWideBlocks(cdp)));
+          record(4, '真鼠标拖选点击「金句卡」不消失', await attempt(() => checkQuoteCardFlow(cdp)));
+        }
       }
 
       record(5, '零致命运行时错误', checkNoFatalErrors(tracker));
