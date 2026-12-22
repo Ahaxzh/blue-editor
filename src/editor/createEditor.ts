@@ -28,6 +28,7 @@ import {
   ResizableImage,
   refreshEditorImages,
   SmartClipboard,
+  codeBlockImageBlockedEvent,
 } from './extensions';
 import { inTableCell } from './mermaidInsert';
 import { isMermaidLanguage } from '../services/mermaid';
@@ -604,6 +605,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
   editor.view.dom.addEventListener('compositionend', compositionEnd, true);
   const onDiagramToast = () => opts.onToast('请把光标移到正文再插入');
   editor.view.dom.addEventListener('blue-diagram-insert-failed', onDiagramToast);
+  const onCodeBlockImageBlocked = () => opts.onToast('当前段落包含图片，不能直接转为代码块，请另起一段后再试');
+  editor.view.dom.addEventListener(codeBlockImageBlockedEvent, onCodeBlockImageBlocked);
   editor.registerPlugin(imageAnchors);
   editor.registerPlugin(new Plugin({
     filterTransaction(tr, state) {
@@ -848,6 +851,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       for (const name of inputEvents) editor.view.dom.removeEventListener(name, captureInput, true);
       editor.view.dom.removeEventListener('compositionend', compositionEnd, true);
       editor.view.dom.removeEventListener('blue-diagram-insert-failed', onDiagramToast);
+      editor.view.dom.removeEventListener(codeBlockImageBlockedEvent, onCodeBlockImageBlocked);
       editor.destroy();
     },
   };

@@ -1724,7 +1724,9 @@ body.is-resizing-col {
   border-radius: var(--ui-radius-md);
 }
 
-.raw-html-block.ProseMirror-selectednode {
+/* 仅在编辑器聚焦时绘制选中细框：纯 HTML 原子块文档刚打开时没有文本块，
+   回退的 NodeSelection 在未聚焦状态下不该显现细蓝框。 */
+.ProseMirror-focused .raw-html-block.ProseMirror-selectednode {
   outline: 2px solid color-mix(in srgb, var(--ui-accent) 55%, transparent);
   outline-offset: 3px;
 }

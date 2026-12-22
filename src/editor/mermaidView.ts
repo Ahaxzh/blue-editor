@@ -2,7 +2,7 @@ import type { Editor } from '@tiptap/core';
 import { NodeSelection, Selection, TextSelection } from '@tiptap/pm/state';
 import { isMermaidLanguage, mountMermaid, renderMermaid, type DiagramTheme } from '../services/mermaid';
 import { iconSvg } from '../utils/icons';
-import { applyDiagramScale, diagramScale, stepDiagramZoom, type DiagramZoom } from '../services/mermaidZoom';
+import { applyDiagramScale, diagramScale, MIN_SCALE, stepDiagramZoom, type DiagramZoom } from '../services/mermaidZoom';
 import { readDiagramTheme, subscribeDiagramTheme } from '../services/mermaidTheme';
 
 export interface DiagramOptions {
@@ -115,10 +115,12 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
 
   let zoom: DiagramZoom = 'fit';
   let natW = 0, natH = 0;
+  // 超宽图适宽后可能远小于常规最小比例，此时手动缩放下限跟随适宽比例，避免点“缩小”反而跳大。
+  const minZoom = () => Math.min(MIN_SCALE, diagramScale(preview, natW, 'fit'));
   function applyZoom() {
     const svg = preview.querySelector('svg');
     if (!svg || !natW || !natH) return;
-    const scale = diagramScale(preview, natW, zoom);
+    const scale = diagramScale(preview, natW, zoom, minZoom());
     applyDiagramScale(svg, natW, natH, scale);
     zoomValue.textContent = `${Math.round(scale * 100)}%`;
     fitButton.classList.toggle('is-fit', zoom === 'fit');
@@ -128,18 +130,22 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     const button = (e.target as HTMLElement).closest('button');
     if (!button?.dataset.act) return;
     if (button.dataset.act === 'fit') zoom = 'fit';
-    else zoom = stepDiagramZoom(diagramScale(preview, natW, zoom), button.dataset.act === 'in' ? 1 : -1);
+    else zoom = stepDiagramZoom(diagramScale(preview, natW, zoom, minZoom()), button.dataset.act === 'in' ? 1 : -1, minZoom());
     applyZoom();
   };
   preview.addEventListener('wheel', e => {
     if (!e.ctrlKey && !e.metaKey) return;
+    // 按住 Ctrl/⌘ 滚轮只缩放图表，拦住默认页面缩放并阻止冒泡去改正文字号。
     e.preventDefault();
-    zoom = stepDiagramZoom(diagramScale(preview, natW, zoom), e.deltaY < 0 ? 1 : -1);
+    e.stopPropagation();
+    if (e.deltaY === 0) return;
+    zoom = stepDiagramZoom(diagramScale(preview, natW, zoom, minZoom()), e.deltaY < 0 ? 1 : -1, minZoom());
     applyZoom();
   }, { passive: false });
-  dom.addEventListener('blue-diagram-layout', () => {
+  const onLayout = () => {
     if (zoom === 'fit') applyZoom();
-  });
+  };
+  dom.addEventListener('blue-diagram-layout', onLayout);
 
   let mode: 'view' | 'edit' = 'view';
   let readingSource = false;
@@ -292,25 +298,47 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
   }
   toggle.onmousedown = e => e.preventDefault();
   toggle.onclick = () => mode === 'edit' || readingSource ? finish() : enter();
-  let down: PointerEvent | undefined, dragged = false, pannable = false;
+  let down: { pointerId: number; clientX: number; clientY: number } | undefined;
+  let dragged = false, pannable = false, suppressClick = false;
   let panFrom = { x: 0, y: 0 };
+  // 老 WebView 或测试环境可能不支持指针捕获，失败时照常拖拽平移。
+  const capturePointer = (pointerId: number) => {
+    try { preview.setPointerCapture?.(pointerId); } catch { /* 指针捕获不可用时忽略 */ }
+  };
+  const releasePointer = (pointerId: number) => {
+    try {
+      if (preview.hasPointerCapture?.(pointerId)) preview.releasePointerCapture?.(pointerId);
+    } catch { /* 已经失去捕获时忽略 */ }
+  };
+  // 结束当前拖拽：清掉按下与平移状态并释放指针捕获；拖拽后松手时标记吞掉紧随其后的 click。
+  const endPan = (pointerId: number | undefined, afterDrag: boolean) => {
+    if (!down || pointerId !== down.pointerId) return;
+    const wasDrag = dragged;
+    down = undefined;
+    dragged = false;
+    pannable = false;
+    releasePointer(pointerId);
+    if (afterDrag && wasDrag) suppressClick = true;
+  };
   preview.onpointerdown = e => {
-    down = e;
+    down = { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY };
     panFrom = { x: e.clientX, y: e.clientY };
     // 滚动条区域（点在 preview 自身上）走原生滚动，只有点在图内容上才拖拽平移。
     pannable = e.button === 0 && e.target !== preview;
     dragged = e.button !== 0 || (e.target === preview && (e.offsetY >= preview.clientHeight || e.offsetX >= preview.clientWidth));
+    // 新的一次按下开启新手势，清掉上一次拖拽可能残留的 click 抑制。
+    suppressClick = false;
   };
   preview.onmousedown = e => {
     // 只阻止点图时预览抢焦点，保留滚动条拖动和 Tab 键聚焦。
     if (e.button === 0 && !dragged && editor.isEditable) e.preventDefault();
   };
   preview.onpointermove = e => {
-    if (!down) return;
+    if (!down || e.pointerId !== down.pointerId) return;
     const dx = e.clientX - panFrom.x, dy = e.clientY - panFrom.y;
     if (!dragged && Math.hypot(dx, dy) > 5) {
       dragged = true;
-      if (pannable) preview.setPointerCapture(e.pointerId);
+      if (pannable) capturePointer(e.pointerId);
     }
     if (dragged && pannable) {
       preview.scrollLeft -= dx;
@@ -318,8 +346,18 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
       panFrom = { x: e.clientX, y: e.clientY };
     }
   };
-  preview.onpointercancel = () => { dragged = true; pannable = false; };
+  preview.onpointerup = e => endPan(e.pointerId, true);
+  preview.onpointercancel = e => endPan(e.pointerId, false);
+  preview.onlostpointercapture = e => endPan(e.pointerId, false);
+  // 窗口失焦时浏览器不一定补发 pointercancel，主动收尾避免拖拽状态残留。
+  const onWindowBlur = () => endPan(down?.pointerId, false);
+  window.addEventListener('blur', onWindowBlur);
   preview.onclick = e => {
+    // 拖拽松手后浏览器补发的 click 只消费抑制标记，不进入源码编辑。
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
     if (!dragged && (!down || Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) <= 5)) enter();
     down = undefined;
     dragged = false;
@@ -329,6 +367,7 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
   const block: DiagramBlock = {
     pause() {
       paused = true;
+      endPan(down?.pointerId, false);
       invalidate();
       unsubscribe?.();
       unsubscribe = undefined;
@@ -346,11 +385,14 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
       mode = 'view';
       readingSource = findOpen = spanning = false;
       theme = initialTheme ?? readDiagramTheme();
-      if (reset || tab !== options.getTabId?.() || last?.source !== source) {
+      const nextTab = options.getTabId?.();
+      // 显式重置或跨标签切换时回到适宽；同一标签内只改源码时保留用户手动调好的比例。
+      if (reset || tab !== nextTab) zoom = 'fit';
+      if (reset || tab !== nextTab || last?.source !== source) {
         last = undefined;
         preview.replaceChildren();
       }
-      tab = options.getTabId?.();
+      tab = nextTab;
       state = last?.palette === palette() ? 'ready' : 'waiting';
       status.replaceChildren();
       sync();
@@ -394,6 +436,8 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     },
     destroy() {
       block.pause();
+      window.removeEventListener('blur', onWindowBlur);
+      dom.removeEventListener('blue-diagram-layout', onLayout);
       unregister?.();
       preview.remove();
       status.remove();

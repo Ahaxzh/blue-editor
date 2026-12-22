@@ -11,6 +11,7 @@ import { insertMermaid, MERMAID_EXAMPLE } from '../mermaidInsert';
 import * as markdownService from '../../services/markdown';
 import * as engine from '../../services/mermaid';
 import * as colors from '../../services/mermaidTheme';
+import { clampDiagramZoom, diagramScale, stepDiagramZoom } from '../../services/mermaidZoom';
 
 const md = '```MeRmAiD\nflowchart LR\n A-->B\n```';
 const frame = { svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>测试帧</text></svg>', width: 20, height: 10, diagramType: 'flowchart' };
@@ -517,4 +518,216 @@ it('出错保留同块旧图，换标签后清空，迟到的结果不覆盖新�
   expect(dom.querySelector('.blue-diagram svg')).toBeNull();
   expect(dom.querySelector('pre').hidden).toBe(false);
   expect(dom.querySelector('.blue-diagram-status').textContent).toContain('第 2 行');
+});
+
+it.each(['ctrlKey', 'metaKey'] as const)('图表预览上按 %s 滚轮只缩放图表，不拦截普通滚动也不改正文字号', async modifier => {
+  const { dom } = setup();
+  await vi.advanceTimersByTimeAsync(0);
+  const preview = dom.querySelector<HTMLElement>('.blue-diagram')!;
+  const zoomText = dom.querySelector('.blue-diagram-zoom-val')!;
+  const bubbled = vi.fn();
+  dom.addEventListener('wheel', bubbled);
+  const send = (init: WheelEventInit) => {
+    const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init });
+    const notCanceled = preview.dispatchEvent(event);
+    return { event, notCanceled };
+  };
+  expect(zoomText.textContent).toBe('100%');
+  const modify = modifier === 'ctrlKey' ? { ctrlKey: true } : { metaKey: true };
+  const zoomIn = send({ deltaY: -100, ...modify });
+  expect(zoomIn.notCanceled).toBe(false);
+  expect(zoomIn.event.defaultPrevented).toBe(true);
+  expect(bubbled).not.toHaveBeenCalled();
+  expect(zoomText.textContent).toBe('120%');
+  // deltaY 为 0 时仍拦住默认行为与冒泡，但不修改缩放比例。
+  const zero = send({ deltaY: 0, ...modify });
+  expect(zero.event.defaultPrevented).toBe(true);
+  expect(bubbled).not.toHaveBeenCalled();
+  expect(zoomText.textContent).toBe('120%');
+  // 未按 Ctrl/⌘ 的普通滚轮继续冒泡交给外层滚动。
+  const normal = send({ deltaY: 100 });
+  expect(normal.event.defaultPrevented).toBe(false);
+  expect(bubbled).toHaveBeenCalledTimes(1);
+  expect(zoomText.textContent).toBe('120%');
+});
+
+it('同一代码块反复切换 Mermaid 与普通语言不会累积布局监听器', () => {
+  const { editor, dom } = setup('```js\nconst a = 1\n```');
+  const wrap = dom.querySelector<HTMLElement>('.code-block-wrap')!;
+  const active = new Set<EventListenerOrEventListenerObject>();
+  const add = EventTarget.prototype.addEventListener.bind(wrap);
+  const remove = EventTarget.prototype.removeEventListener.bind(wrap);
+  wrap.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean) => {
+    if (type === 'blue-diagram-layout' && listener) active.add(listener);
+    add(type, listener, options);
+  }) as typeof wrap.addEventListener;
+  wrap.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, options?: EventListenerOptions | boolean) => {
+    if (type === 'blue-diagram-layout' && listener) active.delete(listener);
+    remove(type, listener, options);
+  }) as typeof wrap.removeEventListener;
+  for (let round = 0; round < 3; round++) {
+    editor.commands.updateAttributes('codeBlock', { language: 'mermaid' });
+    expect(active.size).toBe(1);
+    editor.commands.updateAttributes('codeBlock', { language: 'plaintext' });
+    expect(active.size).toBe(0);
+  }
+});
+
+// jsdom 不计算布局，手动给定预览区可用宽度并去掉内边距，让适宽比例按真实容器计算。
+function sizePreview(dom: HTMLElement) {
+  const preview = dom.querySelector<HTMLElement>('.blue-diagram')!;
+  Object.defineProperties(preview, {
+    clientWidth: { value: 600, configurable: true },
+    clientHeight: { value: 100, configurable: true },
+  });
+  preview.style.padding = '0px';
+  return preview;
+}
+
+async function wideSetup(width = 12000) {
+  const ctx = setup();
+  ctx.render.mockResolvedValue({ ok: true, frame: { ...frame, width, height: 1000 } });
+  const preview = sizePreview(ctx.dom);
+  await vi.advanceTimersByTimeAsync(0);
+  const zoomValue = ctx.dom.querySelector('.blue-diagram-zoom-val')!;
+  const act = (name: 'fit' | 'in' | 'out') => {
+    [...ctx.dom.querySelectorAll<HTMLButtonElement>('.blue-diagram-zoom button')]
+      .find(button => button.dataset.act === name)!.click();
+  };
+  return { ...ctx, preview, zoomValue, act };
+}
+
+it('缩放计算支持传入更小的下限，默认下限仍为 20%', () => {
+  const box = document.createElement('div');
+  expect(clampDiagramZoom(0.05)).toBe(0.2);
+  expect(clampDiagramZoom(0.01, 0.05)).toBe(0.05);
+  expect(diagramScale(box, 100, 0.05)).toBe(0.2);
+  expect(diagramScale(box, 100, 0.05, 0.01)).toBe(0.05);
+  expect(stepDiagramZoom(0.05, -1)).toBe(0.2);
+  expect(stepDiagramZoom(0.05, -1, 0.05)).toBe(0.05);
+  expect(stepDiagramZoom(0.05, 1, 0.05)).toBeCloseTo(0.06);
+});
+
+it('超宽图适宽后点缩小保持比例不反向放大，点放大逐级递增，可一键回到适宽', async () => {
+  const { preview, zoomValue, act } = await wideSetup();
+  expect(zoomValue.textContent).toBe('5%');
+  expect(preview.querySelector('svg')!.style.width).toBe('600px');
+  act('out');
+  expect(zoomValue.textContent).toBe('5%');
+  act('in');
+  expect(zoomValue.textContent).toBe('6%');
+  act('in');
+  expect(zoomValue.textContent).toBe('7%');
+  act('out');
+  expect(zoomValue.textContent).toBe('6%');
+  act('fit');
+  expect(zoomValue.textContent).toBe('5%');
+});
+
+it('适宽不低于 20% 的普通图仍保持 20% 最小缩放', async () => {
+  const { zoomValue, act } = await wideSetup(1000);
+  expect(zoomValue.textContent).toBe('60%');
+  for (let i = 0; i < 12; i++) act('out');
+  expect(zoomValue.textContent).toBe('20%');
+  act('in');
+  expect(zoomValue.textContent).toBe('24%');
+});
+
+it('切换标签或整篇重置时缩放回到适宽，同一标签内改源码保留手动比例', async () => {
+  const { dom, switchTab } = await wideSetup();
+  const zoomText = () => dom.querySelector('.blue-diagram-zoom-val')!.textContent;
+  const act = (name: 'in' | 'out') => {
+    [...dom.querySelectorAll<HTMLButtonElement>('.blue-diagram-zoom button')]
+      .find(button => button.dataset.act === name)!.click();
+  };
+  expect(zoomText()).toBe('5%');
+  act('in');
+  expect(zoomText()).toBe('6%');
+  // 同一标签内只改图表源码：保留手动调好的比例。
+  host.setMarkdown(md.replace('A-->B', 'A-->C'));
+  sizePreview(dom);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(zoomText()).toBe('6%');
+  // 切换到别的标签再载入：回到适宽。
+  switchTab();
+  host.setMarkdown(md);
+  sizePreview(dom);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(zoomText()).toBe('5%');
+  // 同一标签内整篇重置：也回到适宽。
+  act('in');
+  expect(zoomText()).toBe('6%');
+  host.replaceMarkdownUndoable(md);
+  sizePreview(dom);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(zoomText()).toBe('5%');
+});
+
+// 准备可拖拽平移的预览区：在内部子元素上按下才视为拖图内容，并记录指针捕获调用。
+function panEnv() {
+  const ctx = setup();
+  const preview = ctx.dom.querySelector<HTMLElement>('.blue-diagram')!;
+  const target = document.createElement('span');
+  preview.appendChild(target);
+  const captured = new Set<number>();
+  const setPointerCapture = vi.fn((id: number) => { captured.add(id); });
+  const releasePointerCapture = vi.fn((id: number) => { captured.delete(id); });
+  const hasPointerCapture = vi.fn((id: number) => captured.has(id));
+  Object.assign(preview, { setPointerCapture, releasePointerCapture, hasPointerCapture });
+  const pointer = (type: string, on: Element, init: PointerEventInit = {}) => on.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, clientX: 100, clientY: 100, ...init }));
+  const click = (init: MouseEventInit = {}) => preview.dispatchEvent(
+    new MouseEvent('click', { bubbles: true, clientX: 100, clientY: 100, ...init }));
+  return { ...ctx, preview, target, captured, setPointerCapture, releasePointerCapture, hasPointerCapture, pointer, click };
+}
+
+it('拖拽超过 5px 松手后的 click 被吞掉不进入编辑，再次单击正常进入；不同 pointerId 的事件被忽略', () => {
+  const env = panEnv();
+  const { preview, target, pre, pointer, click } = env;
+  pointer('pointerdown', target, { pointerId: 7 });
+  // 其它指针的移动与松手不影响当前拖拽。
+  pointer('pointermove', preview, { pointerId: 8, clientX: 140 });
+  expect(env.setPointerCapture).not.toHaveBeenCalled();
+  pointer('pointermove', preview, { pointerId: 7, clientX: 140 });
+  expect(env.setPointerCapture).toHaveBeenCalledWith(7);
+  pointer('pointerup', preview, { pointerId: 8, clientX: 140 });
+  expect(env.releasePointerCapture).not.toHaveBeenCalled();
+  pointer('pointerup', preview, { pointerId: 7, clientX: 140 });
+  expect(env.releasePointerCapture).toHaveBeenCalledWith(7);
+  // 松手后补发的 lostpointercapture 不能清掉刚设置的 click 抑制。
+  pointer('lostpointercapture', preview, { pointerId: 7 });
+  click();
+  expect(pre.hidden).toBe(true);
+  // 新的一次普通单击仍正常进入源码编辑。
+  pointer('pointerdown', target, { pointerId: 7 });
+  click();
+  expect(pre.hidden).toBe(false);
+});
+
+it.each(['pointercancel', 'lostpointercapture'] as const)(
+  '拖拽中触发 %s 会结束拖拽并释放捕获，之后普通单击仍可进入源码编辑', async cancel => {
+    const env = panEnv();
+    const { preview, target, pre, pointer, click } = env;
+    pointer('pointerdown', target);
+    pointer('pointermove', preview, { clientX: 140 });
+    expect(env.setPointerCapture).toHaveBeenCalledWith(1);
+    pointer(cancel, preview);
+    expect(env.releasePointerCapture).toHaveBeenCalledWith(1);
+    click();
+    expect(pre.hidden).toBe(false);
+  });
+
+it('拖拽中窗口失焦会结束拖拽并释放捕获，不残留按下状态', () => {
+  const env = panEnv();
+  const { preview, target, pre, pointer, click } = env;
+  pointer('pointerdown', target);
+  pointer('pointermove', preview, { clientX: 140 });
+  expect(env.setPointerCapture).toHaveBeenCalledWith(1);
+  window.dispatchEvent(new Event('blur'));
+  expect(env.releasePointerCapture).toHaveBeenCalledWith(1);
+  // 失焦收尾不会触发 click 抑制，回到窗口后的普通单击直接进入编辑。
+  click();
+  expect(pre.hidden).toBe(false);
+  // 已结束的拖拽收不到后续 pointerup，也不会抛错或改变状态。
+  expect(() => pointer('pointerup', preview)).not.toThrow();
 });

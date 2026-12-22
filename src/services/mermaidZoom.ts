@@ -2,13 +2,13 @@
 
 export type DiagramZoom = number | 'fit';
 
-const MIN_SCALE = 0.2;
+export const MIN_SCALE = 0.2;
 const MAX_SCALE = 4;
 const STEP = 1.2;
 
 /** 按容器可用宽度算比例：fit 只缩小不放大，手动档位直接返回给定值并夹在上下限内。 */
-export function diagramScale(box: HTMLElement, width: number, zoom: DiagramZoom): number {
-  if (zoom !== 'fit') return Math.min(MAX_SCALE, Math.max(MIN_SCALE, zoom));
+export function diagramScale(box: HTMLElement, width: number, zoom: DiagramZoom, minScale = MIN_SCALE): number {
+  if (zoom !== 'fit') return Math.min(MAX_SCALE, Math.max(minScale, zoom));
   const style = getComputedStyle(box);
   const avail = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
   return avail > 0 ? Math.min(1, avail / width) : 1;
@@ -25,10 +25,10 @@ export function applyDiagramScale(svg: Element, width: number, height: number, s
 }
 
 /** 以当前生效比例（fit 或手动档）为基准缩放一步。 */
-export function stepDiagramZoom(current: number, dir: number): number {
-  return clampDiagramZoom(current * (dir > 0 ? STEP : 1 / STEP));
+export function stepDiagramZoom(current: number, dir: number, minScale = MIN_SCALE): number {
+  return clampDiagramZoom(current * (dir > 0 ? STEP : 1 / STEP), minScale);
 }
 
-export function clampDiagramZoom(value: number): number {
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, value));
+export function clampDiagramZoom(value: number, minScale = MIN_SCALE): number {
+  return Math.min(MAX_SCALE, Math.max(minScale, value));
 }

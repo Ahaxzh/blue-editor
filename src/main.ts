@@ -3571,7 +3571,8 @@ function bindEvents(): void {
   window.addEventListener(
     'wheel',
     (e: WheelEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
+      // 图表预览等区域已经自行处理缩放的滚轮事件不再改动正文字号
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
       // 模态弹窗打开时只拦默认页面缩放，避免误改正文大小
       if (document.querySelector('dialog[open]')) {
