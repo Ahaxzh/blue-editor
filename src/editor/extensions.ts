@@ -718,14 +718,10 @@ export const EnhancedCodeBlock = CodeBlock.extend<CodeBlockOptions & DiagramOpti
       copyBtn.type = 'button';
       copyBtn.className = 'code-copy-btn';
       copyBtn.setAttribute('aria-label', '复制代码');
+      copyBtn.title = '复制代码';
+      // 纯图标：成功/失败瞬时切换图标，文字保留在 title 与 aria 上。
       const setCopyState = (state: 'idle' | 'ok' | 'err') => {
-        if (state === 'ok') {
-          copyBtn.innerHTML = `${iconSvg('check', 13)}<span>已复制</span>`;
-        } else if (state === 'err') {
-          copyBtn.innerHTML = `${iconSvg('close', 13)}<span>复制失败</span>`;
-        } else {
-          copyBtn.innerHTML = `${iconSvg('copy', 13)}<span>复制</span>`;
-        }
+        copyBtn.innerHTML = iconSvg(state === 'ok' ? 'check' : state === 'err' ? 'close' : 'copy', 13);
       };
       setCopyState('idle');
 
@@ -913,38 +909,98 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
 interface BreakOptions { getSoftLineBreaks?: () => boolean }
 const breakKey = new PluginKey<{ on: boolean; decorations: DecorationSet }>('lineBreakDisplay');
 
-function breakDecorations(doc: PMNode, from = 0, to = doc.content.size) {
+// 连续徽章/小图段落：只含行内图片与软换行（或纯空白文本），至少两张图才按横排处理。
+function isBadgeRow(node: PMNode): boolean {
+  if (node.type.name !== 'paragraph') return false;
+  let images = 0;
+  for (const child of node.content.content) {
+    if (child.type.name === 'image') images++;
+    else if (child.type.name === 'hardBreak' && child.attrs.soft === true) continue;
+    else if (child.type.name === 'text' && !String(child.text ?? '').trim()) continue;
+    else return false;
+  }
+  return images >= 2;
+}
+
+function blockDecorations(doc: PMNode, join: boolean, from = 0, to = doc.content.size) {
   const items: Decoration[] = [];
   doc.nodesBetween(from, to, (node, pos) => {
-    if (node.type.name === 'hardBreak' && node.attrs.soft === true) {
-      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-soft-joined' }, { join: true }));
-    } else if (node.type.name === 'rawHtmlBlock' && /<details\b/i.test(node.attrs.raw)) {
-      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-details-joined' }, { details: true }));
+    if (node.type.name === 'hardBreak') {
+      if (join && node.attrs.soft === true) {
+        items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-soft-joined' }, { join: true }));
+      }
+    } else if (node.type.name === 'rawHtmlBlock') {
+      if (join && /<details\b/i.test(node.attrs.raw)) {
+        items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-details-joined' }, { details: true }));
+      }
+    } else if (isBadgeRow(node)) {
+      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-img-row' }, { row: true }));
     }
   });
   return items;
 }
 
-function mapBreakDecorations(tr: Transaction, old: DecorationSet) {
+const alignOpen = /^<(div|p)\b[^>]*\balign=["']?center["']?[^>]*>\s*$|^<center\b[^>]*>\s*$/i;
+const alignClose = /^<\/(?:div|p|center)>\s*$/i;
+function alignTag(raw: string): string | undefined {
+  const open = raw.match(alignOpen);
+  if (open) return open[1] ?? 'center';
+  return alignClose.test(raw) ? '' : undefined;
+}
+
+// README 的 <div align="center"> 与 </div> 常被空行拆成两个原始 HTML 块。
+// 浏览器会按未闭合标签把中间内容归入居中区域，这里在编辑器里还原同一语义。
+function alignDecorations(doc: PMNode): DecorationSet {
+  const items: Decoration[] = [];
+  const stack: string[] = [];
+  doc.forEach((node, pos) => {
+    if (node.type.name === 'rawHtmlBlock') {
+      const tag = alignTag(String(node.attrs.raw ?? '').trim());
+      if (tag === undefined) { /* 普通 HTML 块不影响区域 */ }
+      else if (tag) { stack.push(tag); return; }
+      else if (stack.length) { stack.pop(); return; }
+      else return;
+    }
+    if (stack.length) items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-align-center' }));
+  });
+  return DecorationSet.create(doc, items);
+}
+
+const alignKey = new PluginKey<DecorationSet>('htmlAlignRegion');
+export const HtmlAlignRegion = Extension.create({
+  name: 'htmlAlignRegion',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: alignKey,
+      state: {
+        init: (_, state) => alignDecorations(state.doc),
+        apply(tr, prev) { return tr.docChanged ? alignDecorations(tr.doc) : prev; },
+      },
+      props: { decorations: state => alignKey.getState(state) },
+    })];
+  },
+});
+
+function mapBlockDecorations(tr: Transaction, old: DecorationSet, join: boolean) {
   const { doc, mapping } = tr;
-  // 每步的位置先映射到最终文档，扩到完整文本块后再重扫。属性变更可能没有映射范围。
+  // 每步的位置先映射到最终文档，扩到完整文本块（含块本身）后再重扫。属性变更可能没有映射范围。
   const ranges: { from: number; to: number }[] = [];
   mapping.maps.forEach((map, i) => {
     const rest = mapping.slice(i + 1);
     map.forEach((_a, _b, start, end) => {
       const left = doc.resolve(rest.map(start, -1));
       const right = doc.resolve(rest.map(end, 1));
-      ranges.push({ from: left.parent.isTextblock ? left.start() : left.pos, to: right.parent.isTextblock ? right.end() : right.pos });
+      ranges.push({ from: left.parent.isTextblock ? left.before() : left.pos, to: right.parent.isTextblock ? right.after() : right.pos });
     });
   });
   if (!ranges.length || ranges.some(r => r.from > r.to || (!r.from && r.to === doc.content.size))) {
-    return DecorationSet.create(doc, breakDecorations(doc));
+    return DecorationSet.create(doc, blockDecorations(doc, join));
   }
   let mapped = old.map(mapping, doc);
   for (const { from, to } of ranges) {
     if (from === to) continue;
     mapped = mapped.remove(mapped.find(from, to).filter(d => d.from < to && d.to > from));
-    mapped = mapped.add(doc, breakDecorations(doc, from, to));
+    mapped = mapped.add(doc, blockDecorations(doc, join, from, to));
   }
   return mapped;
 }
@@ -962,8 +1018,9 @@ export const LineBreakDisplay = Extension.create<BreakOptions>({
     } }];
   },
   addProseMirrorPlugins() {
+    // on = 保留软换行（默认）。徽章行装饰在两种模式下都需要：preserve 隐藏软换行折行，join 本就同排。
     const initial = (doc: PMNode, on: boolean) => ({
-      on, decorations: on ? DecorationSet.empty : DecorationSet.create(doc, breakDecorations(doc)),
+      on, decorations: DecorationSet.create(doc, blockDecorations(doc, !on)),
     });
     return [new Plugin({
       key: breakKey,
@@ -972,8 +1029,8 @@ export const LineBreakDisplay = Extension.create<BreakOptions>({
         apply(tr, prev) {
           const change = tr.getMeta(breakKey);
           if (change) return initial(tr.doc, change.on);
-          if (prev.on || !tr.docChanged) return prev;
-          return { on: false, decorations: mapBreakDecorations(tr, prev.decorations) };
+          if (!tr.docChanged) return prev;
+          return { on: prev.on, decorations: mapBlockDecorations(tr, prev.decorations, !prev.on) };
         },
       },
       props: {

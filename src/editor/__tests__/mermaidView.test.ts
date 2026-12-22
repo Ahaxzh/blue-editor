@@ -457,7 +457,8 @@ it('空段插入后即使光标坐标没有变化也展开源码，再滚到插�
     const pre = dom.querySelector('pre')!;
     expect(revealed).toContain(pre);
     expect(pre.hidden).toBe(false);
-    expect(dom.querySelector('.blue-diagram-toggle').textContent).toBe('完成');
+    // 图标化后状态语义在 aria-label 上（编辑中 = 完成）。
+    expect(dom.querySelector('.blue-diagram-toggle').getAttribute('aria-label')).toBe('完成');
     expect(editor.view.hasFocus()).toBe(true);
     expect(pre.querySelector('code')!.contains(window.getSelection()!.anchorNode)).toBe(true);
   } finally { HTMLElement.prototype.scrollIntoView = scroll; }
@@ -468,7 +469,7 @@ it.each(['```MeRmAiD', '~~~MERMAID'])('手写 %s 保留拼写并展开', fence =
   const pos = editor.state.selection.from;
   editor.view.someProp('handleTextInput', fn => fn(editor.view, pos, pos, ' ', () => editor.state.tr));
   expect(editor.state.doc.firstChild.attrs.language).toBe(fence.slice(3));
-  expect(dom.querySelector('.blue-diagram-toggle').textContent).toBe('完成');
+  expect(dom.querySelector('.blue-diagram-toggle').getAttribute('aria-label')).toBe('完成');
 });
 it('中文搜索不追加自定义语言，重复选择保持混写和原文', () => {
   const { dom, onChange } = setup();
@@ -491,7 +492,7 @@ it('普通语言互转保留正文，切回时移除所有图表控件', () => {
   const { editor, dom, pre } = setup(md.replace('MeRmAiD', 'text'));
   const text = pre.textContent;
   editor.commands.updateAttributes('codeBlock', { language: 'mermaid' });
-  expect(dom.querySelector('.blue-diagram-toggle')?.textContent).toBe('完成');
+  expect(dom.querySelector('.blue-diagram-toggle')?.getAttribute('aria-label')).toBe('完成');
   editor.commands.updateAttributes('codeBlock', { language: 'plaintext' });
   expect(dom.querySelector('[data-blue-diagram], .blue-diagram')).toBeNull();
   expect(pre.hidden).toBe(false);

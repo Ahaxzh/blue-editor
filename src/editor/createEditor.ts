@@ -19,6 +19,7 @@ import TaskItem from '@tiptap/extension-task-item';
 import {
   Callout,
   EnhancedCodeBlock,
+  HtmlAlignRegion,
   MathBlock,
   MathInline,
   LineBreakDisplay,
@@ -416,13 +417,15 @@ export function createBlueEditor(opts: EditorHostOptions) {
           };
         },
       }).configure({
-        inline: false,
+        // 行内图片：连续徽章/小图能留在同一段落横排，正文大图仍独占一行并可拖拽调宽。
+        inline: true,
         allowBase64: true,
         getDocPath: opts.getDocPath,
       }),
       MathInline,
       MathBlock,
       LineBreakDisplay.configure({ getSoftLineBreaks: opts.getSoftLineBreaks }),
+      HtmlAlignRegion,
       RawHtmlBlock.configure({
         getSoftLineBreaks: opts.getSoftLineBreaks,
         getDocPath: opts.getDocPath,

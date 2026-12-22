@@ -140,9 +140,14 @@ describe('H01 异步图片', () => {
   it.each([false, true])('插图位置跟随前文修改，后来选中的第二段和选区保持不变，拖放为 %s', async drop => {
     const { host, view, complete } = await pendingImage(drop);
     view.dispatch(view.state.tr.insertText('前', 1));
-    host.editor.commands.setTextSelection({ from: 6, to: 12 });
+    // 行内图片跟文字同段：选区改成动态定位第二段，避免依赖具体位置。
+    let second = { from: 0, to: 0 };
+    host.editor.state.doc.descendants((node, pos) => {
+      if (node.isTextblock && node.textContent === '第二段要保留') second = { from: pos + 1, to: pos + 1 + node.content.size };
+    });
+    host.editor.commands.setTextSelection(second);
     expect(await complete()).toBe(true);
-    expect(host.getMarkdown()).toBe('前甲\n\n![猫.png](assets/cat.png)\n\n乙\n\n第二段要保留\n');
+    expect(host.getMarkdown()).toBe('前甲![猫.png](assets/cat.png)乙\n\n第二段要保留\n');
     const { from, to } = view.state.selection;
     expect(view.state.doc.textBetween(from, to)).toBe('第二段要保留');
   });
@@ -229,7 +234,8 @@ it('H03 表格图片、换行、竖线重载后保持行列和内容', () => {
   const rows = view.dom.querySelectorAll('tr');
   expect(rows).toHaveLength(3);
   for (const row of rows) expect(row.children).toHaveLength(2);
-  expect(rows[1].querySelector('img')?.alt).toBe('猫');
+  const cellImg = rows[1].querySelector('img[src]') as HTMLImageElement | null;
+  expect(cellImg?.alt).toBe('猫');
   expect(rows[2].querySelectorAll('br')).toHaveLength(1);
   expect(rows[2].lastElementChild?.textContent).toBe('丙|丁');
   expect(host.getMarkdown()).toBe(saved);
