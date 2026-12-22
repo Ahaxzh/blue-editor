@@ -202,6 +202,12 @@ The older version included heavier features such as ECharts and Pandoc-based aca
 
 </details>
 
+## Contributors
+
+- **[@Ahaxzh](https://github.com/Ahaxzh)**: contributed through PR #18 — inline centered layout for plain Markdown badges, fit-to-width zoom and drag-to-pan for Mermaid diagrams, and a fix for the stray outline when a document opens with a centered HTML block.
+
+Issues and pull requests are always welcome.
+
 ## License
 
 MIT © betterblue
