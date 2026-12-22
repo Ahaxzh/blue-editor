@@ -43,7 +43,7 @@
   </svg>
   <header class="mast">
     <a class="brand" href="#top"><img src="./assets/app-icon.svg" alt="" width="39" height="39">Blue Editor</a>
-    <nav aria-label="主导航"><a href="#try">在线试写</a><a href="#features">主要功能</a><a href="#speed">性能对比</a><a href="#philosophy">设计理念</a><a href="#download">下载安装</a></nav>
+    <nav aria-label="主导航"><a href="#try">在线试写</a><a href="#features">主要功能</a><a href="#speed">性能对比</a><a href="#philosophy">设计理念</a><a href="#roadmap">后续计划</a><a href="#download">下载安装</a></nav>
     <div class="tools">
       <div id="palette" role="group" aria-label="切换皮肤"></div>
       <a class="repo" aria-label="GitHub 仓库" href="https://github.com/betterblueblue/blue-editor"><svg><use href="#github"/></svg><span>GitHub</span></a>
@@ -135,6 +135,21 @@
         </article>
       </div>
     </section>
+    <section class="section" id="roadmap">
+      <h2>后续计划与需求征集</h2>
+      <div class="roadmap-card">
+        <p>近期高频迭代已把主力 AI 编程工具的每周 token 限额用得差不多了，<strong>v1.9.7 之后的新功能计划在 12 月 27 日起</strong>按反馈热度陆续更新。这几天依然持续收集大家的使用反馈与新想法，影响正常使用的问题也会及时排查处理。</p>
+        <ul class="roadmap-list">
+          <li><strong>外部文件与左侧目录树自动刷新</strong>：切回窗口静默同步，配合 AI 工具改稿更顺手</li>
+          <li><strong>调用本机 PicGo 等图床服务</strong>：默认保持纯本地，按需启用自动上传图片</li>
+          <li><strong>调用本机 Pandoc 导出更多格式</strong>：检测到本机已安装时直接支持 EPUB 等格式</li>
+        </ul>
+        <div class="roadmap-actions">
+          <a class="primary" href="https://github.com/betterblueblue/blue-editor/issues">去 GitHub 提需求 ↗</a>
+          <a href="https://github.com/betterblueblue/blue-editor/blob/main/ROADMAP.md">查看完整路线图 ↗</a>
+        </div>
+      </div>
+    </section>
     <section class="section" id="download">
       <div class="release"><h2>下载 Blue Editor</h2><a href="https://github.com/betterblueblue/blue-editor/releases/latest"><span id="version">v1.9.3</span> · <time>2026-12-21</time> 发布 ↗</a></div>
       <div class="packages">
@@ -152,7 +167,7 @@
       </div>
     </section>
   </main>
-  <footer><span>Blue Editor　© betterblue</span><a href="https://github.com/betterblueblue/blue-editor/releases">更新日志 ↗</a><a href="#top">回到顶部 ↑</a></footer>
+  <footer><span>Blue Editor　© betterblue</span><a href="https://github.com/betterblueblue/blue-editor/releases">更新日志 ↗</a><a href="https://github.com/betterblueblue/blue-editor/blob/main/ROADMAP.md">后续计划 ↗</a><a href="#top">回到顶部 ↑</a></footer>
   <div id="notice" role="status"></div>
   <dialog><form method="dialog"><button>关闭</button></form><label>请手动复制安装命令<textarea readonly rows="5"></textarea></label></dialog>
 </body>

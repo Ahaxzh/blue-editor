@@ -72,9 +72,14 @@
       <aside id="sidebar">
         <div class="workspace-head">
           <span id="workspace-dir" title="">未打开文件夹</span>
-          <button id="btn-open-folder" type="button" class="icon-btn" title="打开文件夹" aria-label="打开文件夹">
-            <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8z"/></svg>
-          </button>
+          <div class="workspace-head-actions">
+            <button id="btn-close-folder" type="button" class="icon-btn hidden" title="关闭当前文件夹" aria-label="关闭当前文件夹">
+              <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v3M3 19l3-8h11"/><path d="m16.5 15.5 4 4m0-4-4 4"/></svg>
+            </button>
+            <button id="btn-open-folder" type="button" class="icon-btn" title="打开文件夹" aria-label="打开文件夹">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8z"/></svg>
+            </button>
+          </div>
         </div>
         <div class="sidebar-tabs" role="tablist" aria-label="侧栏内容">
           <button type="button" class="stab active" data-pane="files" role="tab" aria-selected="true">文件</button>

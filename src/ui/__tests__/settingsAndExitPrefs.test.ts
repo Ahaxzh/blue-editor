@@ -482,7 +482,7 @@ describe('关闭最后一个标签页直接退出', () => {
     expect($<HTMLDialogElement>('confirm-dialog').open).toBe(false);
     expect(document.querySelectorAll('.tab-item')).toHaveLength(0);
     expect($('tabbar').textContent).not.toContain('未命名.md');
-    expect(saveSession).toHaveBeenCalledWith({ workspaceDir: '/notes', files: [], activePath: null });
+    expect(saveSession).toHaveBeenCalledWith({ workspaceDir: null, files: [], activePath: null });
     expect(order).toEqual(['session', 'destroy']);
   });
 

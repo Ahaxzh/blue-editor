@@ -49,6 +49,7 @@ import {
 } from './ui/externalSync';
 import {
   bindFileTreeEvents,
+  closeWorkspaceDir,
   deleteTreeItem,
   getSelectedTree,
   getWorkspaceDir,
@@ -59,6 +60,7 @@ import {
   refreshFileTree,
   setWorkspaceDir,
   startInlineTreeRename,
+  syncWorkspaceEmptyState,
   type FileTreeDeps,
 } from './ui/fileTree';
 import {
@@ -118,7 +120,7 @@ import {
 } from './ui/updateDialog';
 import { initNativeFileDrop } from './ui/nativeFileDrop';
 import { presentToast } from './ui/projectShare';
-import { basename, dirname, isSamePath, isSameWindowsExternalPath, resolveLocalPath } from './ui/paths';
+import { basename, isSamePath, isSameWindowsExternalPath, resolveLocalPath } from './ui/paths';
 import type { DocTab as BaseTab } from './ui/types';
 import { deferToDialog, sourcePlainText, sourceSelectionText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
@@ -161,6 +163,30 @@ function onSessionChange(): void {
   sessionSaver.schedule(normalizeSession({
     workspaceDir: getWorkspaceDir(), files: sessionFilesSnapshot(), activePath: getActiveTab()?.path,
   }));
+}
+
+/**
+ * 后台旧会话恢复尚未完成就被退出打断时，合并当前仍打开的标签（排除后台期间已手动关闭的路径）
+ * 与尚未恢复完成、未被用户关闭的原会话历史文件：保持原会话顺序并按路径去重，不能丢掉没来得及恢复的历史标签。
+ */
+function interruptedSessionFilesSnapshot(previous: LastSession, outcomes: ReadOutcomes, closed: string[]): (string | null)[] {
+  const tabPaths = tabs
+    .filter(tab => !tab.path || !closed.some(path => sameExternalPath(path, tab.path)))
+    .map(tab => tab.path);
+  const pending = previous.files.filter(path =>
+    !tabPaths.some(tabPath => sameExternalPath(tabPath, path)) &&
+    !closed.some(closedPath => sameExternalPath(closedPath, path)) &&
+    outcomes.get(path) !== 'not_found');
+  const merged: (string | null)[] = [];
+  const add = (path: string | null) => {
+    if (!merged.some(existing => existing === path || sameExternalPath(existing, path))) merged.push(path);
+  };
+  for (const path of previous.files) {
+    if (tabPaths.some(tabPath => sameExternalPath(tabPath, path)) || pending.some(p => sameExternalPath(p, path))) add(path);
+  }
+  for (const path of tabPaths) if (path) add(path);
+  for (const path of tabPaths) if (!path) add(path);
+  return merged;
 }
 
 /**
@@ -396,11 +422,16 @@ interface BackgroundRestorePlan {
   previous: LastSession;
   externalOpened: boolean;
   startupOutcomes: ReadOutcomes;
+  /** 后台恢复中已尝试读取的历史文件结果，退出前保存会话时据此保留尚未恢复的路径 */
+  historyOutcomes: ReadOutcomes;
   /** 本次启动恢复期间用户手动关闭过的路径；取消退出后重启恢复时原样保留，避免已关历史页复活 */
   closedDuringBackground: string[];
 }
 let backgroundRestore: BackgroundRestoreState | null = null;
-let holdWorkspaceAutoSwitch = false;
+/** 用户在本次启动期间是否亲手切换过侧栏页签（包括不写入偏好的 Ctrl+Shift+F、命令面板等入口） */
+let userChangedSidebarPane = false;
+/** 用户在本次启动期间是否亲手打开或关闭过工作区文件夹：迟到或收尾时的后台旧目录与页签都不再覆盖 */
+let workspaceUserManaged = false;
 /** 退出被取消或窗口关闭失败时，按原计划重新接上被中断的后台恢复，避免会话保存器永久暂停 */
 let backgroundPlan: BackgroundRestorePlan | null = null;
 let backgroundInterruptedByExit = false;
@@ -866,6 +897,7 @@ initFileTree({
   retainWatch,
   releaseWatch,
   revealSearchHit: (term, line) => revealSearchHit(term, line, usesSource() ? getCurrentMarkdown() : getActiveTab()?.content ?? ''),
+  onUserWorkspaceChange: () => { workspaceUserManaged = true; },
 } satisfies FileTreeDeps);
 
 initFindAndCmd({
@@ -1376,8 +1408,15 @@ function toggleSidebar(force?: boolean, persist = true): void {
   syncBootCache();
 }
 
-function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
-  const { persist = false, autoFocus = true } = opts;
+/** 当前展示的侧栏页签：由 switchSidebarPane 维护，用于单文件打开时判断是否停在「文件」页 */
+let currentSidebarPane: SidebarPane = 'files';
+/** byUser 标记用户亲手切页（即使 persist 为 false），用于区分系统自动切页与用户主动切页 */
+type SidebarSwitchOptions = SidebarOptions & { byUser?: boolean };
+
+function switchSidebarPane(pane: SidebarPane, opts: SidebarSwitchOptions = {}): void {
+  const { persist = false, autoFocus = true, byUser = false } = opts;
+  currentSidebarPane = pane;
+  if (byUser || persist === true) userChangedSidebarPane = true;
   if (persist === true) {
     settings.sidebarPane = pane;
     void bridge.settingsSet({ sidebarPane: pane });
@@ -1393,6 +1432,17 @@ function switchSidebarPane(pane: SidebarPane, opts: SidebarOptions = {}): void {
   $('pane-search').classList.toggle('hidden', pane !== 'search');
   if (pane === 'outline') renderOutline();
   if (pane === 'search' && autoFocus) $<HTMLInputElement>('ws-search-input').focus();
+}
+
+/**
+ * 无目录打开单文件时的轻量引导：若侧栏正停在「文件」页，就临时改看「大纲」。
+ * 不写入用户偏好，不改变侧栏显隐、沉浸态与首帧缓存；原本在「搜索」或已手动切走时不打扰。
+ * 后台恢复期间或恢复收尾加载历史/草稿时，只要用户主动切过页签，就绝不再自动切回「大纲」。
+ */
+function preferOutlineForSingleFile(opts: { fromRestore?: boolean } = {}): void {
+  if (hasWorkspaceDir() || currentSidebarPane !== 'files') return;
+  if (userChangedSidebarPane && (opts.fromRestore || backgroundRestore?.pending || restoringDrafts)) return;
+  switchSidebarPane('outline', { persist: false, autoFocus: false });
 }
 
 // ---------- 标签页管理 ----------
@@ -1758,12 +1808,9 @@ function activateTab(id: string, opts?: ActivateTabOpts): void {
     } else if (tab.encoding !== 'utf8') {
       showToast('为保留原文件编码，已暂停自动保存。手动保存时可确认转换。');
     }
-    const dir = dirname(tab.path);
-    if (!hasWorkspaceDir()) {
-      // 后台恢复旧工作区期间先不抢占目录，等后台结束后再按需回退到当前文件所在目录
-      if (!holdWorkspaceAutoSwitch) void setWorkspaceDir(dir);
-    } else highlightCurrentInTree();
+    if (hasWorkspaceDir()) highlightCurrentInTree();
   }
+  if (!hasWorkspaceDir()) syncWorkspaceEmptyState();
   onSessionChange();
 }
 
@@ -2041,6 +2088,7 @@ async function openFileByPath(
   let outcome: ExternalOpenOutcome = 'failed';
   const done = (value: DocTab | null, why: ExternalOpenOutcome): DocTab | null => {
     outcome = why;
+    if (why === 'opened' && value && getActiveTab() === value) preferOutlineForSingleFile();
     return value;
   };
   // 用户主动打开/切换别的页面会递增 userNavSeq；系统关页切邻页只改 activationSeq
@@ -2267,7 +2315,9 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
   if (!flushSplit()) return;
   isClosingWindow = true;
   const winDesktop = isWindowsDesktop();
-  // 后台旧会话恢复尚未完成就退出：丢弃迟到结果，且会话保存器保持暂停，绝不覆盖原有完整会话
+  // 后台旧会话恢复尚未完成就退出：记下原恢复计划；若用户期间亲手改过工作区，退出前要把当前会话安全写回
+  const interruptedRestorePlan = backgroundRestore?.pending || backgroundInterruptedByExit ? backgroundPlan : null;
+  // 丢弃迟到结果，且会话保存器保持暂停，避免残缺标签覆盖原有完整会话
   cancelBackgroundRestore('closing');
   $('shell').inert = true;
   tabs.forEach(stopAuto);
@@ -2320,6 +2370,23 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
     flushEditorFontSizeSave();
     flushEditorLineHeightSave();
     await flushSessionSave();
+    // 后台旧会话恢复被打断但用户已亲手关闭/更换文件夹：按用户最新选择保存一次，
+    // 同时完整保留还没来得及恢复的原会话历史文件，避免下次启动复活旧目录或丢掉历史标签
+    if (interruptedRestorePlan && workspaceUserManaged) {
+      const session = normalizeSession({
+        workspaceDir: getWorkspaceDir(),
+        files: interruptedSessionFilesSnapshot(
+          interruptedRestorePlan.previous, interruptedRestorePlan.historyOutcomes, interruptedRestorePlan.closedDuringBackground),
+        activePath: getActiveTab()?.path,
+      });
+      try {
+        const revision = settingRevision;
+        const saved = await bridge.sessionSave(session);
+        if (saved && revision === settingRevision) settings.lastSession = session;
+      } catch (err) {
+        console.warn('退出前保存会话失败', err);
+      }
+    }
     await bridge.flushSettings();
     if (install) {
       installing = true;
@@ -2567,8 +2634,11 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
   if (oldSnapshotFailed) showToast(`已保存「${tab.title}」，${result.snapshotStatus === 'failed' ? '新旧文件均未能留档' : '原文件未能留档'}`);
   else if (result?.snapshotStatus === 'failed') showToast(`「${tab.title}」正文已保存，时光机留档失败，关闭时会重试`);
   else showToast(tab.dirty ? `已保存「${tab.title}」的上一版，新改动尚未保存` : `已保存 ${tab.title}`);
-  if (!hasWorkspaceDir()) void setWorkspaceDir(dirname(targetPath));
-  else void refreshFileTree(targetPath);
+  if (!hasWorkspaceDir()) {
+    syncWorkspaceEmptyState();
+    // 首次保存或另存为拿到真实路径后，按单文件规则临时切到「大纲」（不写偏好、不强行展开隐藏侧栏）
+    if (oldPath !== targetPath) preferOutlineForSingleFile();
+  } else void refreshFileTree(targetPath);
   if (trigger === 'save-as' || oldPath !== targetPath) onSessionChange();
   return !tab.dirty;
 }
@@ -3196,9 +3266,16 @@ async function pickAndOpenFile(): Promise<void> {
 }
 
 async function openWorkspaceFolder(dir: string, { persist }: { persist: boolean }): Promise<void> {
+  workspaceUserManaged = true;
   toggleSidebar(true, persist);
-  switchSidebarPane('files', { persist, autoFocus: false });
+  switchSidebarPane('files', { persist, autoFocus: false, byUser: true });
   await setWorkspaceDir(dir);
+}
+
+function closeCurrentFolder(): void {
+  const hadWorkspace = hasWorkspaceDir();
+  closeWorkspaceDir();
+  showToast(hadWorkspace ? '已关闭当前文件夹' : '当前未打开文件夹');
 }
 
 async function pickAndOpenFolder(): Promise<void> {
@@ -3274,6 +3351,7 @@ function bindEvents(): void {
 
   $('btn-open-file').addEventListener('click', () => void pickAndOpenFile());
   $('btn-open-folder').addEventListener('click', () => void pickAndOpenFolder());
+  $('btn-close-folder').addEventListener('click', () => closeCurrentFolder());
 
   const sidebarTabs = [...document.querySelectorAll<HTMLElement>('.stab')];
   sidebarTabs.forEach((btn, index) => {
@@ -3343,6 +3421,7 @@ function bindEvents(): void {
       const last = opened[opened.length - 1];
       if (last && tabs.includes(last) && !isClosingWindow && !isComposing()) {
         const activated = await activateTabInteractive(last.id);
+        if (activated && getActiveTab() === last) preferOutlineForSingleFile();
         if (!activated && tabs.length) renderTabBar();
       } else if (opened.length) renderTabBar();
     }, true);
@@ -3614,7 +3693,7 @@ function bindEvents(): void {
     } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       toggleSidebar(true, false);
-      switchSidebarPane('search', { persist: false, autoFocus: true });
+      switchSidebarPane('search', { persist: false, autoFocus: true, byUser: true });
     } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
       // 编辑区外 Ctrl+B 切换侧栏（编辑区内留给加粗）
       if (!document.activeElement?.closest('.ProseMirror')) {
@@ -3724,6 +3803,7 @@ function replaceStartupWelcomeWithHistory(previous: LastSession): void {
   void releaseWatch(welcome.path);
   isolateEditorDuringSwitch();
   activateTab(target.id);
+  if (target.path && getActiveTab() === target) preferOutlineForSingleFile({ fromRestore: true });
 }
 
 function cancelBackgroundRestore(reason: BackgroundCancelReason): void {
@@ -3753,7 +3833,6 @@ function resumeBackgroundAfterCancelledExit(): void {
     sessionSaver.resume(null);
     return;
   }
-  holdWorkspaceAutoSwitch = !hasWorkspaceDir();
   // 取消退出后沿用原计划及其“用户手动关闭过的路径”，已关掉的历史标签不会复活
   startBackgroundRestore(plan.previous, [], plan.externalOpened, plan.startupOutcomes, plan.closedDuringBackground);
 }
@@ -3776,17 +3855,19 @@ function startBackgroundRestore(
   closedPaths: string[] = [],
 ): void {
   const closedDuringBackground = closedPaths;
-  backgroundPlan = { previous, externalOpened, startupOutcomes, closedDuringBackground };
+  const historyOutcomes: ReadOutcomes = new Map(startupOutcomes);
+  backgroundPlan = { previous, externalOpened, startupOutcomes, historyOutcomes, closedDuringBackground };
   pendingHistoryPaths = [];
   restoreOrderPaths = [];
   backgroundInterruptedByExit = false;
   const results: ReadResult<unknown>[] = [...startupResults];
-  const historyOutcomes = new Map(startupOutcomes);
   let cancelled = false;
   let cancelReason: BackgroundCancelReason | null = null;
   let started = false;
   let finished = false;
   let cancelSchedule: (() => void) | null = null;
+  /** 本次后台恢复是否真正应用了旧工作区目录（用户手动管理过或中途关闭文件夹都按未恢复处理） */
+  let workspaceRestoredByBackground = false;
 
   const finalize = async (): Promise<void> => {
     if (finished) return;
@@ -3794,7 +3875,6 @@ function startBackgroundRestore(
     cancelSchedule?.();
     state.pending = false;
     if (backgroundRestore === state) backgroundRestore = null;
-    holdWorkspaceAutoSwitch = false;
     const closing = cancelReason === 'closing' || isClosingWindow;
     // 已开始退出：会话保存器保持暂停，绝不把残缺标签写回原会话文件；保留计划以便退出被取消时接回
     if (closing) return;
@@ -3803,10 +3883,10 @@ function startBackgroundRestore(
     if (cancelReason !== 'restore-off') {
       retainUnreadHistory(previous, historyOutcomes, closedDuringBackground);
     }
-    if (!hasWorkspaceDir()) {
-      const active = getActiveTab();
-      if (active?.path) void setWorkspaceDir(dirname(active.path));
-      else void refreshFileTree();
+    if (!hasWorkspaceDir()) void refreshFileTree();
+    // 旧工作区由后台成功恢复、且用户期间没动过侧栏页签与文件夹：还原用户原本记住的侧栏页签
+    if (workspaceRestoredByBackground && hasWorkspaceDir() && !userChangedSidebarPane && !workspaceUserManaged) {
+      switchSidebarPane(normalizeSidebarPane(settings.sidebarPane), { persist: false, autoFocus: false });
     }
     if (cancelReason !== 'restore-off') replaceStartupWelcomeWithHistory(previous);
     sessionSaver.resume(settingRevision ? null : previous);
@@ -3839,7 +3919,7 @@ function startBackgroundRestore(
       try {
         if (isClosingWindow) { cancelled = true; cancelReason ??= 'closing'; backgroundInterruptedByExit = true; return; }
         if (settings.restoreSession !== true) { cancelled = true; cancelReason ??= 'restore-off'; return; }
-        if (previous.workspaceDir && !hasWorkspaceDir()) {
+        if (previous.workspaceDir && !hasWorkspaceDir() && !workspaceUserManaged) {
           const result = await restoreWorkspaceDir(previous.workspaceDir);
           if (cancelled || isClosingWindow || settings.restoreSession !== true) {
             if (!cancelled) {
@@ -3849,6 +3929,8 @@ function startBackgroundRestore(
             if (cancelReason === 'closing') backgroundInterruptedByExit = true;
             return;
           }
+          workspaceRestoredByBackground = result.status === 'ok' && !workspaceUserManaged &&
+            hasWorkspaceDir() && isSamePath(getWorkspaceDir(), previous.workspaceDir);
           results.push(result);
         }
         if (cancelled || isClosingWindow) {
@@ -4059,7 +4141,6 @@ async function startStartupWithFiles(startupFiles: string[]): Promise<boolean> {
   const previous = isSessionOwner && settings.restoreSession === true && settings.lastSession
     ? normalizeSession(settings.lastSession) : null;
   const restorePending = !!previous && settings.restoreSession === true;
-  if (restorePending) holdWorkspaceAutoSwitch = true;
   const outcomes: ReadOutcomes = new Map();
   const results: ReadResult<unknown>[] = [];
   pendingExternalFiles.unshift(...startupFiles);
@@ -4086,11 +4167,14 @@ async function startStartupWithFiles(startupFiles: string[]): Promise<boolean> {
     }
   });
   const target = chooseActiveTab(tabs, external);
-  if (target) await activateTabInteractive(target.id);
-  else {
+  if (target) {
+    await activateTabInteractive(target.id);
+    if (target.path && getActiveTab() === target) preferOutlineForSingleFile();
+  } else {
     const welcome = createTab({ title: '欢迎体验.md', content: WELCOME_MD });
     if (restorePending) startupWelcomeTab = welcome;
   }
+  if (!hasWorkspaceDir()) void refreshFileTree();
   const externalOpened = !!external;
   if (!restorePending) {
     sessionSaver.resume(settingRevision ? null : previous);
@@ -4153,6 +4237,7 @@ async function restoreStartup(startupFiles: string[]): Promise<boolean> {
   const target = chooseActiveTab(tabs, external, previous?.activePath);
   if (target) await activateTabInteractive(target.id);
   else createTab({ title: '欢迎体验.md', content: WELCOME_MD });
+  if (target?.path && getActiveTab() === target) preferOutlineForSingleFile();
   if (!hasWorkspaceDir()) void refreshFileTree();
   showRestoreNotes(results);
 
@@ -4237,7 +4322,11 @@ async function recoverDraftsInner(): Promise<void> {
     queueDraft(tab, id => bridge.draftSave(id, tab.path, draft.content, tab.diskFingerprint));
     await tab.draftQueue;
   }
-  if (last) { await activateTabInteractive(last.id); renderTabBar(); }
+  if (last) {
+    await activateTabInteractive(last.id);
+    if (getActiveTab() === last) preferOutlineForSingleFile({ fromRestore: true });
+    renderTabBar();
+  }
 }
 
 async function bootstrap(): Promise<void> {
