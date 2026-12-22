@@ -119,7 +119,7 @@
       <div class="philosophy-grid">
         <article>
           <h3>为什么从 Electron 换成 Tauri 2</h3>
-          <p>最早的 v0.5.x 用 Electron 和 Vditor 写成，安装包超过 110 MB，打开稍长的文档容易卡顿。换成 Tauri 2、系统自带 WebView 和 ProseMirror 后，安装包降到 3.4 MB 左右，响应轻快许多。不同系统间确实会有少量渲染差异，但对免费开源的轻量写作工具来说，这是务实的取舍。</p>
+          <p>最早的 v0.5.x 用 Electron 和 Vditor 写成，安装包超过 110 MB，打开稍长的文档容易卡顿。换成 Tauri 2、系统自带 WebView（Windows 复用 WebView2、macOS 复用 WKWebView，全机共享一份，不用每个软件各塞一份上百 MB 内核）和 ProseMirror 后，安装包降到 3.4 MB 左右，响应轻快许多。不同系统间确实会有少量渲染差异，但对免费开源的轻量写作工具来说，这是务实的取舍。</p>
         </article>
         <article>
           <h3>和 Typora 有什么区别</h3>

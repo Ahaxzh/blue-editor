@@ -73,7 +73,7 @@ Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写�
 
 ### 为什么从 Electron 换成 Tauri 2
 
-最早的 v0.5.x 版本就是用 Electron + Vditor 做的。当时安装包超过 110 MB，打开稍长一点的文档就明显卡顿，长期维护一整套内置渲染内核的成本也很高。后来决定推倒重来，换成 Tauri 2 + 系统自带 WebView + ProseMirror，把安装包压到 3.4 MB 左右，打开和写作响应轻快很多。依赖系统 WebView 确实会在不同系统间带来少量渲染差异，但对一个主打轻快、免费开源维护的本地写作工具来说，这是最务实的取舍。
+最早的 v0.5.x 版本就是用 Electron + Vditor 做的。当时安装包超过 110 MB，打开稍长一点的文档就明显卡顿，长期维护一整套内置渲染内核的成本也很高。后来决定推倒重来，换成 Tauri 2 + 系统自带 WebView（Windows 复用 WebView2、macOS 复用 WKWebView，全机共享一份，不用每个软件各塞一份上百 MB 内核）+ ProseMirror，把安装包压到 3.4 MB 左右，打开和写作响应轻快很多。依赖系统 WebView 确实会在不同系统间带来少量渲染差异，但对一个主打轻快、免费开源维护的本地写作工具来说，这是最务实的取舍。
 
 ### 和 Typora 有什么区别
 
@@ -136,6 +136,8 @@ scoop install betterblueblue/blue-editor
 | macOS | Apple Silicon `.dmg` · Intel `.dmg` |
 
 > macOS 版本使用本地临时签名，尚未经过 Apple 公证。首次打开若被系统提示「无法验证开发者」，先尝试打开一次，再到「系统设置 → 隐私与安全性」点击「仍要打开」（或在终端执行 `xattr -cr "/Applications/Blue Editor.app"`）即可；应用内自动更新后无需重新签名。
+
+> Windows 11 与主流 Windows 10 已内置 WebView2 运行时；若使用删掉了 WebView2 的精简版系统，首次安装时会自动提示补装。
 
 ## 常用快捷键
 

@@ -71,7 +71,7 @@ The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物)
 
 ### Why we moved from Electron to Tauri 2
 
-The earliest v0.5.x releases were built with Electron and Vditor. The installer came in at over 110 MB, even moderately long documents felt sluggish to open, and maintaining a full bundled rendering engine over the long run was costly. So we started over with Tauri 2, the system WebView, and ProseMirror. That brought the installer down to about 3.4 MB and made opening files and writing feel much more responsive. Relying on the system WebView does mean a few rendering differences from one system to another, but for a lightweight, free, open-source local writing tool, it is the most practical trade-off.
+The earliest v0.5.x releases were built with Electron and Vditor. The installer came in at over 110 MB, even moderately long documents felt sluggish to open, and maintaining a full bundled rendering engine over the long run was costly. So we started over with Tauri 2, the system WebView (Windows reuses system WebView2 and macOS reuses WKWebView, shared across the OS rather than bundling another 100+ MB Chromium per app), and ProseMirror. That brought the installer down to about 3.4 MB and made opening files and writing feel much more responsive. Relying on the system WebView does mean a few rendering differences from one system to another, but for a lightweight, free, open-source local writing tool, it is the most practical trade-off.
 
 ### How it differs from Typora
 
@@ -134,6 +134,8 @@ Get the latest build from [GitHub Releases](https://github.com/betterblueblue/bl
 | macOS | Apple Silicon `.dmg` · Intel `.dmg` |
 
 > macOS builds are ad-hoc signed and not yet Apple notarized. If Gatekeeper blocks the first launch, try opening the app once and then click **Open Anyway** in **System Settings → Privacy & Security** (or run `xattr -cr "/Applications/Blue Editor.app"` in Terminal). In-app updates do not require re-signing.
+
+> Windows 11 and up-to-date Windows 10 include WebView2 Runtime; on stripped-down Windows builds without it, the installer will prompt to install it once.
 
 ## Keyboard Shortcuts
 
