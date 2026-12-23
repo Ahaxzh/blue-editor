@@ -33,7 +33,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-![Blue Editor v1.3.0 demo: the Open-Book page layout, switching between six redrawn themes, typography overlays, and WYSIWYG writing](docs/screenshots/demo.gif)
+![Blue Editor v1.9.9 demo: the main editor in Porcelain, large Mermaid diagram preview, switching between six themes, Midnight split view, a Pine Ink quote card, and the WeChat 375 px phone preview](docs/screenshots/demo.gif)
 
 ## Features
 
@@ -89,18 +89,21 @@ Blue Editor is a WYSIWYG editor built for everyday writing, and it is not meant 
 
 <table>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="Porcelain · Open-Book page with an article header and a frameless single-layer titlebar"><br><sub>Porcelain · Open-Book page with an article header and a frameless single-layer titlebar</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="Porcelain · centered badges, tip callout, Mermaid flowchart, and table"><br><sub>Porcelain · centered badges, tip callout, Mermaid flowchart, and table</sub></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink with capsule switches in Settings"><br><sub>Six redesigned themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink with capsule switches in Settings</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="Six themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink (warm tea-brown ink with pine-resin amber accents) and the redesigned three-tab Settings dialog"><br><sub>Six themes · Porcelain / Cinnabar / Gazette / Midnight / Basalt / Pine Ink (warm tea-brown ink with pine-resin amber accents) and the redesigned three-tab Settings dialog</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="Midnight · live side-by-side split view"><br><sub>Midnight · live side-by-side split view</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="Midnight · live side-by-side split view with a code block and Mermaid flowchart"><br><sub>Midnight · live side-by-side split view with a code block and Mermaid flowchart</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="Multi-platform publishing · 375px phone-frame live preview and export"><br><sub>Multi-platform publishing · 375px phone-frame live preview and export</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="Pine Ink · 2× resolution quote cards in six styles"><br><sub>Pine Ink · 2× resolution quote cards in six styles</sub></td>
-    <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 interactive feature guide"><br><sub><code>F1</code> · interactive feature guide</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/diagram-viewer.png" alt="Mermaid diagram preview · enlarge a flowchart in a dedicated dialog, zoom, and export as SVG or PNG"><br><sub>Mermaid diagram preview · enlarge a flowchart in a dedicated dialog, zoom, and export as SVG or PNG</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="Pine Ink · warm-ink quote card with six theme styles, ready for 2× HD export"><br><sub>Pine Ink · warm-ink quote card with six theme styles, ready for 2× HD export</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 · nine-card interactive feature guide, including heading-level changes"><br><sub><code>F1</code> · nine-card interactive feature guide, including heading-level changes</sub></td>
   </tr>
 </table>
 

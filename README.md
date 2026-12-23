@@ -33,7 +33,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-![Blue Editor v1.3.0 实机演示：「开卷」书页感界面、六套重绘皮肤切换、排版浮层与所见即所得写作](docs/screenshots/demo.gif)
+![Blue Editor v1.9.9 实机演示：青瓷主编辑、Mermaid 大图预览、六套皮肤切换、深靛分屏、松烟金句卡与公众号 375px 手机预览](docs/screenshots/demo.gif)
 
 ## 核心特性
 
@@ -91,18 +91,21 @@ Blue Editor 是面向日常写作的所见即所得编辑器，不适合拿来�
 
 <table>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="青瓷 Porcelain · 「开卷」书页感纸页、文章题头与无边框单层顶栏"><br><sub>青瓷 Porcelain · 「开卷」书页感纸页、文章题头与无边框单层顶栏</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/hero-editor.png" alt="青瓷 Porcelain · 居中徽章、提示框、Mermaid 流程图与表格"><br><sub>青瓷 Porcelain · 居中徽章、提示框、Mermaid 流程图与表格</sub></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="六套重绘皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟与胶囊开关设置"><br><sub>六套重绘皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟与胶囊开关设置</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/themes-gallery.png" alt="六套皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟 Pine Ink（茶褐暖墨、松脂琥珀）与新版三页签设置中心"><br><sub>六套皮肤 · 青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟 Pine Ink（茶褐暖墨、松脂琥珀）与新版三页签设置中心</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="深靛 Midnight · 左右实时对照分屏"><br><sub>深靛 Midnight · 左右实时对照分屏</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/dark-split.png" alt="深靛 Midnight · 左右实时对照分屏，含代码块与 Mermaid 流程图"><br><sub>深靛 Midnight · 左右实时对照分屏，含代码块与 Mermaid 流程图</sub></td>
     <td width="50%" align="center"><img src="docs/screenshots/publish-workbench.png" alt="一稿多发 · 手机框 375px 实时预览与导出"><br><sub>一稿多发 · 手机框 375px 实时预览与导出</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="松烟 Pine Ink · 2× 高清 6 种风格金句卡片"><br><sub>松烟 Pine Ink · 2× 高清 6 种风格金句卡片</sub></td>
-    <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 · 交互式功能速查"><br><sub><code>F1</code> · 交互式功能速查</sub></td>
+    <td colspan="2" align="center"><img src="docs/screenshots/diagram-viewer.png" alt="Mermaid 图表预览 · 独立弹窗放大查看流程图，支持缩放与导出 SVG / PNG"><br><sub>Mermaid 图表预览 · 独立弹窗放大查看流程图，支持缩放与导出 SVG / PNG</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/quote-card.png" alt="松烟 Pine Ink · 暖墨风格金句卡片，6 种皮肤风格可选，支持 2× 高清导出"><br><sub>松烟 Pine Ink · 暖墨风格金句卡片，6 种皮肤风格可选，支持 2× 高清导出</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/help-guide.png" alt="F1 · 九宫格交互式功能速查，含标题级别修改"><br><sub><code>F1</code> · 九宫格交互式功能速查，含标题级别修改</sub></td>
   </tr>
 </table>
 
