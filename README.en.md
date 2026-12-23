@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, local Markdown editor for WYSIWYG writing and publishing<br>
-  Tauri 2 + Rust + ProseMirror · ~3.4 MB Installer · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · ~3.45 MB Installer · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 
 ## Features
 
-Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.4 MB.
+Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.45 MB.
 
 ### Two writing modes
 
@@ -53,7 +53,7 @@ On wide screens, choose Morning Mist (晨雾) or Writing Desk (书案) for the m
 
 ### Look back without losing your place
 
-- **Document outline**: Press `Ctrl+J` (`Cmd+J` on macOS) in any mode, or click **大纲目录** at the top left in immersive mode. Click a heading to jump to it. Notes without headings show the opening words of each paragraph instead. Use `↑` and `↓` to select, `Enter` to jump, or `Esc` to close.
+- **Document outline**: Press `Ctrl+J` (`Cmd+J` on macOS) in any mode, or click **大纲目录** at the top left in immersive mode. Click a heading to jump to it. Notes without headings show the opening words of each paragraph instead. Use `↑` and `↓` to select, `Enter` to jump, or `Esc` to close. When you open a single `.md` file, the sidebar temporarily switches to the outline, and you can open the containing folder or close the current folder in one click.
 
 ### Six themes inspired by the Chinese study
 
@@ -63,9 +63,9 @@ The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物)
 
 - **Local history**: Blue Editor saves drafts automatically, keeps up to 100 snapshots, and watches for changes made by other apps. Compare edits line by line before restoring a version.
 - **WYSIWYG editing**: Type `/` to insert a block or select text to add a link. Preview equations live with KaTeX and read code with syntax highlighting. Fix Chinese punctuation and spacing in one click, then undo the entire pass with `Ctrl+Z`.
-- **Native Mermaid diagrams**: Write a `` ```mermaid `` code block directly in your document to draw 9 common diagram types, including flowcharts, sequence diagrams, state diagrams, class diagrams, ER diagrams, Gantt charts, mind maps, Git graphs, and pie charts. You can also insert ready-made examples from the `/` menu or the `Ctrl+K` command palette. Diagrams load on demand, so documents without diagrams stay light and open instantly, and their colors follow all six themes as well as the system light/dark mode. Diagrams can be exported to images, PDF, single-file HTML, and Word.
+- **Native Mermaid diagrams**: Write a `` ```mermaid `` code block directly in your document to draw 9 common diagram types, including flowcharts, sequence diagrams, state diagrams, class diagrams, ER diagrams, Gantt charts, mind maps, Git graphs, and pie charts. You can also insert ready-made examples from the `/` menu or the `Ctrl+K` command palette. Diagrams load on demand, so documents without diagrams stay light and open instantly, and their colors follow all six themes as well as the system light/dark mode. Wide diagrams scale to fit by default, and you can zoom in and drag to pan. Open any diagram in a separate dialog for a large preview, or export a single diagram as SVG or PNG with the current theme's background; whole documents can also be exported to images, PDF, single-file HTML, and Word.
 - **Publish across platforms**: Check the layout in a 375 px mobile preview, then copy formatted text for WeChat Official Accounts, Zhihu, or Juejin in one click. The WeChat format turns external links into footnotes. Turn a selection into a 2× PNG quote card for Xiaohongshu or WeChat Moments.
-- **Export**: Save as an HD long image (PNG, with desktop and mobile layouts), Word (`.docx`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required.
+- **Export**: Save as an HD long image (PNG, with desktop and mobile layouts), Word (`.docx`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required. Plain Markdown badges are laid out in a centered row that stays aligned in the editor, publish preview, and print. For very long articles, long-image export automatically steps down the scale between 1× and 2×.
 
 ## Design Philosophy and Boundaries
 
@@ -137,6 +137,8 @@ Get the latest build from [GitHub Releases](https://github.com/betterblueblue/bl
 
 > Windows 11 and up-to-date Windows 10 include WebView2 Runtime; on stripped-down Windows builds without it, the installer will prompt to install it once.
 
+> New to Blue Editor? Read the [Chinese user guide and FAQ](docs/USER_GUIDE.md) (简体中文).
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -180,7 +182,7 @@ npm run tauri:build:macos   # macOS dmg + app (run on macOS)
 npm run tauri:release       # Signed release build
 ```
 
-See [RELEASE_UPDATER.md](RELEASE_UPDATER.md) for release signing and updater configuration. GitHub Actions supports manual artifact builds and automatically publishes Windows / macOS installers when a `v*` tag is pushed.
+See [RELEASE_UPDATER.md](docs/RELEASE_UPDATER.md) for release signing and updater configuration. GitHub Actions supports manual artifact builds and automatically publishes Windows / macOS installers when a `v*` tag is pushed.
 
 </details>
 <details>
