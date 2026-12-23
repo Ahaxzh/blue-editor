@@ -3212,13 +3212,13 @@ dialog::backdrop {
   padding: 0 8px;
 }
 
-/* 预览工作台：在暗色皮肤下呈柔和深底包裹柔白纸张，清晰不刺眼 */
+/* 预览工作台：暗色皮肤下柔和深底包裹柔白纸张；只读纸张隐藏常驻滚动条（触控板/滚轮不受影响），左右留白自然对称 */
 .pub-preview-stage {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  /* 自定义滚动条（10px）在右侧占位，右侧内边距相应减去，保持预览纸张左右留白对称 */
-  padding: 18px 10px 18px 20px;
+  scrollbar-width: none;
+  padding: 18px 20px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
   background: radial-gradient(ellipse at top, var(--ui-bg), var(--ui-panel));
@@ -3227,6 +3227,8 @@ dialog::backdrop {
   justify-content: center;
   align-items: flex-start;
 }
+
+.pub-preview-stage::-webkit-scrollbar { display: none; }
 
 .pub-preview {
   box-sizing: border-box;
