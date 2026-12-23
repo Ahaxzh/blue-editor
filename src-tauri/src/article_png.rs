@@ -1524,10 +1524,10 @@ mod tests {
         assert_eq!(compute_output_size(375, 6000.0).unwrap(), (750, 12000, 2.0));
         assert_eq!(compute_output_size(800, 6000.0).unwrap(), (1600, 12000, 2.0));
 
-        // 超高内容降为 1 倍输出，可容纳高度翻倍。
-        assert_eq!(compute_output_size(375, 6000.01).unwrap(), (750, 6001, 1.0));
-        assert_eq!(compute_output_size(800, 6000.01).unwrap(), (1600, 6001, 1.0));
-        assert_eq!(compute_output_size(800, 12000.0).unwrap(), (1600, 12000, 1.0));
+        // 超高内容降为 1 倍输出（宽度回到 CSS 宽度），可容纳高度翻倍。
+        assert_eq!(compute_output_size(375, 6000.01).unwrap(), (375, 6001, 1.0));
+        assert_eq!(compute_output_size(800, 6000.01).unwrap(), (800, 6001, 1.0));
+        assert_eq!(compute_output_size(800, 12000.0).unwrap(), (800, 12000, 1.0));
 
         // 1 倍也无法容纳时仍按太长拒绝。
         let mobile = compute_output_size(375, 12000.01).unwrap_err();
