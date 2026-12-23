@@ -159,9 +159,12 @@ fn measure(view: &WKWebView, mtm: MainThreadMarker, job: &Arc<RenderJob>, width:
                     layout.fallback_math_count
                 );
             }
-            let size = compute_output_size(width, layout.height)?;
+            let (size, dpr) = {
+                let (w, h, dpr) = compute_output_size(width, layout.height)?;
+                ((w, h), dpr)
+            };
             let view = weak_view.load().ok_or("图片页面已关闭")?;
-            snapshot(&view, mtm, &job, size)
+            snapshot(&view, mtm, &job, size, dpr)
         });
     });
     // WebKit 在主框架的独立脚本环境内等待字体和图片解码，完成后返回字符串。
@@ -193,9 +196,11 @@ fn snapshot(
     mtm: MainThreadMarker,
     job: &Arc<RenderJob>,
     (width, height): (u32, u32),
+    dpr: f64,
 ) -> Result<(), String> {
     let window = view.window().ok_or("图片窗口已关闭")?;
-    let frame = rect(f64::from(width) / 2.0, f64::from(height) / 2.0);
+    // 窗口按 CSS 点数取景；倍率由输出尺寸体现（2 倍时窗口是输出的一半）。
+    let frame = rect(f64::from(width) / dpr, f64::from(height) / dpr);
     if window.backingType() != NSBackingStoreType::Buffered {
         window.setBackingType(NSBackingStoreType::Buffered);
     }

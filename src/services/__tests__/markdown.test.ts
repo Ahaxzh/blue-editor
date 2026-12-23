@@ -567,6 +567,36 @@ describe('markdownToCleanHtml 与原始 HTML 预览', () => {
     });
     expect(html).toContain('src="asset:///docs/images/a.png"');
   });
+
+  it('连续徽章段落去掉软换行横排，正文段落软换行不受影响', () => {
+    const html = markdownToCleanHtml('![a](1.png)\n![b](2.png)\n![c](3.png)\n\n甲\n乙', { softLineBreaks: true });
+    const root = parseFragment(html);
+    const badge = [...root.querySelectorAll('p')].find(p => p.querySelectorAll('img').length === 3)!;
+    expect(badge.querySelectorAll('br')).toHaveLength(0);
+    // 相邻徽章之间保留一个空格间距。
+    expect([...badge.childNodes].filter(n => n.nodeType === 3 && n.nodeValue === ' ')).toHaveLength(2);
+    const body = [...root.querySelectorAll('p')].find(p => p.textContent === '甲乙')!;
+    expect(body.querySelectorAll('br')).toHaveLength(1);
+  });
+
+  it('被空行拆开的居中区域收进同一容器，文字与徽章都居中', () => {
+    const md = '<div align="center">\n\n# 标题\n\n![a](1.png)\n![b](2.png)\n\n</div>\n\n正文';
+    const root = parseFragment(markdownToCleanHtml(md, { softLineBreaks: true }));
+    const wrap = root.querySelector('div[align="center"]') as HTMLElement;
+    expect(wrap).toBeTruthy();
+    expect(wrap.style.textAlign).toBe('center');
+    expect(wrap.querySelector('h1')?.textContent).toBe('标题');
+    expect(wrap.querySelectorAll('img')).toHaveLength(2);
+    // 未被包裹的正文保持原位。
+    expect([...root.children].at(-1)?.textContent).toBe('正文');
+  });
+
+  it('单个图片段落不参与横排合并', () => {
+    const root = parseFragment(markdownToCleanHtml('![a](1.png)', { softLineBreaks: true }));
+    const p = root.querySelector('p')!;
+    expect(p.querySelectorAll('img')).toHaveLength(1);
+    expect(p.querySelectorAll('br')).toHaveLength(0);
+  });
 });
 
 describe('文档软换行', () => {

@@ -147,8 +147,10 @@ fn too_long_message(width: u32) -> &'static str {
     }
 }
 
-/// 根据 CSS 像素高度计算 2 倍物理输出尺寸，并执行高度与总像素上限校验
-pub(crate) fn compute_output_size(width: u32, css_height: f64) -> Result<(u32, u32), String> {
+/// 计算物理输出尺寸并执行高度与总像素上限校验。
+/// 优先 2 倍输出；超高内容降为 1 倍（宽度减半、可容纳高度翻倍），仍超出才按太长拒绝。
+/// 返回 (物理宽, 物理高, 输出倍率)，倍率供各平台截图端按同一比例取景。
+pub(crate) fn compute_output_size(width: u32, css_height: f64) -> Result<(u32, u32, f64), String> {
     if !css_height.is_finite() || css_height <= 0.0 {
         return Err("图片高度异常，无法导出".to_string());
     }
@@ -156,12 +158,19 @@ pub(crate) fn compute_output_size(width: u32, css_height: f64) -> Result<(u32, u
     if !ceil_height.is_finite() || ceil_height <= 0.0 || ceil_height > MAX_PNG_DIMENSION as f64 {
         return Err(too_long_message(width).to_string());
     }
-    let out_w = width as u64 * 2;
-    let out_h = ceil_height as u64 * 2;
-    if out_h > MAX_OUTPUT_HEIGHT || out_w.saturating_mul(out_h) > MAX_OUTPUT_PIXELS {
+    let ceil = ceil_height as u64;
+    let fits = |dpr: u64| {
+        dpr * ceil <= MAX_OUTPUT_HEIGHT
+            && (u64::from(width) * dpr).saturating_mul(dpr * ceil) <= MAX_OUTPUT_PIXELS
+    };
+    let dpr = if fits(2) {
+        2
+    } else if fits(1) {
+        1
+    } else {
         return Err(too_long_message(width).to_string());
-    }
-    Ok((out_w as u32, out_h as u32))
+    };
+    Ok((width * dpr as u32, (ceil * dpr) as u32, f64::from(dpr)))
 }
 
 // ---------- 任务状态与取消 ----------
@@ -1510,14 +1519,20 @@ mod tests {
 
     #[test]
     fn computes_output_size_and_height_limits() {
-        assert_eq!(compute_output_size(800, 3000.0).unwrap(), (1600, 6000));
-        assert_eq!(compute_output_size(800, 3000.2).unwrap(), (1600, 6002));
-        assert_eq!(compute_output_size(375, 6000.0).unwrap(), (750, 12000));
-        assert_eq!(compute_output_size(800, 6000.0).unwrap(), (1600, 12000));
+        assert_eq!(compute_output_size(800, 3000.0).unwrap(), (1600, 6000, 2.0));
+        assert_eq!(compute_output_size(800, 3000.2).unwrap(), (1600, 6002, 2.0));
+        assert_eq!(compute_output_size(375, 6000.0).unwrap(), (750, 12000, 2.0));
+        assert_eq!(compute_output_size(800, 6000.0).unwrap(), (1600, 12000, 2.0));
 
-        let mobile = compute_output_size(375, 6000.01).unwrap_err();
+        // 超高内容降为 1 倍输出，可容纳高度翻倍。
+        assert_eq!(compute_output_size(375, 6000.01).unwrap(), (750, 6001, 1.0));
+        assert_eq!(compute_output_size(800, 6000.01).unwrap(), (1600, 6001, 1.0));
+        assert_eq!(compute_output_size(800, 12000.0).unwrap(), (1600, 12000, 1.0));
+
+        // 1 倍也无法容纳时仍按太长拒绝。
+        let mobile = compute_output_size(375, 12000.01).unwrap_err();
         assert_eq!(mobile, MSG_TOO_LONG_MOBILE);
-        let desktop = compute_output_size(800, 6000.01).unwrap_err();
+        let desktop = compute_output_size(800, 12000.01).unwrap_err();
         assert_eq!(desktop, MSG_TOO_LONG_DESKTOP);
         assert_eq!(compute_output_size(375, 99999.0).unwrap_err(), MSG_TOO_LONG_MOBILE);
         assert_eq!(compute_output_size(800, 99999.0).unwrap_err(), MSG_TOO_LONG_DESKTOP);

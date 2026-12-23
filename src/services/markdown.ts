@@ -1052,6 +1052,55 @@ export function renderSplitPreview(markdown: string, resolveImgSrc?: (src: strin
   return { fragment, anchors: anchors.filter(a => fragment.contains(a.element)) };
 }
 
+// 被空行拆开的 <div align="center"> 与 </div>：把中间的块收进同一个居中容器，
+// 与浏览器/GitHub 对未闭合标签的归组一致。raw html 块此时还未替换成安全预览。
+function applyAlignRegions(root: ParentNode): void {
+  const source = (el: Element) => {
+    const b64 = el.getAttribute('data-raw-b64');
+    return decodeRawHtmlB64(b64 || el.getAttribute('data-raw') || '').trim();
+  };
+  const isOpen = (el: Element) => el.matches('div[data-type="raw-html-block"]')
+    && /^<(?:div|p|center)\b[^>]*\balign=["']?center["']?[^>]*>\s*$/i.test(source(el));
+  const isClose = (el: Element) => el.matches('div[data-type="raw-html-block"]')
+    && /^<\/(?:div|p|center)>\s*$/i.test(source(el));
+  const wrap = root.ownerDocument!.createElement('div');
+  wrap.setAttribute('align', 'center');
+  wrap.setAttribute('style', 'text-align:center');
+  let open: Element | null = null, close: Element | null = null;
+  for (const el of [...root.children]) {
+    if (!open) {
+      if (isOpen(el)) open = el;
+    } else if (isClose(el)) {
+      close = el;
+      break;
+    } else {
+      wrap.append(el);
+    }
+  }
+  // 先把容器插到开标签原位，再摘掉两个标记节点，后续块保持原有顺序。
+  if (open && wrap.childElementCount) {
+    if (close) root.removeChild(close);
+    root.insertBefore(wrap, open);
+    root.removeChild(open);
+  }
+}
+
+// 连续徽章/小图：只含图片与软换行的段落去掉 <br>，让徽章像 GitHub 一样横向排列。
+function inlineBadgeRows(root: ParentNode): void {
+  root.querySelectorAll('p').forEach((p) => {
+    const nodes = [...p.childNodes];
+    const images = nodes.filter((n) => n.nodeType === 1 && (n as Element).tagName === 'IMG');
+    if (images.length < 2) return;
+    const onlyImages = nodes.every((n) => n.nodeType === 1
+      ? ((n as Element).tagName === 'IMG' || (n as Element).tagName === 'BR')
+      : !n.nodeValue?.trim());
+    if (!onlyImages) return;
+    p.querySelectorAll('br').forEach((br) => br.remove());
+    const imgs = [...p.children].filter((c) => c.tagName === 'IMG');
+    imgs.forEach((img, i) => { if (i) img.before(root.ownerDocument!.createTextNode(' ')); });
+  });
+}
+
 function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAnchor[]) {
   const mode = opts.softLineBreaks === undefined ? 'legacy' : opts.softLineBreaks ? 'break' : 'join';
   const html = renderMarkdownCore(markdown, !!opts.renderMath, !!anchors, mode);
@@ -1059,6 +1108,7 @@ function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAn
   tpl.innerHTML = html;
   if (opts.upgradeTasks) upgradeTaskLists(tpl.content);
   if (mode !== 'legacy') upgradeCallouts(tpl.content, false);
+  applyAlignRegions(tpl.content);
   const byElement = new Map<Element, PreviewAnchor>();
   if (anchors) for (const anchor of takeAnchors(tpl.content)) {
     anchors.push(anchor);
@@ -1098,5 +1148,6 @@ function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAn
       if (anchor) anchor.element = wrap;
     });
   }
+  inlineBadgeRows(tpl.content);
   return tpl;
 }
