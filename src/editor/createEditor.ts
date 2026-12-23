@@ -19,6 +19,7 @@ import TaskItem from '@tiptap/extension-task-item';
 import {
   Callout,
   EnhancedCodeBlock,
+  EnhancedHeading,
   HtmlAlignRegion,
   MathBlock,
   MathInline,
@@ -331,11 +332,14 @@ export function createBlueEditor(opts: EditorHostOptions) {
     extensions: [
       StarterKit.configure({
         codeBlock: false,
+        heading: false,
       }),
+      EnhancedHeading,
       EnhancedCodeBlock.configure({
         getTabId: opts.getTabId,
         getGeneration: () => documentGeneration,
         diagramsPaused: () => loading || paused,
+        onToast: opts.onToast,
         registerDiagram(dom, block, switched) {
           if (switched && !loading && !paused) diagramSwitched = true;
           diagramViews.set(dom, block);
@@ -441,6 +445,12 @@ export function createBlueEditor(opts: EditorHostOptions) {
     ],
     editorProps: {
       handleDOMEvents: {
+        keydown(_view, event) {
+          // 输入法组词期间的按键（部分浏览器只给出 keyCode 229）可能先于 view.composing 更新到达。
+          // 返回 true 只让 ProseMirror 跳过自己的键盘命令派发（不会自动 preventDefault），
+          // 避免 joinBackward 等键位把光标所在的非首段标题并入前文，同时保留输入法默认行为。
+          return event.isComposing || event.keyCode === 229;
+        },
         mousedown(_view, event) {
           // 中键或 Ctrl/Cmd 点击链接：只拦住浏览器默认动作，真正打开放在 click/auxclick，避免重复触发。
           if (event.button !== 1 && !((event.ctrlKey || event.metaKey) && event.button === 0)) return false;
@@ -490,7 +500,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         },
       },
       handleKeyDown(_view, event) {
-        if (event.isComposing || event.keyCode === 229) return false;
+        // 输入法组词期间的按键已在 handleDOMEvents.keydown 中跳过整个 ProseMirror 按键派发。
         if (slashCtrl?.handleKeyDown(event)) return true;
         // 代码块内按 Tab 插入两个空格，不再切走焦点
         if (event.key === 'Tab' && editor.isActive('codeBlock')) {

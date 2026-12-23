@@ -269,6 +269,50 @@ describe('buildPrintHtml 富文本任务列表', () => {
   });
 });
 
+describe('buildPrintHtml 居中与徽章横排', () => {
+  it('徽章行忽略软换行保持横排，打印样式补齐居中与图片包装规则', async () => {
+    const dom = document.createElement('div');
+    dom.innerHTML = [
+      '<p class="blue-img-row">',
+      '<span class="resizable-img-wrap"><img src="data:image/png;base64,AAAA" alt="徽章甲"></span>',
+      '<br data-blue-soft="1">',
+      '<span class="resizable-img-wrap"><img src="data:image/png;base64,AAAA" alt="徽章乙"></span>',
+      '<span data-blue-soft="1"> </span>',
+      '</p>',
+      '<p class="blue-align-center">居中段落</p>',
+      '<p>普通第一行<br data-blue-soft="1">普通第二行</p>',
+    ].join('');
+    const before = dom.innerHTML;
+    for (const on of [true, false]) {
+      const html = await buildPrintHtml('标题', '', null, dom, on);
+      const page = new DOMParser().parseFromString(html, 'text/html');
+      const row = page.querySelector('p.blue-img-row')!;
+      expect(row.querySelectorAll('img')).toHaveLength(2);
+      expect(row.querySelectorAll('br')).toHaveLength(0);
+      const wraps = [...row.querySelectorAll('.resizable-img-wrap')];
+      expect(wraps).toHaveLength(2);
+      // 两枚徽章之间与行尾都只留空格，不插 <br> 把徽章挤成竖排。
+      expect(wraps[0].nextSibling?.textContent).toBe(' ');
+      expect(wraps[1].nextSibling?.textContent).toBe(' ');
+      expect(row.innerHTML).not.toContain('<br');
+      expect(html).not.toContain('data-blue-soft');
+      expect(page.querySelector('p.blue-align-center')?.textContent).toBe('居中段落');
+
+      // 非徽章段落的软换行仍按偏好处理：开启保留 <br>，关闭换成空格。
+      const body = [...page.querySelectorAll('p')].find(p => p.textContent?.includes('普通第一行'))!;
+      expect(body.querySelectorAll('br')).toHaveLength(on ? 1 : 0);
+      expect(body.textContent).toBe(on ? '普通第一行普通第二行' : '普通第一行 普通第二行');
+
+      const css = page.querySelector('style')!.textContent ?? '';
+      expect(css).toMatch(/\.blue-align-center\s*\{\s*text-align:\s*center;\s*\}/);
+      expect(css).toMatch(/\.resizable-img-wrap\s*\{[^}]*display:\s*inline-block;[^}]*max-width:\s*100%;/);
+      expect(css).toMatch(/\.raw-html-block-preview\s+\[align="center"\]\s*\{\s*text-align:\s*center;\s*\}/);
+      expect(css).toMatch(/p\.blue-img-row\s+img,\s*p\.blue-img-row\s+\.resizable-img-wrap\s*\{[^}]*display:\s*inline-block;[^}]*vertical-align:\s*middle;[^}]*margin:\s*0 3px 4px 0;/);
+    }
+    expect(dom.innerHTML).toBe(before);
+  });
+});
+
 describe('renderQuoteCard', () => {
   it('长哈希拆行并缩字，超长正文和署名省略且不撞日期', () => {
     const draws: { text: string; x: number; y: number; width: number; size: number }[] = [];

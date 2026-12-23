@@ -93,6 +93,12 @@ pub fn run() {
                     .separator()
                     .item(&quit)
                     .build()?;
+                let file_print = MenuItemBuilder::with_id("file-print", "打印…")
+                    .accelerator("CmdOrCtrl+P")
+                    .build(app)?;
+                let file_menu = SubmenuBuilder::new(app, "文件")
+                    .item(&file_print)
+                    .build()?;
                 let edit_menu = SubmenuBuilder::new(app, "编辑")
                     .undo()
                     .redo()
@@ -107,12 +113,12 @@ pub fn run() {
                     .maximize()
                     .build()?;
                 let menu = MenuBuilder::new(app)
-                    .items(&[&app_menu, &edit_menu, &window_menu])
+                    .items(&[&app_menu, &file_menu, &edit_menu, &window_menu])
                     .build()?;
                 // 仅 macOS 挂载，Windows 保持无传统菜单栏的极简界面
                 app.set_menu(menu)?;
-                app.on_menu_event(|app, event| {
-                    if event.id().as_ref() == "app-quit" {
+                app.on_menu_event(|app, event| match event.id().as_ref() {
+                    "app-quit" => {
                         if let Some(main_win) = app.get_webview_window("main") {
                             if let Err(e) = main_win.close() {
                                 eprintln!("请求关闭主窗口失败: {e}");
@@ -121,6 +127,11 @@ pub fn run() {
                             app.exit(0);
                         }
                     }
+                    "file-print" => {
+                        // 交给前端统一打印入口，与 Ctrl/⌘+P 共用排版快照和系统打印窗口
+                        let _ = app.emit("menu:print", ());
+                    }
+                    _ => {}
                 });
             }
 

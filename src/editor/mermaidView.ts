@@ -4,12 +4,15 @@ import { isMermaidLanguage, mountMermaid, renderMermaid, type DiagramTheme } fro
 import { iconSvg } from '../utils/icons';
 import { applyDiagramScale, diagramScale, MIN_SCALE, stepDiagramZoom, type DiagramZoom } from '../services/mermaidZoom';
 import { readDiagramTheme, subscribeDiagramTheme } from '../services/mermaidTheme';
+import { saveDiagramFile } from '../services/diagramExport';
+import { closeDiagramViewerIfOwner, openDiagramViewer } from '../ui/diagramViewer';
 
 export interface DiagramOptions {
   getTabId?: () => string;
   getGeneration?: () => number;
   diagramsPaused?: () => boolean;
   registerDiagram?: (dom: HTMLElement, block: DiagramBlock, switched: boolean) => () => void;
+  onToast?: (msg: string) => void;
 }
 export interface DiagramBlock {
   pause(): void;
@@ -107,12 +110,34 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     zoomValue,
     zoomButton(iconSvg('zoomIn', 13), 'in', '放大图表'),
   );
-  // 排序：缩放簇贴近图内容，复制/编辑靠右（复制普通代码块仍悬停浮现，图表块常显）。
+  // 查看大图与导出 PNG：独立图标组放在头部，绝不放进预览区，避免抢走单击进入编辑。
+  const actions = document.createElement('div');
+  actions.className = 'blue-diagram-actions';
+  actions.contentEditable = 'false';
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', '图表预览与导出');
+  const actionButton = (icon: 'expand' | 'download', action: 'view' | 'export', label: string, title: string) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.innerHTML = iconSvg(icon, 14);
+    button.dataset.diagramAction = action;
+    button.setAttribute('aria-label', label);
+    button.title = title;
+    button.onmousedown = e => e.preventDefault();
+    return button;
+  };
+  const viewButton = actionButton('expand', 'view', '查看大图', '查看大图（可导出 SVG / PNG）');
+  const exportButton = actionButton('download', 'export', '导出 PNG', '导出 PNG');
+  actions.append(viewButton, exportButton);
+  actions.onmousedown = e => e.preventDefault();
+  // 排序：缩放簇与预览导出簇贴近图内容，复制/编辑靠右（复制普通代码块仍悬停浮现，图表块常显）。
   head.insertBefore(zoomBox, head.querySelector('.code-copy-btn'));
+  zoomBox.after(actions);
   head.append(toggle);
   dom.dataset.blueDiagram = 'mermaid';
   dom.append(preview, status);
 
+  const owner = Symbol('diagram-block');
   let zoom: DiagramZoom = 'fit';
   let natW = 0, natH = 0;
   // 超宽图适宽后可能远小于常规最小比例，此时手动缩放下限跟随适宽比例，避免点“缩小”反而跳大。
@@ -156,6 +181,7 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
   let tab: string | undefined, theme: DiagramTheme;
   let timer: number | undefined, hint: number | undefined;
   let job: AbortController | undefined, unsubscribe: (() => void) | undefined;
+  let exporting = false, opening = false, flash: number | undefined;
   function sync() {
     const editing = mode === 'edit' || readingSource;
     pre.hidden = !(editing || findOpen || spanning || (!last && state === 'failed'));
@@ -167,6 +193,7 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     toggle.setAttribute('aria-label', label);
     toggle.title = label;
     zoomBox.classList.toggle('hidden', !last);
+    actions.classList.toggle('hidden', !last);
     applyZoom();
     if (!resize) layout(dom);
   }
@@ -176,8 +203,79 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
     job = undefined;
     window.clearTimeout(timer);
     window.clearTimeout(hint);
-    timer = hint = undefined;
+    window.clearTimeout(flash);
+    timer = hint = flash = undefined;
   }
+  function notify(message: string) {
+    if (options.onToast) {
+      options.onToast(message);
+      return;
+    }
+    // 弹窗或编辑器顶部没有轻提示入口时，在当前图表块状态栏短暂显示导出结果。
+    window.clearTimeout(flash);
+    status.textContent = message;
+    flash = window.setTimeout(() => {
+      flash = undefined;
+      if (status.textContent === message) status.replaceChildren();
+    }, 3000);
+  }
+  const themeBackground = () => typeof theme?.variables.background === 'string' ? theme.variables.background : undefined;
+  async function exportFrame(source: string) {
+    if (!theme) return undefined;
+    try {
+      const result = await renderMermaid(source, { theme, priority: 'export' });
+      return result.ok === true ? result.frame : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  viewButton.onclick = async () => {
+    if (opening || exporting || !last || !theme) return;
+    opening = true;
+    viewButton.disabled = true;
+    const source = last.source;
+    try {
+      const frame = await exportFrame(source);
+      if (!frame) {
+        if (!paused && !editor.isDestroyed) notify('图表暂时无法预览，请稍后重试');
+        return;
+      }
+      if (paused || editor.isDestroyed || !last || last.source !== source) return;
+      openDiagramViewer({ frame, bgColor: themeBackground(), owner });
+    } finally {
+      opening = false;
+      viewButton.disabled = false;
+    }
+  };
+  exportButton.onclick = async () => {
+    if (exporting || opening || !last || !theme) return;
+    exporting = true;
+    exportButton.disabled = true;
+    const exported = last.source;
+    const exportedTab = tab;
+    const exportedBatch = options.getGeneration?.();
+    // 取帧或弹保存框期间可能切换标签、暂停或改动源码：旧图不再属于当前块，直接放弃，绝不弹出旧图的保存对话框。
+    const stale = () => paused || editor.isDestroyed || !last || last.source !== exported
+      || source !== exported || tab !== exportedTab || options.getTabId?.() !== exportedTab
+      || options.getGeneration?.() !== exportedBatch;
+    try {
+      const frame = await exportFrame(exported);
+      if (!frame) {
+        if (!paused && !editor.isDestroyed) notify('图表暂时无法导出，请稍后重试');
+        return;
+      }
+      if (stale()) return;
+      const result = await saveDiagramFile('png', frame, themeBackground());
+      if (stale()) return;
+      notify(result === 'saved' ? 'PNG 图片已保存' : '已取消导出');
+    } catch (error) {
+      if (paused || editor.isDestroyed) return;
+      notify(error instanceof Error && error.message ? error.message : '导出失败，请重试');
+    } finally {
+      exporting = false;
+      exportButton.disabled = false;
+    }
+  };
   function palette() {
     const date = new Date();
     return `${theme.key}/${date.toDateString()}/${date.getTimezoneOffset()}`;
@@ -367,6 +465,7 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
   const block: DiagramBlock = {
     pause() {
       paused = true;
+      closeDiagramViewerIfOwner(owner);
       endPan(down?.pointerId, false);
       invalidate();
       unsubscribe?.();
@@ -439,10 +538,14 @@ export function createDiagramBlock(editor: Editor, getPos: () => number | undefi
       window.removeEventListener('blur', onWindowBlur);
       dom.removeEventListener('blue-diagram-layout', onLayout);
       unregister?.();
+      actions.onmousedown = null;
+      viewButton.onmousedown = exportButton.onmousedown = null;
+      viewButton.onclick = exportButton.onclick = null;
       preview.remove();
       status.remove();
       toggle.remove();
       zoomBox.remove();
+      actions.remove();
       delete dom.dataset.blueDiagram;
       dom.classList.remove('diagram-view');
       pre.hidden = false;

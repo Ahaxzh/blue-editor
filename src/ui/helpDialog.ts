@@ -62,6 +62,7 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
   write: [
     { icon: 'edit', name: '真·所见即所得', desc: '直接在页面上打字就是最终排版效果，大文档秒开、输入零卡顿，不用切来切去预览。' },
     { icon: 'plus', name: '斜杠插入块', desc: '在任意空行敲 / 弹出菜单，可插入标题、表格、代码块、公式、提示框等丰富内容。', kbd: '/' },
+    { icon: 'h3', name: '标题级别修改', desc: '在普通段落敲 /h1～/h6 可插入或设为对应级别的标题；修改已有标题级别用 Ctrl/⌘+Alt+1～6、命令面板，或在标题开头按 Backspace 逐级退回（H6 一路退到正文）。', kbd: 'Ctrl/⌘+Alt+1～6' },
     { icon: 'bold', name: '选中文字快捷浮条', desc: '选中一段文字会浮出小工具条，一键加粗、斜体、删除线、行内代码、插链接或生成金句卡片。' },
     { icon: 'table', name: '表格悬浮操作条', desc: '鼠标点进表格任意单元格，上方浮现操作条，可增删行列、删表格，编辑就像表格软件一样顺手。' },
     { icon: 'image', name: '图片粘贴与缩放', desc: '直接 Ctrl+V 粘贴截图会自动压缩存本地；点中图片拖动右下角手柄即可缩放宽度。' },
@@ -83,6 +84,7 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'publish', name: '一稿多发', desc: '同一篇文章一键复制成公众号（内联样式+外链脚注）、知乎、掘金的格式，到目标平台直接粘贴。', kbd: 'Ctrl+Shift+C', try: () => { closeHelp(); d().openPublishDialog('wechat'); }, tryLabel: '打开' },
     { icon: 'card', name: '金句分享卡片', desc: '选中一段金句一键生成 2× 高清分享图，6 套精品皮肤风格适配小红书 / 朋友圈。', try: () => { closeHelp(); d().openPublishDialog('card'); }, tryLabel: '打开' },
     { icon: 'file', name: '免依赖导出', desc: '不用装 Pandoc / WPS / Word，直接导出 Word (.docx)、无页眉页脚 A4 PDF (.pdf)、单文件 HTML；桌面版还能把整篇文档导出为桌面版或手机版高清长图，复制图片或保存 PNG 都很方便。', try: () => { closeHelp(); d().openPublishDialog('export'); }, tryLabel: '打开' },
+    { icon: 'file', name: '打印当前文档', desc: '自动按当前排版样式与印刷配色打印，图表清晰，源码模式下也能直接使用。', kbd: 'Ctrl/⌘+P' },
     { icon: 'copy', name: '专业复制', desc: '代码块右上角一键复制纯代码；选中任意文字按 Ctrl+Alt+C 复制为精确 Markdown。', kbd: 'Ctrl+Alt+C' },
   ],
   efficiency: [

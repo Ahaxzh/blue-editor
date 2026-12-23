@@ -89,6 +89,7 @@ import {
   bindPublishDialogEvents, invalidatePublish,
   initPublishDialog,
   openPublishDialog,
+  printCurrentDocument,
   refreshPublishLineBreaks,
 } from './ui/publishDialog';
 import {
@@ -3632,6 +3633,16 @@ function bindEvents(): void {
     else toggleSourceMode();
   }, true);
 
+  // Ctrl/⌘+P 单独放在 window 捕获阶段：HTML 源码框、公式输入框与语言搜索框都会拦截冒泡，
+  // 捕获阶段能保证它们里面按打印快捷键也进入统一的排版打印入口；弹窗打开时仍由 deferToDialog 拦截。
+  window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || composing || e.defaultPrevented || deferToDialog(e) || isClosingWindow) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      void printCurrentDocument();
+    }
+  }, true);
+
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229 || composing || e.defaultPrevented || deferToDialog(e) || isClosingWindow) return;
@@ -4347,6 +4358,10 @@ async function bootstrap(): Promise<void> {
     // 启动尚未放行时积压在统一队列里，由放行循环排空；运行期由串行队列按到达顺序逐条打开
     pendingExternalFiles.push(...paths);
     if (bootReady) wakePendingExternalFiles();
+  });
+  await bridge.onMenuPrint(() => {
+    if (isClosingWindow || document.querySelector('dialog[open]')) return;
+    void printCurrentDocument();
   });
   applyPlatformClasses();
   bindEvents();

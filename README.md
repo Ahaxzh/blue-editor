@@ -147,6 +147,8 @@ scoop install betterblueblue/blue-editor
 | `Ctrl+J` / `Cmd+J` | 打开大纲目录 |
 | `Ctrl+B` | 在正文编辑区外切换侧栏，在正文内加粗 |
 | `/` | 打开内容块插入菜单 |
+| `Ctrl+Alt+1～6` / `Cmd+Alt+1～6` | 设为 1～6 级标题；在标题开头按 `Backspace` 逐级退回正文 |
+| `Ctrl+P` / `Cmd+P` | 打印当前文档（按排版样式与印刷配色，源码模式下也能用） |
 | `Ctrl+K` / `Ctrl+Shift+P` | 打开命令面板 |
 | `Ctrl+,` | 打开设置，可导入 CSS 主题或编辑自定义样式 |
 | `Ctrl+Alt+Shift+0` | 清除自定义主题和样式 |
@@ -206,7 +208,7 @@ npm run tauri:release       # 签名发布构建
 
 ## 致谢与贡献者
 
-- **[@Ahaxzh](https://github.com/Ahaxzh)**：通过 PR #18 贡献了纯 Markdown 徽章横排居中、Mermaid 适宽缩放拖拽，以及文档以居中网页块开头时不再出现细蓝框的修复。
+- **[@Ahaxzh](https://github.com/Ahaxzh)**：通过 PR #18 贡献了纯 Markdown 徽章横排居中、Mermaid 适宽缩放拖拽，以及文档以居中网页块开头时不再出现细蓝框的修复；并通过 PR #22 把徽章横排与居中区域补齐到一稿多发复制、分屏预览、HTML 与长图导出，同时带来超长文章自动降倍导长图和可拖动的悬浮滚动指示条。
 - **[@HEOJUNFO](https://github.com/HEOJUNFO)**：通过 PR #10 反馈并复现了相邻两行加粗、链接、行内代码或公式保存后粘连的问题，贡献了对应回归测试用例（已于 v1.9.1 修复）。
 
 欢迎通过 Issue 反馈问题与建议，或提交 PR 一起改进 Blue Editor。

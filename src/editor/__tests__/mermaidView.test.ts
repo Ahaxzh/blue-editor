@@ -11,12 +11,14 @@ import { insertMermaid, MERMAID_EXAMPLE } from '../mermaidInsert';
 import * as markdownService from '../../services/markdown';
 import * as engine from '../../services/mermaid';
 import * as colors from '../../services/mermaidTheme';
+import * as diagramExport from '../../services/diagramExport';
+import * as viewer from '../../ui/diagramViewer';
 import { clampDiagramZoom, diagramScale, stepDiagramZoom } from '../../services/mermaidZoom';
 
 const md = '```MeRmAiD\nflowchart LR\n A-->B\n```';
 const frame = { svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>测试帧</text></svg>', width: 20, height: 10, diagramType: 'flowchart' };
 let host: ReturnType<typeof createBlueEditor>;
-function setup(text = md) {
+function setup(text = md, withToast = true) {
   vi.useFakeTimers();
   let tab = '1';
   const onChange = vi.fn(), onToast = vi.fn();
@@ -28,7 +30,8 @@ function setup(text = md) {
   const element = document.body.appendChild(div());
   host = createBlueEditor({ element, scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
     getDocPath: () => null, getTabId: () => tab, isTypewriter: () => false, isFocusMode: () => false,
-    onChange, onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast });
+    onChange, onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(),
+    onToast: withToast ? onToast : undefined as unknown as (msg: string) => void });
   host.setMarkdown(text);
   const { editor } = host;
   // jsdom 没有文字布局，记录 ProseMirror 的滚动请求，实际位置在浏览器里验证。
@@ -38,7 +41,7 @@ function setup(text = md) {
   const pre = dom.querySelector('pre')!;
   const toggle = dom.querySelector<HTMLButtonElement>('.blue-diagram-toggle');
   return { dom, pre, toggle, editor, scrollToCaret, onChange, onToast, render, switchTab: () => { tab = '2'; },
-    changeTheme: () => subscribe.mock.calls[0][0]({ key: '深色', variables: {} }) };
+    changeTheme: (variables: Record<string, string> = {}) => subscribe.mock.calls[0][0]({ key: '深色', variables }) };
 }
 afterEach(() => {
   host?.destroy();
@@ -730,4 +733,209 @@ it('拖拽中窗口失焦会结束拖拽并释放捕获，不残留按下状态'
   expect(pre.hidden).toBe(false);
   // 已结束的拖拽收不到后续 pointerup，也不会抛错或改变状态。
   expect(() => pointer('pointerup', preview)).not.toThrow();
+});
+
+it('图表头部有查看大图与导出 PNG 按钮，不放进预览区，随渲染完成显隐', async () => {
+  const { dom, pre, editor, render } = setup();
+  let finish!: (result: engine.DiagramResult) => void;
+  render.mockImplementationOnce(() => new Promise(done => { finish = done; }));
+  const head = dom.querySelector('.code-block-head')!;
+  const actions = head.querySelector<HTMLElement>('.blue-diagram-actions')!;
+  expect(actions).toBeTruthy();
+  // 按钮在头部，不在预览区，也不复用缩放控件的 data-act。
+  expect(dom.querySelector('.blue-diagram')!.querySelector('.blue-diagram-actions')).toBeNull();
+  const buttons = [...actions.querySelectorAll<HTMLButtonElement>('button')];
+  expect(buttons).toHaveLength(2);
+  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual(['查看大图', '导出 PNG']);
+  expect(buttons[0].title).toBe('查看大图（可导出 SVG / PNG）');
+  expect(buttons[1].title).toBe('导出 PNG');
+  expect(buttons[0].querySelector('svg')).toBeTruthy();
+  expect(buttons[1].querySelector('svg')).toBeTruthy();
+  expect(buttons.every(button => !button.dataset.act)).toBe(true);
+  expect(dom.querySelectorAll('.blue-diagram-zoom [data-act]')).toHaveLength(3);
+  // 按钮阻止 mousedown 抢焦点。
+  const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+  buttons[0].dispatchEvent(down);
+  expect(down.defaultPrevented).toBe(true);
+  const downExport = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+  buttons[1].dispatchEvent(downExport);
+  expect(downExport.defaultPrevented).toBe(true);
+  // 渲染尚未完成时与缩放控件一起隐藏。
+  expect(actions.classList.contains('hidden')).toBe(true);
+  expect(dom.querySelector('.blue-diagram-zoom')!.classList.contains('hidden')).toBe(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(actions.classList.contains('hidden')).toBe(true);
+  finish({ ok: true, frame });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(actions.classList.contains('hidden')).toBe(false);
+  expect(pre.hidden).toBe(true);
+  // 出错但保留旧图时按钮仍可用。
+  render.mockResolvedValueOnce({ ok: false, reason: 'syntax', message: '写法有误' });
+  editor.commands.insertContent('错');
+  await vi.advanceTimersByTimeAsync(260);
+  expect(actions.classList.contains('hidden')).toBe(false);
+});
+
+it('点查看大图用导出优先级重取干净帧并带主题底色打开弹窗，不进入编辑', async () => {
+  const { dom, pre, editor, render, changeTheme, onToast } = setup();
+  changeTheme({ background: '#182740' });
+  await vi.advanceTimersByTimeAsync(0);
+  const actions = dom.querySelector<HTMLElement>('.blue-diagram-actions')!;
+  const [viewButton] = [...actions.querySelectorAll<HTMLButtonElement>('button')];
+  render.mockClear();
+  const open = vi.spyOn(viewer, 'openDiagramViewer').mockReturnValue(true);
+  const docBefore = editor.state.doc;
+  const selectionBefore = editor.state.selection;
+  viewButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(render).toHaveBeenCalledWith('flowchart LR\n A-->B\n', expect.objectContaining({
+    priority: 'export', theme: expect.objectContaining({ variables: { background: '#182740' } }),
+  }));
+  expect(open).toHaveBeenCalledTimes(1);
+  const arg = open.mock.calls[0][0];
+  expect(arg.frame).toBe(frame);
+  expect(arg.bgColor).toBe('#182740');
+  expect(arg.owner).toBeTruthy();
+  expect(pre.hidden).toBe(true);
+  expect(editor.state.doc).toBe(docBefore);
+  expect(editor.state.selection.eq(selectionBefore)).toBe(true);
+  // 取帧失败时给出提示且不打开弹窗。
+  open.mockClear();
+  render.mockResolvedValueOnce({ ok: false, reason: 'syntax', message: '写法有误' });
+  viewButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(open).not.toHaveBeenCalled();
+  expect(onToast).toHaveBeenLastCalledWith('图表暂时无法预览，请稍后重试');
+  expect(pre.hidden).toBe(true);
+});
+
+it('点导出 PNG 调用保存服务，通过 onToast 提示结果并防止连点', async () => {
+  const { dom, pre, render, changeTheme, onToast } = setup();
+  changeTheme({ background: '#182740' });
+  await vi.advanceTimersByTimeAsync(0);
+  const actions = dom.querySelector<HTMLElement>('.blue-diagram-actions')!;
+  const exportButton = actions.querySelectorAll<HTMLButtonElement>('button')[1];
+  let finish!: (value: 'saved' | 'cancelled') => void;
+  const save = vi.spyOn(diagramExport, 'saveDiagramFile').mockImplementation(
+    () => new Promise<'saved' | 'cancelled'>(done => { finish = done; }));
+  render.mockClear();
+  exportButton.click();
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(render).toHaveBeenCalledWith('flowchart LR\n A-->B\n', expect.objectContaining({ priority: 'export' }));
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledWith('png', frame, '#182740');
+  expect(exportButton.disabled).toBe(true);
+  expect(pre.hidden).toBe(true);
+  finish('saved');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onToast).toHaveBeenLastCalledWith('PNG 图片已保存');
+  expect(exportButton.disabled).toBe(false);
+  expect(dom.querySelector<HTMLElement>('.blue-diagram-status')!.textContent).toBe('');
+  save.mockResolvedValueOnce('cancelled');
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onToast).toHaveBeenLastCalledWith('已取消导出');
+  save.mockRejectedValueOnce(new Error('文件名需要以 .png 结尾，请加上扩展名后重试'));
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onToast).toHaveBeenLastCalledWith('文件名需要以 .png 结尾，请加上扩展名后重试');
+  expect(exportButton.disabled).toBe(false);
+});
+
+it('导出 PNG 取帧期间切到其它标签或内容变化后放弃保存，绝不弹出旧图的保存框', async () => {
+  // 切换标签 / 重新载入文档后旧图表块被销毁或暂停，迟到的取帧结果不能再打开保存对话框。
+  {
+    const { dom, render, switchTab } = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    const exportButton = dom.querySelector<HTMLElement>('.blue-diagram-actions')!
+      .querySelectorAll<HTMLButtonElement>('button')[1];
+    let finish!: (result: engine.DiagramResult) => void;
+    render.mockImplementationOnce(() => new Promise(done => { finish = done; }));
+    const save = vi.spyOn(diagramExport, 'saveDiagramFile').mockResolvedValue('saved');
+    exportButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(save).not.toHaveBeenCalled();
+    switchTab();
+    host.setMarkdown(md);
+    await vi.advanceTimersByTimeAsync(0);
+    finish({ ok: true, frame });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(save).not.toHaveBeenCalled();
+    expect(exportButton.disabled).toBe(false);
+    host.destroy();
+  }
+  // 同一标签内改动了图表源码：旧帧取回时源码已经变化，同样放弃保存。
+  {
+    const { dom, editor, render } = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    const exportButton = dom.querySelector<HTMLElement>('.blue-diagram-actions')!
+      .querySelectorAll<HTMLButtonElement>('button')[1];
+    let finish!: (result: engine.DiagramResult) => void;
+    render.mockImplementationOnce(() => new Promise(done => { finish = done; }));
+    const save = vi.spyOn(diagramExport, 'saveDiagramFile').mockResolvedValue('saved');
+    exportButton.click();
+    await vi.advanceTimersByTimeAsync(0);
+    editor.commands.insertContent(' %% 新注释');
+    await vi.advanceTimersByTimeAsync(300);
+    finish({ ok: true, frame });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(save).not.toHaveBeenCalled();
+    expect(exportButton.disabled).toBe(false);
+  }
+});
+
+it('未接入 onToast 时在图表状态栏短暂显示导出结果，3 秒后清空', async () => {
+  const { dom, render } = setup(md, false);
+  await vi.advanceTimersByTimeAsync(0);
+  const actions = dom.querySelector<HTMLElement>('.blue-diagram-actions')!;
+  const exportButton = actions.querySelectorAll<HTMLButtonElement>('button')[1];
+  const status = dom.querySelector<HTMLElement>('.blue-diagram-status')!;
+  const save = vi.spyOn(diagramExport, 'saveDiagramFile').mockResolvedValueOnce('saved');
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(render).toHaveBeenCalled();
+  expect(save).toHaveBeenCalledWith('png', frame, undefined);
+  expect(status.textContent).toBe('PNG 图片已保存');
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(status.textContent).toBe('PNG 图片已保存');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(status.textContent).toBe('');
+  save.mockResolvedValueOnce('cancelled');
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status.textContent).toBe('已取消导出');
+  save.mockRejectedValueOnce(new Error('文件名需要以 .png 结尾，请加上扩展名后重试'));
+  exportButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(status.textContent).toBe('文件名需要以 .png 结尾，请加上扩展名后重试');
+});
+
+it('暂停或销毁时关闭自己打开的大图弹窗，并清理新增按钮和事件', async () => {
+  const { dom, render } = setup();
+  await vi.advanceTimersByTimeAsync(0);
+  const actions = dom.querySelector<HTMLElement>('.blue-diagram-actions')!;
+  const viewButton = actions.querySelector<HTMLButtonElement>('button')!;
+  const open = vi.spyOn(viewer, 'openDiagramViewer').mockReturnValue(true);
+  const close = vi.spyOn(viewer, 'closeDiagramViewerIfOwner').mockImplementation(() => {});
+  viewButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(open).toHaveBeenCalledTimes(1);
+  const owner = open.mock.calls[0][0].owner;
+  expect(owner).toBeTruthy();
+  close.mockClear();
+  host.pauseDiagrams();
+  expect(close).toHaveBeenCalledWith(owner);
+  close.mockClear();
+  host.destroy();
+  expect(close).toHaveBeenCalledWith(owner);
+  expect(dom.querySelector('.blue-diagram-actions')).toBeNull();
+  expect(dom.querySelector('[data-blue-diagram]')).toBeNull();
+  expect(actions.onmousedown).toBeNull();
+  expect(viewButton.onclick).toBeNull();
+  render.mockClear();
+  viewButton.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(render).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalledTimes(1);
 });

@@ -1244,7 +1244,9 @@ export async function buildPrintHtml(
     });
     host.querySelectorAll('.ProseMirror-trailingBreak, .ProseMirror-separator').forEach(el => el.remove());
     host.querySelectorAll('br[data-blue-soft="1"],span[data-blue-soft="1"]').forEach(el => {
-      const show = softLineBreaks ?? (el.tagName === 'BR');
+      // 徽章行与编辑器保持一致：软换行只留一个空格，不插 <br> 把横排徽章挤成竖排。
+      const badgeRow = Boolean(el.closest('p.blue-img-row'));
+      const show = !badgeRow && (softLineBreaks ?? (el.tagName === 'BR'));
       el.replaceWith(show ? document.createElement('br') : ' ');
     });
     for (const shell of host.querySelectorAll('.code-block-wrap[data-blue-diagram="mermaid"]')) {
@@ -1363,6 +1365,12 @@ export async function buildPrintHtml(
   ul[data-type="taskList"] li > div > p { margin: 0; }
   hr { border: 0; border-top: 1px solid #d4dbe4; margin: 1.4em 0; }
   img { max-width: 100%; height: auto; border-radius: 6px; break-inside: avoid; }
+  /* 编辑器装饰类对应的打印样式：居中区域、图片包装与徽章横排 */
+  .blue-align-center { text-align: center; }
+  .resizable-img-wrap { display: inline-block; max-width: 100%; }
+  .raw-html-block-preview [align="center"] { text-align: center; }
+  p.blue-img-row img,
+  p.blue-img-row .resizable-img-wrap { display: inline-block; vertical-align: middle; margin: 0 3px 4px 0; }
   .math-block { margin: 0.9em 0; padding: 10px 14px; background: #f8fafc; border-radius: 6px; text-align: center; break-inside: avoid; }
   /* 浅色语法高亮 */
   .hljs-comment, .hljs-quote { color: #6a737d; font-style: italic; }

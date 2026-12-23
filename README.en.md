@@ -145,6 +145,8 @@ Get the latest build from [GitHub Releases](https://github.com/betterblueblue/bl
 | `Ctrl+J` / `Cmd+J` | Open the document outline |
 | `Ctrl+B` | Toggle the sidebar outside the rich text editor; toggle bold inside it |
 | `/` | Open the block menu |
+| `Ctrl+Alt+1–6` / `Cmd+Alt+1–6` | Set heading level 1–6; press `Backspace` at the start of a heading to step it back down to body text |
+| `Ctrl+P` / `Cmd+P` | Print the current document with the page layout and print colors (works in source mode too) |
 | `Ctrl+K` / `Ctrl+Shift+P` | Open the command palette |
 | `Ctrl+,` | Open Settings to import a CSS theme or edit custom styles |
 | `Ctrl+Alt+Shift+0` | Clear custom themes and styles |
@@ -204,7 +206,7 @@ The older version included heavier features such as ECharts and Pandoc-based aca
 
 ## Contributors
 
-- **[@Ahaxzh](https://github.com/Ahaxzh)**: contributed through PR #18 — inline centered layout for plain Markdown badges, fit-to-width zoom and drag-to-pan for Mermaid diagrams, and a fix for the stray outline when a document opens with a centered HTML block.
+- **[@Ahaxzh](https://github.com/Ahaxzh)**: contributed through PR #18 — inline centered layout for plain Markdown badges, fit-to-width zoom and drag-to-pan for Mermaid diagrams, and a fix for the stray outline when a document opens with a centered HTML block; and through PR #22 — bringing badged rows and centered blocks to multi-platform copy, split preview, HTML and long-image export, automatic downscaling for very long image exports, and draggable floating scroll indicators.
 - **[@HEOJUNFO](https://github.com/HEOJUNFO)**: reported and reproduced the adjacent-line formatted span spacing bug via PR #10 and contributed regression test cases (fixed in v1.9.1).
 
 Issues and pull requests are always welcome.

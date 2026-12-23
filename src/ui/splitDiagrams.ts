@@ -3,6 +3,8 @@ import { mountMermaid, renderMermaid, type DiagramFrame } from '../services/merm
 import { findMermaidBlocks } from '../services/mermaidDom';
 import { applyDiagramScale, diagramScale } from '../services/mermaidZoom';
 import { readDiagramTheme, subscribeDiagramTheme } from '../services/mermaidTheme';
+import { iconSvg } from '../utils/icons';
+import { closeDiagramViewerIfOwner, openDiagramViewer } from './diagramViewer';
 
 export interface SplitDiagrams {
   start(): void;
@@ -22,6 +24,7 @@ type Entry = {
   pre: HTMLPreElement;
   source: string;
   frame?: DiagramFrame;
+  expand: HTMLButtonElement;
   left: number;
   near: boolean;
   visible: boolean;
@@ -31,6 +34,11 @@ type Entry = {
 
 // 横滚位置属于本次出现的容器，同一张缓存图可以出现多次。
 const owners = new WeakMap<SplitDiagrams, { tabId?: string; left: number }>();
+// 按钮用 CSS 遮罩绘制图标，不在图表容器里额外塞入 <svg>，避免干扰图表节点统计与克隆。
+// data:image/svg+xml 作为图片/遮罩加载时必须声明 xmlns，否则部分 WebView 不会渲染遮罩。
+const expandIconSvg = iconSvg('expand', 14).replace('currentColor', 'black')
+  .replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ');
+const expandMask = `url("data:image/svg+xml,${encodeURIComponent(expandIconSvg)}")`;
 function today() {
   const date = new Date();
   return `${date.toDateString()}/${date.getTimezoneOffset()}`;
@@ -61,6 +69,7 @@ export function prepareSplitDiagrams(
   let visible: IntersectionObserver | undefined;
   const entries = new Map<Element, Entry>();
   const owner = { tabId: options.tabId, left: 0 };
+  const viewerOwner = Symbol('split-diagrams');
   const old = previous && owners.get(previous);
   const byPre = new Map<Element, HTMLElement>();
   for (const { pre, source } of blocks) {
@@ -71,11 +80,24 @@ export function prepareSplitDiagrams(
     box.setAttribute('aria-label', '图表预览');
     byPre.set(pre, box);
     const frame = old?.tabId === owner.tabId ? previous?.take(source, theme.key) : undefined;
-    const entry: Entry = { box, pre, source, frame, left: old?.left ?? 0, near: false, visible: false, done: !!frame };
+    const expand = document.createElement('button');
+    expand.type = 'button';
+    expand.className = 'blue-diagram-expand';
+    expand.style.setProperty('--expand-mask', expandMask);
+    expand.setAttribute('aria-label', '查看大图');
+    expand.title = '查看大图（可导出 SVG / PNG）';
+    const entry: Entry = { box, pre, source, frame, expand, left: old?.left ?? 0, near: false, visible: false, done: !!frame };
     entries.set(box, entry);
+    expand.onclick = e => {
+      e.stopPropagation();
+      if (!entry.frame || !current(box)) return;
+      const bg = typeof theme.variables.background === 'string' ? theme.variables.background : undefined;
+      openDiagramViewer({ frame: entry.frame, bgColor: bg, owner: viewerOwner });
+    };
     box.addEventListener('blue-diagram-layout', () => fitDiagram(entry));
     if (frame) {
       mountMermaid(frame, box);
+      box.append(expand);
       fitDiagram(entry);
     } else box.style.minHeight = '112px';
   }
@@ -126,6 +148,7 @@ export function prepareSplitDiagrams(
         const left = box.scrollLeft;
         mountMermaid(result.frame, box);
         entry.frame = result.frame;
+        box.append(entry.expand);
         fitDiagram(entry);
         box.scrollLeft = left;
       } else if (result.reason === 'cancelled') return;
@@ -234,11 +257,16 @@ export function prepareSplitDiagrams(
     dispose() {
       if (disposed) return;
       disposed = true;
+      closeDiagramViewerIfOwner(viewerOwner);
       unsubscribe?.();
       resize?.disconnect();
       visible?.disconnect();
       nearby?.disconnect();
       entries.forEach(cancel);
+      for (const entry of entries.values()) {
+        entry.expand.onclick = null;
+        entry.expand.remove();
+      }
       retryable.clear();
       entries.clear();
     },
