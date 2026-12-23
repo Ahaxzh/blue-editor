@@ -3229,13 +3229,15 @@ dialog::backdrop {
   align-items: flex-start;
 }
 
+/* WebKit/Chromium 应用自定义滚动条后强制占位（10px），隐藏原生滚动条；Firefox 忽略此规则走原生 overlay，不受影响 */
 @supports selector(::-webkit-scrollbar) {
   .pub-preview-stage::-webkit-scrollbar, .aimg-stage::-webkit-scrollbar { display: none; }
 }
 
-/* overlay 指示条：滚动时淡入，静止 800ms 后淡出；挂在滚动容器的父元素上（见 overlayScrollbar.ts） */
+/* overlay 指示条：挂在滚动容器的父元素上（绝对定位子元素会随内容滚走，见 overlayScrollbar.ts），
+   滚动时淡入、静止 800ms 后淡出 */
 .overlay-thumb-host { position: relative; }
-.overlay-scroll .overlay-thumb {
+.overlay-thumb {
   position: absolute;
   width: 6px;
   border-radius: 999px;
@@ -3245,7 +3247,7 @@ dialog::backdrop {
   pointer-events: none;
   z-index: 5;
 }
-.overlay-scroll.is-scrolling .overlay-thumb { opacity: 1; }
+.is-scrolling > .overlay-thumb { opacity: 1; }
 
 .pub-preview {
   box-sizing: border-box;

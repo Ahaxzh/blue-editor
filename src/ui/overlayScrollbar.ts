@@ -35,9 +35,14 @@ export function attachOverlayScrollbar(el: HTMLElement): void {
   let idle = 0;
   const reveal = () => {
     layout();
+    // is-scrolling 同时挂到 host：显隐 CSS 规则（.is-scrolling > .overlay-thumb）作用在 host 上
     el.classList.add('is-scrolling');
+    host.classList.add('is-scrolling');
     window.clearTimeout(idle);
-    idle = window.setTimeout(() => el.classList.remove('is-scrolling'), SCROLL_IDLE_MS);
+    idle = window.setTimeout(() => {
+      el.classList.remove('is-scrolling');
+      host.classList.remove('is-scrolling');
+    }, SCROLL_IDLE_MS);
   };
   el.addEventListener('scroll', reveal, { passive: true });
   if (typeof ResizeObserver === 'function') {
