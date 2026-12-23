@@ -3212,11 +3212,13 @@ dialog::backdrop {
   padding: 0 8px;
 }
 
-/* 预览工作台：暗色皮肤下柔和深底包裹柔白纸张；滚动条仅滚动时浮现（overlay 式，见下方补偿规则） */
+/* 预览工作台：暗色皮肤下柔和深底包裹柔白纸张；原生滚动条隐藏，滚动时显示 overlay 指示条（overlayScrollbar.ts） */
 .pub-preview-stage {
   flex: 1;
+  position: relative;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: none;
   padding: 18px 20px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
@@ -3227,18 +3229,23 @@ dialog::backdrop {
   align-items: flex-start;
 }
 
-/* WebKit/Chromium 应用自定义滚动条后强制占位（10px），右侧预补偿保持留白对称；
-   Firefox 忽略这些规则走原生 overlay，不占位也无此补偿，两侧保持一致。
-   多平台复制/导出图片预览台滚动条平时透明，滚动或悬停时浮现（scrollReveal.ts 挂 is-scrolling）。 */
 @supports selector(::-webkit-scrollbar) {
-  .pub-preview-stage { padding-right: 10px; }
-  .aimg-stage { padding-right: 10px; }
+  .pub-preview-stage::-webkit-scrollbar, .aimg-stage::-webkit-scrollbar { display: none; }
 }
-.pub-preview-stage::-webkit-scrollbar-thumb, .aimg-stage::-webkit-scrollbar-thumb { background-color: transparent; }
-.pub-preview-stage.is-scrolling::-webkit-scrollbar-thumb, .aimg-stage.is-scrolling::-webkit-scrollbar-thumb,
-.pub-preview-stage:hover::-webkit-scrollbar-thumb, .aimg-stage:hover::-webkit-scrollbar-thumb {
-  background-color: var(--scrollbar-thumb);
+
+/* overlay 指示条：滚动时淡入，静止 800ms 后淡出；挂在滚动容器的父元素上（见 overlayScrollbar.ts） */
+.overlay-thumb-host { position: relative; }
+.overlay-scroll .overlay-thumb {
+  position: absolute;
+  width: 6px;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb-hover, var(--scrollbar-thumb));
+  opacity: 0;
+  transition: opacity 240ms ease;
+  pointer-events: none;
+  z-index: 5;
 }
+.overlay-scroll.is-scrolling .overlay-thumb { opacity: 1; }
 
 .pub-preview {
   box-sizing: border-box;
@@ -3525,8 +3532,10 @@ dialog::backdrop {
 
 .aimg-stage {
   flex: 1;
+  position: relative;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: none;
   padding: 18px 20px 24px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);

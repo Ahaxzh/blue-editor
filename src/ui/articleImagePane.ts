@@ -9,7 +9,7 @@ import {
   type ArticleImageSnapshot,
 } from '../services/articleImage';
 import { bridge } from '../services/bridge';
-import { attachScrollingIndicator } from './scrollReveal';
+import { attachOverlayScrollbar } from './overlayScrollbar';
 
 export interface ArticleImagePaneDeps {
   showToast: (msg: string) => void;
@@ -27,7 +27,7 @@ function d(): ArticleImagePaneDeps {
 export function initArticleImagePane(next: ArticleImagePaneDeps): void {
   deps = next;
   const stage = byId('aimg-stage');
-  if (stage) attachScrollingIndicator(stage);
+  if (stage) attachOverlayScrollbar(stage);
 }
 
 function byId<T extends HTMLElement = HTMLElement>(id: string): T | null {

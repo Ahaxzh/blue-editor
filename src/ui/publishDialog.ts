@@ -2,7 +2,7 @@
 // 只通过 initPublishDialog 注入的 getter 访问编辑器，不反向依赖 main.ts
 
 import { bridge, isMac, isTauri } from '../services/bridge';
-import { attachScrollingIndicator } from './scrollReveal';
+import { attachOverlayScrollbar } from './overlayScrollbar';
 import {
   buildPlatformArticle,
   buildPlatformHtml,
@@ -58,7 +58,7 @@ function d(): PublishDialogDeps {
 export function initPublishDialog(next: PublishDialogDeps): void {
   deps = next;
   const stage = document.querySelector('.pub-preview-stage');
-  if (stage instanceof HTMLElement) attachScrollingIndicator(stage);
+  if (stage instanceof HTMLElement) attachOverlayScrollbar(stage);
   initArticleImagePane({
     showToast: (msg) => d().showToast(msg),
     pickSavePath: pickExportPath,
