@@ -3212,13 +3212,12 @@ dialog::backdrop {
   padding: 0 8px;
 }
 
-/* 预览工作台：暗色皮肤下柔和深底包裹柔白纸张；只读纸张隐藏常驻滚动条（触控板/滚轮不受影响），左右留白自然对称 */
+/* 预览工作台：暗色皮肤下柔和深底包裹柔白纸张；滚动条仅滚动时浮现（overlay 式），右侧预留滚动条位保持留白对称 */
 .pub-preview-stage {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: none;
-  padding: 18px 20px;
+  padding: 18px 10px 18px 20px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
   background: radial-gradient(ellipse at top, var(--ui-bg), var(--ui-panel));
@@ -3228,7 +3227,12 @@ dialog::backdrop {
   align-items: flex-start;
 }
 
-.pub-preview-stage::-webkit-scrollbar { display: none; }
+/* 多平台复制/导出图片预览台：滚动条平时透明，滚动或悬停时浮现（scrollReveal.ts 挂 is-scrolling） */
+.pub-preview-stage::-webkit-scrollbar-thumb, .aimg-stage::-webkit-scrollbar-thumb { background-color: transparent; }
+.pub-preview-stage.is-scrolling::-webkit-scrollbar-thumb, .aimg-stage.is-scrolling::-webkit-scrollbar-thumb,
+.pub-preview-stage:hover::-webkit-scrollbar-thumb, .aimg-stage:hover::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
 
 .pub-preview {
   box-sizing: border-box;
@@ -3517,7 +3521,7 @@ dialog::backdrop {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px 24px;
+  padding: 18px 10px 24px 20px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
   background: radial-gradient(ellipse at top, var(--ui-bg), var(--ui-panel));
