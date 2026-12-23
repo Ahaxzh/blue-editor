@@ -17,6 +17,7 @@ import katex from 'katex';
 import { resolveImageDisplaySrc } from '../services/bridge';
 import { decodeRawHtmlB64, isAllowedImage, renderRawHtmlPreview } from '../services/markdown';
 import { iconSvg } from '../utils/icons';
+import { pairAlignBlocks } from '../utils/htmlAlign';
 
 export const lowlight = createLowlight(common);
 lowlight.registerAlias('plaintext', 'mermaid');
@@ -1020,53 +1021,35 @@ function blockDecorations(doc: PMNode, join: boolean, from = 0, to = doc.content
   return items;
 }
 
-// 单个 <div>/<p>/<center> 开标签（排除自闭合写法）与闭合标签；align 必须是独立属性名，
-// data-align="center" 之类的前缀属性不算居中。
-const alignOpenTag = /^<(div|p|center)\b([^>]*?)(\/?)>\s*$/i;
-const alignCloseTag = /^<\/(div|p|center)\s*>\s*$/i;
-const alignCenterAttr = /(?:^|\s)align\s*=\s*(?:"center"|'center'|center)(?=\s|$)/i;
-
-type AlignTag = { kind: 'open'; tag: string; center: boolean } | { kind: 'close'; tag: string };
-
-function parseAlignTag(raw: string): AlignTag | undefined {
-  const text = raw.trim();
-  const close = text.match(alignCloseTag);
-  if (close) return { kind: 'close', tag: close[1].toLowerCase() };
-  const open = text.match(alignOpenTag);
-  if (!open || open[3]) return undefined;
-  const tag = open[1].toLowerCase();
-  return { kind: 'open', tag, center: tag === 'center' || alignCenterAttr.test(open[2]) };
-}
-
 // README 的 <div align="center"> 与 </div> 常被空行拆成两个原始 HTML 块。
 // 浏览器会按未闭合标签把中间内容归入居中区域，这里在编辑器里还原同一语义：
-// 先整篇按同名标签配对，只有确实闭合的居中标签才给中间块加居中装饰，未闭合的不影响后文。
+// 与发布/导出共用 pairAlignBlocks（按真实 HTML 词法扫描块内全部结构性标签并栈式配对）：
+// 块内混入正文的内层开标签（如 <div>\n内层\n）同样入栈消耗后面的 </div>，不会错关外层；
+// 只有确实闭合的居中标签才给中间块加居中装饰，未闭合的不影响后文。
 function alignDecorations(doc: PMNode): DecorationSet {
-  const regions: { open: number; close: number }[] = [];
-  const stack: { tag: string; center: boolean; pos: number }[] = [];
+  const blocks: { node: PMNode; pos: number }[] = [];
+  const raws: (string | undefined)[] = [];
   doc.forEach((node, pos) => {
-    if (node.type.name !== 'rawHtmlBlock') return;
-    const parsed = parseAlignTag(String(node.attrs.raw ?? ''));
-    if (!parsed) return;
-    if (parsed.kind === 'open') {
-      stack.push({ tag: parsed.tag, center: parsed.center, pos });
-      return;
-    }
-    // 从栈顶向前找最近的同名标签配对，内层普通 </div> 不会提前关掉外层居中 div。
-    for (let i = stack.length - 1; i >= 0; i--) {
-      if (stack[i].tag !== parsed.tag) continue;
-      const [frame] = stack.splice(i);
-      if (frame.center) regions.push({ open: frame.pos, close: pos });
-      break;
-    }
+    blocks.push({ node, pos });
+    raws.push(node.type.name === 'rawHtmlBlock' ? String(node.attrs.raw ?? '') : undefined);
   });
+  const regions = pairAlignBlocks(raws);
   const items: Decoration[] = [];
   if (!regions.length) return DecorationSet.create(doc, items);
-  doc.forEach((node, pos) => {
-    if (regions.some(region => pos > region.open && pos < region.close)) {
-      items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-align-center' }));
-    }
-  });
+  // 用差分数组一次扫描标记所有被任一已闭合居中区间覆盖的顶层块（含嵌套区间）。
+  const diff = new Int32Array(blocks.length + 1);
+  for (const region of regions) {
+    if (region.close <= region.open + 1) continue;
+    diff[region.open + 1]++;
+    diff[region.close]--;
+  }
+  let depth = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    depth += diff[i];
+    if (depth <= 0) continue;
+    const { node, pos } = blocks[i];
+    items.push(Decoration.node(pos, pos + node.nodeSize, { class: 'blue-align-center' }));
+  }
   return DecorationSet.create(doc, items);
 }
 

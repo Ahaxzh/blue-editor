@@ -3229,13 +3229,14 @@ dialog::backdrop {
   align-items: flex-start;
 }
 
-/* WebKit/Chromium 应用自定义滚动条后强制占位（10px），隐藏原生滚动条；Firefox 忽略此规则走原生 overlay，不受影响 */
+/* 隐藏原生滚动条：上面的 scrollbar-width: none 对 Firefox 同样生效，WebKit/Chromium 再隐藏 ::-webkit-scrollbar，
+   两处预览统一由 overlay 指示条显示滚动位置，左右留白保持对称 */
 @supports selector(::-webkit-scrollbar) {
   .pub-preview-stage::-webkit-scrollbar, .aimg-stage::-webkit-scrollbar { display: none; }
 }
 
 /* overlay 指示条：挂在滚动容器的父元素上（绝对定位子元素会随内容滚走，见 overlayScrollbar.ts），
-   滚动时淡入、静止 800ms 后淡出 */
+   滚动、鼠标移入或拖动时淡入，静止 800ms 后淡出；只有可见时的滑块自身接收指针事件，不挡纸张正文 */
 .overlay-thumb-host { position: relative; }
 .overlay-thumb {
   position: absolute;
@@ -3245,9 +3246,16 @@ dialog::backdrop {
   opacity: 0;
   transition: opacity 240ms ease;
   pointer-events: none;
+  touch-action: none;
+  user-select: none;
   z-index: 5;
 }
-.is-scrolling > .overlay-thumb { opacity: 1; }
+.is-scrolling > .overlay-thumb { opacity: 1; pointer-events: auto; }
+
+/* 浅色皮肤的预览底色更亮，仅把预览悬浮指示条颜色略加深以提高对比度，不改动全局主题变量 */
+:where(html[data-skin="porcelain"], html[data-skin="nordic"], html[data-skin="paper"], html[data-skin="zen"], html[data-skin="editorial"], html[data-skin="swiss"]) .overlay-thumb {
+  background: color-mix(in srgb, var(--ui-text2) 72%, transparent);
+}
 
 .pub-preview {
   box-sizing: border-box;

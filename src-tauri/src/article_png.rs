@@ -152,6 +152,10 @@ fn too_long_message(width: u32) -> &'static str {
 /// 让长文的清晰度平滑过渡而不是从 2 倍直接掉到 1 倍；1 倍仍超出才按太长拒绝。
 /// 返回 (物理宽, 物理高, 输出倍率)，倍率供各平台截图端按同一比例取景。
 pub(crate) fn compute_output_size(width: u32, css_height: f64) -> Result<(u32, u32, f64), String> {
+    // 这里不依赖上游 validate_width，零宽度直接拒绝，避免绕过校验时算出 0 宽或超宽结果。
+    if width == 0 {
+        return Err("图片宽度异常，无法导出".to_string());
+    }
     if !css_height.is_finite() || css_height <= 0.0 {
         return Err("图片高度异常，无法导出".to_string());
     }
@@ -875,6 +879,14 @@ pub(crate) fn validate_rendered_png(
             dims.width, dims.height
         );
     }
+    // ±2px 误差可能会把实际尺寸顶过上限，按真实像素再核一次高度与总像素。
+    let pixels = u64::from(dims.width).saturating_mul(u64::from(dims.height));
+    if u64::from(dims.height) > MAX_OUTPUT_HEIGHT || pixels > MAX_OUTPUT_PIXELS {
+        return Err(format!(
+            "图片截图尺寸超出上限：实际 {}×{}（高度上限 {MAX_OUTPUT_HEIGHT}，总像素上限 {MAX_OUTPUT_PIXELS}）",
+            dims.width, dims.height
+        ));
+    }
     if !png_has_visible_content(bytes)? {
         return Err("图片截图内容为空白，请重试或改用导出 PDF".to_string());
     }
@@ -1540,6 +1552,49 @@ mod tests {
         assert!(compute_output_size(800, -1.0).is_err());
         assert!(compute_output_size(800, f64::NAN).is_err());
         assert!(compute_output_size(800, f64::INFINITY).is_err());
+        // 零宽在函数自身拒绝，不依赖上游 validate_width。
+        assert!(compute_output_size(0, 3000.0).is_err());
+        assert!(compute_output_size(0, 0.0).is_err());
+    }
+
+    #[test]
+    fn computes_output_size_boundaries_across_dpr_steps() {
+        let mobile = [
+            (6000.0, Some((750, 12000, 2.0))),
+            (6001.0, Some((656, 10501, 1.75))),
+            (6857.0, Some((656, 11999, 1.75))),
+            (6858.0, Some((562, 10287, 1.5))),
+            (8000.0, Some((562, 12000, 1.5))),
+            (8001.0, Some((468, 10001, 1.25))),
+            (9600.0, Some((468, 12000, 1.25))),
+            (9601.0, Some((375, 9601, 1.0))),
+            (12000.0, Some((375, 12000, 1.0))),
+            (12001.0, None),
+        ];
+        let desktop = [
+            (6000.0, Some((1600, 12000, 2.0))),
+            (6001.0, Some((1400, 10501, 1.75))),
+            (6857.0, Some((1400, 11999, 1.75))),
+            (6858.0, Some((1200, 10287, 1.5))),
+            (8000.0, Some((1200, 12000, 1.5))),
+            (8001.0, Some((1000, 10001, 1.25))),
+            (9600.0, Some((1000, 12000, 1.25))),
+            (9601.0, Some((800, 9601, 1.0))),
+            (12000.0, Some((800, 12000, 1.0))),
+            (12001.0, None),
+        ];
+        for (height, expected) in mobile {
+            match expected {
+                Some(size) => assert_eq!(compute_output_size(375, height).unwrap(), size, "375x{height}"),
+                None => assert_eq!(compute_output_size(375, height).unwrap_err(), MSG_TOO_LONG_MOBILE, "375x{height}"),
+            }
+        }
+        for (height, expected) in desktop {
+            match expected {
+                Some(size) => assert_eq!(compute_output_size(800, height).unwrap(), size, "800x{height}"),
+                None => assert_eq!(compute_output_size(800, height).unwrap_err(), MSG_TOO_LONG_DESKTOP, "800x{height}"),
+            }
+        }
     }
 
     #[test]
@@ -1651,6 +1706,28 @@ mod tests {
         assert!(err.contains("空白"), "{err}");
         // 非法数据拒绝
         assert!(validate_rendered_png(b"nope", 4, 4).is_err());
+    }
+
+    #[test]
+    fn rejects_actual_png_exceeding_limits_within_size_tolerance() {
+        let resized = |width: u32, height: u32| {
+            let mut png = color_png();
+            png[16..20].copy_from_slice(&width.to_be_bytes());
+            png[20..24].copy_from_slice(&height.to_be_bytes());
+            png
+        };
+        // 高度只比上限多 1px：在 ±2px 尺寸容差内，但实际输出高度已越界。
+        let too_tall = resized(800, (MAX_OUTPUT_HEIGHT + 1) as u32);
+        let err = validate_rendered_png(&too_tall, 800, MAX_OUTPUT_HEIGHT as u32).unwrap_err();
+        assert!(err.contains("超出上限"), "{err}");
+        // 高度未超限但总像素越界：2000 × 10000 = 20,000,000 > 19,200,000。
+        let too_many_pixels = resized(2000, 10_000);
+        let err = validate_rendered_png(&too_many_pixels, 2000, 10_000).unwrap_err();
+        assert!(err.contains("超出上限"), "{err}");
+        // 恰好达到上限（1600 × 12000 = 19,200,000）不会被上限分支拦下，后续由像素内容校验处理。
+        let boundary = resized(1600, MAX_OUTPUT_HEIGHT as u32);
+        let err = validate_rendered_png(&boundary, 1600, MAX_OUTPUT_HEIGHT as u32).unwrap_err();
+        assert!(!err.contains("超出上限"), "{err}");
     }
 
     #[test]

@@ -398,6 +398,29 @@ describe('M4 原始 HTML 居中区域配对', () => {
     expect(centered(host)).toEqual([false, true, false, false]);
     expect(host.getMarkdown()).toBe(`${source}\n`);
   });
+
+  it.each(['<div title="align=center">', '<div title="a align=center b">', '<div title="a > align=center">'])(
+    '属性值里出现 align=center 的普通 %s 不会被误判为居中', open => {
+      const source = [open, '普通段', '</div>'].join('\n\n');
+      const { host } = setup(source);
+      expect(centered(host)).toEqual([false, false, false]);
+      expect(host.getMarkdown()).toBe(`${source}\n`);
+    });
+
+  it('属性值内含 > 的合法居中标签也能识别，闭合标签允许尾随空格', () => {
+    const source = ['<div title="a > b" align="center">', '居中段落', '</div >', '外面'].join('\n\n');
+    const { host } = setup(source);
+    expect(centered(host)).toEqual([false, true, false, false]);
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('自闭合与未闭合的居中标签不会把后文纳入居中', () => {
+    for (const open of ['<div align="center"/>', '<div align="center" />', '<center />', '<div align="center">']) {
+      const source = [open, '普通段', '后文'].join('\n\n');
+      const { host } = setup(source);
+      expect(centered(host), open).toEqual([false, false, false]);
+    }
+  });
 });
 
 async function pendingImage(drop = false) {
@@ -626,4 +649,145 @@ it('回到正文撤销再重做，第二次 HTML 输入能恢复，主控不会�
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
+});
+
+describe('H1 内层开标签与正文同块的居中配对', () => {
+  const centered = (host: ReturnType<typeof createBlueEditor>) =>
+    [...host.editor.view.dom.children].map(el => el.classList.contains('blue-align-center'));
+  const centeredParagraphs = (host: ReturnType<typeof createBlueEditor>) =>
+    [...host.editor.view.dom.querySelectorAll('p.blue-align-center')].map(el => el.textContent);
+
+  it('内层 <div>\\n内层\\n 与正文同块时仍入栈，甲/内层/乙居中，丙不居中', () => {
+    const source = [
+      '<div align=center>', '', '甲', '', '<div>', '内层', '', '</div>', '', '乙', '', '</div>', '', '丙',
+    ].join('\n');
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    expect(view.dom.querySelector('.raw-html-block.blue-align-center')?.textContent).toContain('内层');
+    expect(view.dom.textContent).toContain('丙');
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('外层居中未闭合时，内层普通标签消耗闭标签，甲/内层/后文都不居中', () => {
+    const source = [
+      '<div align=center>', '', '甲', '', '<div>', '内层', '', '后文', '', '</div>',
+    ].join('\n');
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, false, false, false, false]);
+    expect(view.dom.querySelectorAll('.blue-align-center')).toHaveLength(0);
+    for (const text of ['甲', '内层', '后文']) expect(view.dom.textContent).toContain(text);
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('注释与 <pre> 块里的伪标签不干扰外层居中配对', () => {
+    for (const pseudo of ['<!-- <div> -->', '<pre><div></pre>']) {
+      const source = [
+        '<div align="center">', '', '甲', '', pseudo, '', '乙', '', '</div>', '', '丙',
+      ].join('\n');
+      const { host } = setup(source);
+      expect(centered(host), pseudo).toEqual([false, true, true, true, false, false]);
+      expect(centeredParagraphs(host), pseudo).toEqual(['甲', '乙']);
+      expect(host.getMarkdown()).toBe(`${source}\n`);
+    }
+  });
+
+  it('同块自平衡的 <div>内层</div> 不会提前关闭外层居中', () => {
+    const source = [
+      '<div align="center">', '', '甲', '', '<div>内层</div>', '', '乙', '', '</div>', '', '丙',
+    ].join('\n');
+    const { host } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('连续结束标签 </div>\\n</div> 同块时正确关闭内层与外层，不弄丢也不越界', () => {
+    const source = [
+      '<div align=center>', '', '甲', '', '<div>', '内层', '', '</div>', '</div>', '', '乙',
+    ].join('\n');
+    const { host, view } = setup(source);
+    // 结束块同时关闭内层普通 div 与外层居中 div，乙在区域外。
+    expect(view.dom.children).toHaveLength(5);
+    expect(centered(host)).toEqual([false, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲']);
+    expect(view.dom.textContent).toContain('乙');
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('嵌套居中区域共用连续结束块时内外两层都居中', () => {
+    const source = [
+      '<div align=center>', '', '甲', '', '<div align=center>', '', '乙', '', '</div>', '</div>', '', '丙',
+    ].join('\n');
+    const { host } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it('开标签与文字同块时文字不丢且不误把后文居中', () => {
+    const source = ['<div align=center>', '甲', '', '乙', '', '</div>', '', '丙'].join('\n');
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, false, false, false]);
+    for (const text of ['甲', '乙', '丙']) expect(view.dom.textContent).toContain(text);
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+});
+
+describe('details 独立块内的代码示例不干扰外层居中配对', () => {
+  const centered = (host: ReturnType<typeof createBlueEditor>) =>
+    [...host.editor.view.dom.children].map(el => el.classList.contains('blue-align-center'));
+  const centeredParagraphs = (host: ReturnType<typeof createBlueEditor>) =>
+    [...host.editor.view.dom.querySelectorAll('p.blue-align-center')].map(el => el.textContent);
+  const sourceOf = (body: string) => [
+    '<div align=center>', '', '甲', '', '<details><summary>示例</summary>', '', body, '', '</details>', '', '乙', '', '</div>', '', '丙',
+  ].join('\n');
+
+  it.each([
+    ['围栏代码', '```html\n<div>\n```'],
+    ['行内代码', '`<div>`'],
+  ])('%s：甲、折叠块、乙居中，丙不居中，折叠与代码完整且回写原文一致', (_name, body) => {
+    const source = sourceOf(body);
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    const blocks = [...view.dom.querySelectorAll('.raw-html-block')] as HTMLElement[];
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0].classList.contains('blue-align-center')).toBe(false);
+    expect(blocks[2].classList.contains('blue-align-center')).toBe(false);
+    const detailsBlock = blocks[1];
+    expect(detailsBlock.classList.contains('blue-align-center')).toBe(true);
+    const details = detailsBlock.querySelector('details');
+    expect(details).toBeTruthy();
+    expect(details?.querySelector('summary')?.textContent).toBe('示例');
+    expect(details?.querySelector('code')?.textContent).toContain('<div>');
+    if (body.startsWith('```')) expect(details?.querySelector('pre code')).toBeTruthy();
+    else expect(details?.querySelector('p code')).toBeTruthy();
+    expect(view.dom.textContent).toContain('丙');
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it.each([
+    ['围栏代码', '```html\n</details>\n<div>\n```'],
+    ['行内代码', '`</details>`\n\n<div>'],
+  ])('details 内%s里的伪 </details> 不会提前结束隔离，外层居中不丢', (_name, body) => {
+    const source = sourceOf(body);
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    expect(view.dom.textContent).toContain('丙');
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
+
+  it.each([
+    '<pre><!-- </pre><div> --></pre>',
+    '<pre><span title="</pre>"><div></span></pre>',
+  ])('伪标签块 %s 不把内部 <div> 入栈，外层居中区域完整', (pseudo) => {
+    const source = ['<div align="center">', '', '甲', '', pseudo, '', '乙', '', '</div>', '', '丙'].join('\n');
+    const { host, view } = setup(source);
+    expect(centered(host)).toEqual([false, true, true, true, false, false]);
+    expect(centeredParagraphs(host)).toEqual(['甲', '乙']);
+    expect(view.dom.textContent).toContain('丙');
+    expect(host.getMarkdown()).toBe(`${source}\n`);
+  });
 });
