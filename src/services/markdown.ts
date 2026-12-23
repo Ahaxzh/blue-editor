@@ -1059,29 +1059,52 @@ function applyAlignRegions(root: ParentNode): void {
     const b64 = el.getAttribute('data-raw-b64');
     return decodeRawHtmlB64(b64 || el.getAttribute('data-raw') || '').trim();
   };
-  const isOpen = (el: Element) => el.matches('div[data-type="raw-html-block"]')
-    && /^<(?:div|p|center)\b[^>]*\balign=["']?center["']?[^>]*>\s*$/i.test(source(el));
-  const isClose = (el: Element) => el.matches('div[data-type="raw-html-block"]')
-    && /^<\/(?:div|p|center)>\s*$/i.test(source(el));
-  const wrap = root.ownerDocument!.createElement('div');
-  wrap.setAttribute('align', 'center');
-  wrap.setAttribute('style', 'text-align:center');
-  let open: Element | null = null, close: Element | null = null;
+  // 与编辑器 parseAlignTag 同语义：前缀属性（data-align）不算居中，闭合标签必须与开标签同名。
+  const alignCenterAttr = /(?:^|\s)align\s*=\s*(?:"center"|'center'|center)(?=\s|\/|$)/i;
+  const tagOf = (el: Element, re: RegExp) => {
+    if (!el.matches('div[data-type="raw-html-block"]')) return null;
+    const m = source(el).match(re);
+    return m ? m[1].toLowerCase() : null;
+  };
+  const openTagOf = (el: Element) => {
+    if (!el.matches('div[data-type="raw-html-block"]')) return null;
+    const m = source(el).match(/^<(div|p|center)\b([^>]*)>\s*$/i);
+    if (!m) return null;
+    const tag = m[1].toLowerCase();
+    return { tag, center: tag === 'center' || alignCenterAttr.test(m[2]) };
+  };
+  const closeTagOf = (el: Element) => tagOf(el, /^<\/(div|p|center)>\s*$/i);
+  // 支持文档中的多个居中区域（如页首徽章 + 页中截图），逐区收拢；倒序处理避免位置失效。
+  type Region = { open: Element; openTag: string; close: Element | null; body: Element[] };
+  const regions: Region[] = [];
+  let pending: Region | null = null;
   for (const el of [...root.children]) {
-    if (!open) {
-      if (isOpen(el)) open = el;
-    } else if (isClose(el)) {
-      close = el;
-      break;
+    if (!pending) {
+      const open = openTagOf(el);
+      if (open?.center) pending = { open: el, openTag: open.tag, close: null, body: [] };
     } else {
-      wrap.append(el);
+      const closeTag = closeTagOf(el);
+      if (closeTag === pending.openTag) {
+        pending.close = el;
+        regions.push(pending);
+        pending = null;
+      } else if (!closeTag) {
+        // 未闭合前遇到新块（含新的开标签）：持续收拢到当前区域，与未闭合归组语义一致。
+        pending.body.push(el);
+      }
+      // 同名不匹配的错误闭合标记：与编辑器一致，忽略该标记且不收入正文。
     }
   }
-  // 先把容器插到开标签原位，再摘掉两个标记节点，后续块保持原有顺序。
-  if (open && wrap.childElementCount) {
-    if (close) root.removeChild(close);
-    root.insertBefore(wrap, open);
-    root.removeChild(open);
+  if (pending) regions.push(pending);
+  for (const region of regions.reverse()) {
+    if (!region.body.length) continue;
+    const wrap = root.ownerDocument!.createElement('div');
+    wrap.setAttribute('align', 'center');
+    wrap.setAttribute('style', 'text-align:center');
+    for (const el of region.body) wrap.append(el);
+    if (region.close) root.removeChild(region.close);
+    root.insertBefore(wrap, region.open);
+    root.removeChild(region.open);
   }
 }
 

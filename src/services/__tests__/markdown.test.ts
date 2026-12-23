@@ -591,6 +591,42 @@ describe('markdownToCleanHtml 与原始 HTML 预览', () => {
     expect([...root.children].at(-1)?.textContent).toBe('正文');
   });
 
+  it('文档中的多个居中区域各自收拢', () => {
+    const md = [
+      '<div align="center">\n\n![a](1.png)\n![b](2.png)\n\n</div>',
+      '',
+      '# 正文标题',
+      '',
+      '<div align="center">\n\n![c](3.png)\n\n</div>',
+      '',
+      '结尾',
+    ].join('\n');
+    const root = parseFragment(markdownToCleanHtml(md, { softLineBreaks: true }));
+    const wraps = root.querySelectorAll('div[align="center"]');
+    expect(wraps).toHaveLength(2);
+    expect(wraps[0].querySelectorAll('img')).toHaveLength(2);
+    expect(wraps[1].querySelectorAll('img')).toHaveLength(1);
+    // 区域外的内容保持原顺序与居中无关。
+    expect(root.querySelector('h1')?.parentNode).toBe(root);
+    expect([...root.children].at(-1)?.textContent).toBe('结尾');
+  });
+
+  it('前缀属性 data-align 不触发居中，与编辑器判定一致', () => {
+    const md = '<div data-align="center">\n\n内容\n\n</div>\n\n正文';
+    const root = parseFragment(markdownToCleanHtml(md, { softLineBreaks: true }));
+    expect(root.querySelector('div[align="center"]')).toBeNull();
+  });
+
+  it('闭合标签与开标签不同名时被忽略，居中区域延续', () => {
+    const md = '<div align="center">\n\n甲\n\n</center>\n\n乙\n\n</div>\n\n丙';
+    const root = parseFragment(markdownToCleanHtml(md, { softLineBreaks: true }));
+    const wrap = root.querySelector('div[align="center"]') as HTMLElement;
+    expect(wrap).toBeTruthy();
+    expect(wrap.textContent).toContain('甲');
+    expect(wrap.textContent).toContain('乙');
+    expect([...root.children].at(-1)?.textContent).toBe('丙');
+  });
+
   it('单个图片段落不参与横排合并', () => {
     const root = parseFragment(markdownToCleanHtml('![a](1.png)', { softLineBreaks: true }));
     const p = root.querySelector('p')!;
