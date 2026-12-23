@@ -170,7 +170,7 @@ pub(crate) fn compute_output_size(width: u32, css_height: f64) -> Result<(u32, u
     } else {
         return Err(too_long_message(width).to_string());
     };
-    Ok((width * dpr as u32, (ceil * dpr) as u32, f64::from(dpr)))
+    Ok((width * dpr as u32, (ceil * dpr) as u32, dpr as f64))
 }
 
 // ---------- 任务状态与取消 ----------
