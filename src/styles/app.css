@@ -3217,7 +3217,8 @@ dialog::backdrop {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px;
+  /* 自定义滚动条（10px）在右侧占位，右侧内边距相应减去，保持预览纸张左右留白对称 */
+  padding: 18px 10px 18px 20px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-md);
   background: radial-gradient(ellipse at top, var(--ui-bg), var(--ui-panel));
